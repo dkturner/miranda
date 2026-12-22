@@ -1,5 +1,6 @@
 #pragma once
 #include "thinkbot/desk.hpp"
+#include "thinkbot/files.hpp"
 #include "thinkbot/python.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -35,7 +36,7 @@ class ThinkingService {
     static constexpr int width = 320, height = 180;
     ThinkingService(const std::string& database, std::string source, int model_port = 0,
                     std::string model_alias = "robot", std::optional<bool> internet = std::nullopt, int sleep_batch = 6,
-                    PythonTool::Runner python_runner = {}, std::vector<std::string> python_packages = {}, bool avatar = false);
+                    PythonTool::Runner python_runner = {}, std::vector<std::string> python_packages = {}, bool avatar = false, FileReader file_reader = {});
     ~ThinkingService();
     void submit_frame(std::string rgb);
     void submit_transcript(std::string text);
@@ -53,6 +54,7 @@ class ThinkingService {
     const bool internet_;
     const int sleep_batch_;
     const PythonTool python_;
+    const FileReader files_;
     std::atomic<Id> generation_{0}, background_generation_{0};
     bool listening_ = false;
     std::deque<std::string> transcripts_;

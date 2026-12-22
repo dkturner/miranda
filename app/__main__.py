@@ -61,6 +61,9 @@ def main():
     parser.add_argument("--model-port", type=int, help="Use an existing llama.cpp server on 127.0.0.1")
     parser.add_argument("--alias", default="robot", help="Local model alias")
     parser.add_argument("--db", type=Path, help="SQLite service memory (default: per-camera user state directory)")
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share")
+    parser.add_argument("--files-dir", type=Path, default=data_home/"thinkbot"/"files",
+                        help="Folder shared with Miranda and opened by the Files button")
     parser.add_argument("--frames", type=int, help="Render a fixed number of frames for a smoke test")
     args = parser.parse_args()
     if args.frames is not None and args.frames < 1:
@@ -111,11 +114,13 @@ def main():
                 key = blake2s(os.fsencode(source),digest_size=6).hexdigest() if camera else source
                 args.db = state/f"{key}.sqlite"
             args.db.parent.mkdir(parents=True, exist_ok=True)
+            from .shared_files import SharedFiles
+            files = SharedFiles(args.files_dir)
             sandbox = None
             if port and args.python_sandbox is not False:
                 from .sandbox import PythonSandbox
                 try:
-                    sandbox = PythonSandbox(args.wheelhouse)
+                    sandbox = PythonSandbox(args.wheelhouse, files.path)
                     sandbox.probe()
                 except (OSError, RuntimeError) as error:
                     if args.python_sandbox:
@@ -124,14 +129,14 @@ def main():
                     sandbox = None
             service = ThinkingService(str(args.db), source, port, args.alias, internet, args.sleep_batch,
                                       sandbox.run if sandbox else None, sandbox.packages if sandbox else [],
-                                      avatar=not args.headless)
+                                      avatar=not args.headless, file_reader=files.inspect)
             stack.callback(service.stop)
             audio = Audio(service, recognizer, voice, lip_sync=not args.headless, mic_source=args.mic_source)
             if args.headless:
                 run_headless(service, audio, camera, args.camera == "simulated")
             else:
                 from .viewer import run
-                run(service, camera, args.frames, audio)
+                run(service, camera, args.frames, audio, files.path)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"thinkbot: {error}\n")
 

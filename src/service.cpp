@@ -73,9 +73,9 @@ Decision scene_decision(const Context& c, bool investigating) {
 } // namespace
 ThinkingService::ThinkingService(const std::string& database, std::string source, int model_port,
                                  std::string model_alias, std::optional<bool> internet, int sleep_batch,
-                                 PythonTool::Runner python_runner, std::vector<std::string> python_packages, bool avatar)
+                                 PythonTool::Runner python_runner, std::vector<std::string> python_packages, bool avatar, FileReader file_reader)
     : store_(database), source_(std::move(source)), model_port_(model_port), model_alias_(std::move(model_alias)),
-      internet_(internet.value_or(model_port != 0)), sleep_batch_(sleep_batch), python_{std::move(python_runner), std::move(python_packages)} {
+      internet_(internet.value_or(model_port != 0)), sleep_batch_(sleep_batch), python_{std::move(python_runner), std::move(python_packages)}, files_(std::move(file_reader)) {
     if (sleep_batch < 2 || sleep_batch > 12 || (internet_ && !model_port))
         throw std::invalid_argument("Notebook needs a batch size of 2–12 and a local model for internet reading");
     if (model_port < 0 || model_port > 65535 || model_alias_.empty())
@@ -227,7 +227,7 @@ void ThinkingService::run() {
             desk_.search(query, hits);
     };
     Notebook notebook(store_, model_port_, model_alias_, internet_, sleep_batch_, background_generation_, clock,
-                      python_, progress, preview);
+                      python_, progress, preview, files_);
     Id lookup_trigger = 0, lookup_generation = 0;
     std::vector<Id> lookup_sources;
     Json lookup;
@@ -438,7 +438,7 @@ void ThinkingService::run() {
                         memory = {{"dialogue", store_.dialogue(e.id)},
                                   {"investigations", store_.recent_investigations()}, {"long_term_memory",store_.memories()}};
                     auto result = infer(model_port_, model_alias_, *c, store_.investigating(), memory, rgb,
-                                        anchor ? &anchor->rgb : nullptr, token, expected, desk_.posture);
+                                        anchor ? &anchor->rgb : nullptr, token, expected, desk_.posture, files_);
                     posture = std::move(result.posture);
                     d = std::move(result.decision);
                     summary = std::move(result.summary);

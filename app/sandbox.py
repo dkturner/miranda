@@ -14,7 +14,8 @@ from tempfile import TemporaryFile
 
 
 class PythonSandbox:
-    def __init__(self, wheelhouse):
+    def __init__(self, wheelhouse, shared_folder=None):
+        self.shared_folder = shared_folder
         bwrap = shutil.which("bwrap")
         python = Path(f"/usr/bin/python{sys.version_info.major}.{sys.version_info.minor}")
         pip = importlib.util.find_spec("pip")
@@ -47,7 +48,7 @@ class PythonSandbox:
                 self.command.extend(["--ro-bind", str(wheel.resolve()), f"/wheels/{wheel.name}"])
                 packages.add(name)
         self.packages = sorted(packages)
-        self.command.extend(["--remount-ro", "/", "--chdir", "/tmp", "--", str(python), "-ISBu", "/guest.py"])
+        self.guest = ["--remount-ro", "/", "--chdir", "/tmp", "--", str(python), "-ISBu", "/guest.py"]
 
     def run(self, code, packages, cancelled):
         if not isinstance(code, str) or len(code.encode()) > 4096 or len(packages) > 4:
@@ -61,7 +62,14 @@ class PythonSandbox:
             temp.write(data)
             temp.flush()
             source = files.enter_context(open(f"/proc/self/fd/{temp.fileno()}", "rb"))
-            with subprocess.Popen(self.command, stdin=source, stdout=subprocess.PIPE,
+            mounts = []
+            fds = ()
+            if self.shared_folder is not None:
+                folder = os.open(self.shared_folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+                files.callback(os.close, folder)
+                mounts = ["--ro-bind-fd", str(folder), "/shared"]
+                fds = (folder,)
+            with subprocess.Popen(self.command + mounts + self.guest, pass_fds=fds, stdin=source, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, env={}, start_new_session=True) as child:
                 deadline = time.monotonic() + 15
                 output = bytearray()

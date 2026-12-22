@@ -1,5 +1,6 @@
 #pragma once
 #include "thinkbot/python.hpp"
+#include "thinkbot/files.hpp"
 #include "thinkbot/desk.hpp"
 #include "thinkbot/web.hpp"
 #include <future>
@@ -11,6 +12,7 @@ namespace thinkbot {
 class Notebook {
     Store& store_;
     const PythonTool& python_;
+    FileReader files_;
     std::stop_source cancel_python_;
     Time next_python_ = 0;
     const int port_, batch_size_;
@@ -29,7 +31,7 @@ class Notebook {
 
   public:
     Notebook(Store&, int port, std::string alias, bool internet, int batch_size, std::atomic<Id>& generation,
-             Time start, const PythonTool& python, ResearchProgress progress, SearchPreview preview = {});
+             Time start, const PythonTool& python, ResearchProgress progress, SearchPreview preview = {}, FileReader files = {});
     ~Notebook();
     bool sleeping() const { return job_.valid() && phase_ == "sleep"; }
     using Update = std::pair<std::string, std::string>;

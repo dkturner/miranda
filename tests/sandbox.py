@@ -41,6 +41,16 @@ class SandboxTest(unittest.TestCase):
     def run_code(self, code, packages=()):
         return self.sandbox.run(code, packages, lambda: False)
 
+    def test_shared_directory_is_read_only(self):
+        shared = self.private.parent/"shared"
+        shared.mkdir()
+        (shared/"example").write_bytes(b"sample")
+        sandbox = PythonSandbox(self.private.parent, shared)
+        self.assertEqual(sandbox.run("print(open('/shared/example').read())", [], lambda: False), (0,"sample"))
+        status, _ = sandbox.run("open('/shared/example','w')", [], lambda: False)
+        self.assertNotEqual(status, 0)
+        self.assertEqual((shared/"example").read_bytes(), b"sample")
+
     def test_install_and_isolation(self):
         self.assertEqual(self.sandbox.packages, ["example-math"])
         self.assertEqual(self.run_code("import example_math; print(example_math.twice(9))", ["example-math"]), (0,"18"))

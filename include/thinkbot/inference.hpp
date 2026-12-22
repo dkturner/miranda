@@ -1,5 +1,6 @@
 #pragma once
 #include "thinkbot/robot.hpp"
+#include "thinkbot/files.hpp"
 #include <atomic>
 
 namespace thinkbot {
@@ -19,5 +20,5 @@ Json web_decision(int port, const std::string& alias, const std::string& instruc
 // llama.cpp's loopback chat endpoint. The generation changes on interruption.
 ModelResult infer(int port, const std::string& alias, const Context&, bool investigating, const Json& dialogue,
                   const std::string* rgb, const std::string* baseline_rgb, const std::atomic<Id>& generation,
-                  Id expected, const std::string& posture = {});
+                  Id expected, const std::string& posture = {}, const FileReader& files = {});
 } // namespace thinkbot

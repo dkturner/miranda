@@ -2,6 +2,7 @@ from collections import deque
 from datetime import datetime
 from functools import lru_cache
 import time
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -47,7 +48,16 @@ class Overlay:
         self.caption = ""
         self.caption_until = 0
         self.status = ""
+        with Image.open(Path(__file__).with_name("assets")/"files.png") as icon:
+            self.files_icon = icon.convert("RGBA").resize((48, 48), Image.Resampling.LANCZOS)
+        self.files_error = ""
         self.version = 0
+
+    @staticmethod
+    def files_bounds(width, height):
+        side = min(370, max(235, int(width*0.32)))
+        right, bottom = width-side-16, height-16
+        return right-48, bottom-48, right, bottom
 
     def update(self, packet, camera_error):
         if packet["error"]:
@@ -118,11 +128,17 @@ class Overlay:
             y += block_h
         if self.caption:
             face = font(32 if split >= 630 else 25, True)
-            lines = wrap(self.caption, face, split-4*pad)
+            button_left = self.files_bounds(width, height)[0]
+            lines = wrap(self.caption, face, button_left-4*pad)
             step = face.size+8
             y = height-pad-24-len(lines)*step
-            d.rounded_rectangle((pad, y-12, split-pad, height-pad), radius=8, fill="#132023")
+            d.rounded_rectangle((pad, y-12, button_left-10, height-pad), radius=8, fill="#132023")
             d.text((2*pad, y), "MIRANDA", font=font(11, True), fill=MINT)
             for i, line in enumerate(lines):
                 d.text((2*pad, y+18+i*step), line, font=face, fill=INK)
+        x, y, _, _ = self.files_bounds(width, height)
+        img.alpha_composite(self.files_icon, (x, y))
+        if self.files_error:
+            d.text((x+48, y-4), self.files_error, anchor="rb", font=font(13), fill=INK,
+                   stroke_width=2, stroke_fill=PANEL)
         return img.tobytes()

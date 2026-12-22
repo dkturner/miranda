@@ -6,8 +6,8 @@
 namespace thinkbot {
 Notebook::Notebook(Store& store, int port, std::string alias, bool internet, int batch_size,
                    std::atomic<Id>& generation, Time start, const PythonTool& python, ResearchProgress progress,
-                   SearchPreview preview)
-    : store_(store), python_(python), port_(port), batch_size_(batch_size), alias_(std::move(alias)),
+                   SearchPreview preview, FileReader files)
+    : store_(store), python_(python), files_(std::move(files)), port_(port), batch_size_(batch_size), alias_(std::move(alias)),
       internet_(internet), generation_(generation), progress_(std::move(progress)), preview_(std::move(preview)), next_work_(start + 2) {}
 
 Notebook::~Notebook() { cancel_python_.request_stop(); }
@@ -196,7 +196,7 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available, DeskState
     Context context{now, 0, Event{0, now, phase_, "notebook", std::move(body), {}}, {}, {}};
     job_ = std::async(std::launch::async, [this, context = std::move(context), posture = desk.posture] {
         auto result =
-            infer(port_, alias_, context, false, Json::array(), nullptr, nullptr, generation_, expected_, posture);
+            infer(port_, alias_, context, false, Json::array(), nullptr, nullptr, generation_, expected_, posture, files_);
         if (context.trigger.kind == "reading") {
             Json note = {{"summary", result.summary}, {"posture", result.posture}};
             if (context.trigger.body.value("public_reading", false))

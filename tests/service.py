@@ -16,11 +16,35 @@ from _thinkbot import ThinkingService
 from app.camera import Capture
 from app.overlay import Overlay
 from app.monitor import Monitor
+from app.shared_files import SharedFiles
 
 SIZE = 320*180*3
 
 
 class ServiceTest(unittest.TestCase):
+    def test_shared_folder_pagination_binary_and_scope(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            files = SharedFiles(root/"shared")
+            def read(path, offset=0):
+                return json.loads(files.inspect(path, offset))
+            (root/"outside").write_text("private")
+            (files.path/"link").symlink_to(root, target_is_directory=True)
+            for i in range(30):
+                (files.path/f"{i:02}.txt").write_text("read me")
+            (files.path/"text").write_text("a"*3071 + "π and λ")
+            (files.path/"binary").write_bytes(bytes(range(256))*4)
+            first = read(".")
+            rest = read(".", first["next_offset"])
+            self.assertEqual(first["total"], 32)
+            self.assertEqual(len(first["entries"] + rest["entries"]), 32)
+            self.assertIsNone(rest["next_offset"])
+            first = read("text")
+            self.assertEqual(read("text", first["next_offset"])["text"], "π and λ")
+            self.assertEqual(bytes.fromhex(read("binary", 512)["hex"]), bytes(range(256))*2)
+            for path in ("../outside", str(root/"outside"), "link/outside", "missing"):
+                self.assertIn("error", read(path))
+
     def packet(self, service, predicate, timeout=4):
         end = time.monotonic()+timeout
         while time.monotonic() < end:

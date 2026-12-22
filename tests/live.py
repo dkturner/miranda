@@ -176,6 +176,37 @@ class LipSyncTest(unittest.TestCase):
 
 
 class LiveTest(unittest.TestCase):
+    def test_model_opens_files_during_conversation_and_reflection(self):
+        from app.shared_files import SharedFiles
+        inspected = []
+        def answer(request):
+            messages = request["messages"]
+            state = json.loads(messages[1]["content"][0]["text"])
+            human = state["event"]["kind"] == "transcript"
+            if len(messages) == 2:
+                self.assertEqual(state["shared_folder"]["total"], 2)
+                return 200, {"read_path":"notes.txt" if human else "sample.png", "offset":0}
+            parts = messages[-1]["content"]
+            page = json.loads(parts[0]["text"])["shared_file"]
+            inspected.append(page["path"])
+            if human:
+                return 200, {"speech":page["text"]}
+            self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+            return 200, {"summary":"I inspected the shared image."}
+
+        with tempfile.TemporaryDirectory() as temp, endpoint(answer) as port:
+            files = SharedFiles(temp)
+            (files.path/"notes.txt").write_text("The box holds six stamps.")
+            Image.new("RGB",(50,30),"blue").save(files.path/"sample.png")
+            service = ThinkingService("", "test", port, internet=False, file_reader=files.inspect)
+            try:
+                service.submit_transcript("Read the notes.")
+                self.assertEqual(wait_event(service,"speech"), "The box holds six stamps.")
+                self.assertEqual(wait_event(service,"reflection"), "I inspected the shared image.")
+                self.assertEqual(inspected[:2], ["notes.txt","sample.png"])
+            finally:
+                service.stop()
+
     def test_independent_research_uses_public_history_without_a_prompt(self):
         planned = threading.Event()
         contexts=[]

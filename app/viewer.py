@@ -1,4 +1,5 @@
 import struct
+import subprocess
 import time
 from pathlib import Path
 
@@ -86,7 +87,7 @@ class Surface:
         frame.draw_vertices(3)
 
 
-def run(service, device, frame_limit, audio):
+def run(service, device, frame_limit, audio, files_dir):
     window = direct.Window(title="Thinkbot · Miranda", width=1180, height=720)
     try:
         scene = pyscene.Scene()
@@ -124,10 +125,38 @@ def run(service, device, frame_limit, audio):
         last_tick = time.monotonic()
         overlay = Overlay("Camera" if device else "Simulated camera")
         count = 0
+        files_pressed = False
+        launcher = None
         with Capture(service, device) as capture, audio:
             while not window.should_close() and (frame_limit is None or count < frame_limit):
                 started = time.monotonic()
                 window.poll_events()
+                if launcher is not None and launcher.poll() is not None:
+                    if launcher.returncode:
+                        overlay.files_error = "Could not open the shared folder"
+                        overlay.version += 1
+                    launcher = None
+                win_size = window.window_size()
+                if surface.cache_key and win_size.width and win_size.height:
+                    width, height, _ = surface.cache_key
+                    left, top, right, bottom = overlay.files_bounds(width, height)
+                    for pointer in window.pointer_events():
+                        x = pointer.position.x * width / win_size.width
+                        y = pointer.position.y * height / win_size.height
+                        inside = left <= x < right and top <= y < bottom
+                        if pointer.type == direct.PointerEventType.PRESS:
+                            files_pressed = inside
+                        elif pointer.type == direct.PointerEventType.RELEASE:
+                            if files_pressed and inside and launcher is None:
+                                try:
+                                    launcher = subprocess.Popen(["xdg-open", str(files_dir)])
+                                    overlay.files_error = ""
+                                except OSError:
+                                    overlay.files_error = "Could not open the shared folder"
+                                overlay.version += 1
+                            files_pressed = False
+                        elif pointer.type == direct.PointerEventType.CANCEL:
+                            files_pressed = False
                 for event in window.input_events():
                     key = event.data
                     if isinstance(key, direct.KeyEvent) and key.key == direct.Key.M and key.action == direct.KeyAction.PRESS:

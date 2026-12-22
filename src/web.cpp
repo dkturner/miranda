@@ -391,7 +391,8 @@ Json research(int port, const std::string& alias, Time now, const std::string& r
         instruction +=
             "Honor requests to look something up or read a supplied URL. Also search when answering "
             "a public question needs current or externally verified facts. Use open only for a URL the "
-            "speaker supplied verbatim. For greetings, ambient speech, private questions or ordinary "
+            "speaker supplied verbatim. For questions about files in your local shared folder, "
+            "greetings, ambient speech, private questions or ordinary "
             "conversation, choose skip with an empty target.";
     }
     Json properties = {{"action", {{"type", "string"}, {"enum", {"search", "open", "skip"}}}},
