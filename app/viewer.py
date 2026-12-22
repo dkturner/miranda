@@ -134,8 +134,7 @@ def run(service, device, frame_limit, audio):
                         audio.toggle_mute()
                 packet = service.poll(overlay.event_id, overlay.frame_id)
                 for caption_id, at, text in packet["playback"]:
-                    if time.time()-at < 10:
-                        audio.say(caption_id,text)
+                    audio.say(caption_id, text, at)
                 overlay.update(packet, capture.error)
                 avatar_matrix, chair_matrix = motion.update(packet["posture"], started-last_tick)
                 last_tick = started

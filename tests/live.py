@@ -21,7 +21,7 @@ sys.path.insert(0,sys.argv.pop(1))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image
 from _thinkbot import ThinkingService
-from app.audio import Audio, Utterance, BLOCK, END_SILENCE
+from app.audio import Audio, Utterance, BLOCK, END_SILENCE, PREROLL_BLOCKS
 
 
 @contextmanager
@@ -67,6 +67,38 @@ def wait_event(service,kind):
 
 
 class LipSyncTest(unittest.TestCase):
+    def test_alignment_failure_keeps_audio_and_skipped_replies_are_reported(self):
+        statuses, results = [], []
+        delivered = threading.Event()
+        def outcome(caption, status):
+            results.append((caption, status))
+            if status == "delivered":
+                delivered.set()
+        voice = SimpleNamespace(rate=48000, samples=lambda *_: [bytes([1, 0])*480])
+        speech = Audio(SimpleNamespace(device_status=statuses.append, playback_result=outcome), voice=voice)
+        speech.device = None
+        def broken_track(*_):
+            raise ValueError("alignment failed")
+        speech.aligner = SimpleNamespace(track=broken_track)
+        with patch("app.audio.Playback") as factory:
+            player = factory.return_value
+            player.cancelled = threading.Event()
+            player.audible_until = 0
+            try:
+                speech.say(1, "Too late.", time.time()-20)
+                speech.toggle_mute()
+                speech.say(2, "Muted.")
+                speech.toggle_mute()
+                speech.start(speech.play)
+                speech.say(3, "Hello.")
+                self.assertTrue(delivered.wait(2))
+                player.submit.assert_called_once_with(bytes([1, 0])*480, None)
+                self.assertEqual(results, [(1, "interrupted"), (2, "interrupted"), (3, "delivered")])
+                self.assertTrue(any("expired" in s for s in statuses))
+                self.assertTrue(any("Lip sync unavailable" in s for s in statuses))
+            finally:
+                speech.__exit__()
+
     def test_device_latency_gaps_and_mute(self):
         from app.playback import Playback
 
@@ -481,6 +513,24 @@ class LiveTest(unittest.TestCase):
         for _ in range(END_SILENCE-1):
             self.assertEqual(gate.feed(silence,False),(False,None))
         self.assertEqual(gate.feed(silence,False),(False,silence+sound*13+silence*END_SILENCE))
+
+    def test_delayed_onset_keeps_quiet_opening_after_a_tentative_syllable(self):
+        gate = Utterance()
+        prefix = [bytes([i])*2*BLOCK for i in range(PREROLL_BLOCKS+8)]
+        for i, block in enumerate(prefix):
+            gate.feed(block, i == 17)
+        self.assertFalse(gate.blocks)
+        word = bytes([100])*2*BLOCK
+        pause = bytes(2*BLOCK)
+        for _ in range(6):
+            gate.feed(word, True)
+        for _ in range(19):  # A short pause inside the question.
+            self.assertIsNone(gate.feed(pause, False)[1])
+        gate.feed(word, True)
+        for _ in range(END_SILENCE):
+            _, data = gate.feed(pause, False)
+        self.assertEqual(data, b"".join(prefix[-PREROLL_BLOCKS:]) + word*6 + pause*19 + word + pause*END_SILENCE)
+        self.assertFalse(gate.lead)  # The next turn starts with fresh audio.
 
     def test_camera_exposure_silence_and_repeat_reports(self):
         first, changed = "A cup is on the desk.", "A hand picks up the cup."

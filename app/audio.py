@@ -12,7 +12,8 @@ from .playback import Playback
 
 RATE = 16000
 BLOCK = 512  # One 32 ms Silero window at 16 kHz
-END_SILENCE = 16
+PREROLL_BLOCKS = (2*RATE + BLOCK-1) // BLOCK  # Keep quiet words preceding a confident speech onset.
+END_SILENCE = 24  # Allow a brief pause after a greeting or the first words of a question.
 
 
 class SpeechDetector:
@@ -41,8 +42,9 @@ class Utterance:
         self.reset()
 
     def reset(self):
-        self.lead = deque(maxlen=8)
+        self.lead = deque(maxlen=PREROLL_BLOCKS)
         self.blocks = []
+        self.prefix = 0
         self.quiet = 0
         self.voiced = 0
 
@@ -50,6 +52,7 @@ class Utterance:
         started = voiced and not self.blocks
         if started:
             self.blocks.extend(self.lead)
+            self.prefix = len(self.lead)
             self.lead.clear()
         if not self.blocks and not voiced:
             self.lead.append(block)
@@ -57,10 +60,14 @@ class Utterance:
         self.blocks.append(block)
         self.voiced += int(voiced)
         self.quiet = 0 if voiced else self.quiet+1
-        if self.quiet < END_SILENCE and len(self.blocks) < 375:
+        if self.quiet < END_SILENCE and len(self.blocks)-self.prefix < 375:
             return started, None
         data = b"".join(self.blocks) if self.voiced >= 4 else b""
+        prior = self.blocks
         self.reset()
+        if not data:
+            # A tentative onset can be the first soft syllable of the next turn.
+            self.lead.extend(prior[-PREROLL_BLOCKS:])
         return started, data
 
 
@@ -71,8 +78,9 @@ class Recognizer:
                                   cpu_threads=4, local_files_only=True)
 
     def text(self, pcm):
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)/32768
-        segments, _ = self.model.transcribe(samples, language="en", beam_size=1,
+        # Provide a short acoustic baseline even when speech starts at the first captured sample.
+        samples = np.pad(np.frombuffer(pcm, dtype="<i2").astype(np.float32)/32768, (RATE//4, 0))
+        segments, _ = self.model.transcribe(samples, language="en", beam_size=5,
                                             condition_on_previous_text=False, vad_filter=False)
         return " ".join(segment.text.strip() for segment in segments).strip()
 
@@ -164,7 +172,10 @@ class Audio:
                     source_name = default.stdout.strip()
             except (OSError, subprocess.TimeoutExpired):
                 pass  # Systems without a PulseAudio server can use GStreamer's default input.
-        source = ["pulsesrc", f"device={source_name}"] if source_name else ["autoaudiosrc"]
+        # Leave the Pulse stream unpinned so the desktop can move it when the default changes.
+        source = ["pulsesrc"] if source_name else ["autoaudiosrc"]
+        if self.mic_source:
+            source.append(f"device={self.mic_source}")
         command = ["gst-launch-1.0", "-q", *source, "!", "audioconvert", "!", "audioresample", "!",
                    "audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved", "!", "fdsink", "fd=1"]
         with self.cv:
@@ -187,7 +198,7 @@ class Audio:
                 if len(pending) < 2*BLOCK:
                     continue
                 if first_block:
-                    source_label = f" ({source_name})" if source_name else ""
+                    source_label = f" ({self.mic_source})" if self.mic_source else " (system default)"
                     self.capture_status = f"Microphone connected{source_label}. Listening for speech."
                     self.service.device_status(self.capture_status)
                     first_block = False
@@ -238,7 +249,7 @@ class Audio:
                 text = self.recognizer.text(segment)
                 with self.cv:
                     if text and not self.done:
-                        self.words = None  # A new confirmed turn supersedes queued playback.
+                        self.discard_pending("a new speech turn arrived")
                         if self.output:
                             self.output.cancelled.set()
                         self.service.submit_transcript(text)
@@ -252,10 +263,27 @@ class Audio:
                     self.service.listening(self.hearing or bool(self.segments))
                     self.cv.notify_all()
 
-    def say(self, caption_id, words):
+    def skipped(self, caption_id, reason):
+        self.service.playback_result(caption_id, "interrupted")
+        self.service.device_status(f"Reply skipped: {reason}.")
+
+    def discard_pending(self, reason):
+        if self.words:
+            self.skipped(self.words[0], reason)
+            self.words = None
+
+    def say(self, caption_id, words, at=None):
         with self.cv:
-            if self.voice and not (self.done or self.muted):
-                self.words = (caption_id,words,time.monotonic()+10)
+            if not self.voice or self.done:
+                return
+            remaining = 10 if at is None else 10 - max(0, time.time()-at)
+            if self.muted:
+                self.skipped(caption_id, "speaker muted")
+            elif remaining <= 0:
+                self.skipped(caption_id, "caption expired before playback")
+            else:
+                self.discard_pending("a newer reply arrived")
+                self.words = (caption_id, words, time.monotonic()+remaining)
                 self.cv.notify_all()
 
     def toggle_mute(self):
@@ -263,7 +291,8 @@ class Audio:
             return
         with self.cv:
             self.muted = not self.muted
-            self.words = None
+            if self.muted:
+                self.discard_pending("speaker muted")
             if self.muted and self.output:
                 self.output.cancelled.set()
             self.cv.notify_all()
@@ -283,7 +312,8 @@ class Audio:
                     return
                 caption_id, words, expiry = self.words
                 self.words = None
-                if self.muted or time.monotonic() >= expiry:
+                if time.monotonic() >= expiry:
+                    self.skipped(caption_id, "caption expired while waiting to speak")
                     continue
                 playback = self.output = Playback(self.device, self.voice.rate)
             try:
@@ -291,9 +321,16 @@ class Audio:
                     if playback.cancelled.is_set():
                         break
                     pcm = b"".join(self.voice.samples(phrase, playback.cancelled.is_set))
-                    if not pcm or playback.cancelled.is_set():
-                        continue
-                    track = self.aligner.track(phrase, pcm, self.voice.rate) if self.aligner else None
+                    if playback.cancelled.is_set():
+                        break
+                    if not pcm:
+                        raise RuntimeError("Voice produced no audio")
+                    track = None
+                    if self.aligner:
+                        try:
+                            track = self.aligner.track(phrase, pcm, self.voice.rate)
+                        except Exception as exc:
+                            self.service.device_status(f"Lip sync unavailable for this phrase: {exc}")
                     with self.cv:
                         self.cv.wait_for(lambda: playback.cancelled.is_set() or
                                          (not self.hearing and not self.decoding and not self.segments))
@@ -302,13 +339,15 @@ class Audio:
                 interrupted = playback.cancelled.is_set()
                 self.service.playback_result(caption_id, "interrupted" if interrupted else "delivered")
                 self.service.device_status("Playback interrupted." if interrupted else "Playback completed.")
-            except (OSError, RuntimeError, ValueError, self.device.PortAudioError) as exc:
+            except Exception as exc:
                 interrupted = playback.cancelled.is_set()
                 self.service.playback_result(caption_id, "interrupted" if interrupted else "failed")
                 self.service.device_status("Playback interrupted." if interrupted else f"Playback failed: {exc}")
             finally:
                 try:
                     playback.close()
+                except Exception as exc:
+                    self.service.device_status(f"Could not close speaker stream: {exc}")
                 finally:
                     with self.cv:
                         if playback.audible_until:

@@ -27,8 +27,7 @@ def run_headless(service, audio, camera, simulated):
                 for event_id, _, kind, text in packet["events"]:
                     print(f"[{kind}] {text}", flush=True)
                 for caption, at, text in packet["playback"]:
-                    if time.time() - at < 10:
-                        audio.say(caption, text)
+                    audio.say(caption, text, at)
                 time.sleep(0.2)
         except KeyboardInterrupt:
             pass
