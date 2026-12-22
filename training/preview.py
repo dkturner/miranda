@@ -10,7 +10,7 @@ from app.overlay import font
 from app.viewer import Surface
 from .body import (Body, TARGETS, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS,
                    perturb_excitation)
-from .ppo import POLICY_INTERVAL, Policy
+from .ppo import Policy
 from .learn import (training_device, load, energy_weight, set_energy_weight, DEFAULT_ENERGY_WEIGHT,
                     ENERGY_WEIGHT_STEP, MAX_ENERGY_WEIGHT, actuation_noise, set_actuation_noise,
                     DEFAULT_NOISE_PERCENT, NOISE_STEP_PERCENT, MAX_NOISE_PERCENT, EVALUATION_NOISE_SEED,
@@ -108,7 +108,7 @@ class Readout:
         pen.text((28, 80), reason, font=font(13), fill="#b9c5c9")
 
         pen.rounded_rectangle((16, 115, 336, 299), 8, fill="#152326")
-        pen.text((28, 124), "Training loss", font=font(15, True), fill="#edf2ec")
+        pen.text((28, 124), "Task loss per second", font=font(15, True), fill="#edf2ec")
         if losses:
             pen.text((324, 124), f"{losses[-1]:.3f}", anchor="rt", font=font(15), fill="#b8ddcb")
             lo, hi = min(losses), max(losses)
@@ -125,7 +125,7 @@ class Readout:
                 for i, (a, b) in enumerate(zip(points, points[1:])):
                     next_generation = latest - len(losses) + i + 2
                     if (weights[i] == weights[i+1] and noise_history[i] == noise_history[i+1]
-                            and duration_history[i] == duration_history[i+1] and tasks[i] == tasks[i+1]
+                            and tasks[i] == tasks[i+1]
                             and next_generation != holding_since):
                         pen.line((a, b), fill="#8aded0", width=2)
                     else:
@@ -223,7 +223,7 @@ def posture_scene(device, subpass):
     return graph, lighting, stage, avatar_draw, rigs, skin
 
 
-def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None):
+def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None, config=None):
     window = direct.Window(title="Miranda | Posture training", width=960, height=720)
     try:
         subpass = window.add_render_pass().add_subpass()
@@ -242,7 +242,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None)
         live_noise_rng = torch.Generator(device=place).manual_seed(seed)
         replay_noise_rng = torch.Generator(device=place)
         torch.manual_seed(seed)
-        net = Policy(env).to(place).eval()
+        net = Policy(env, config).to(place).eval()
         worker = start_worker(skin.bind, actions)
         generation, actor_generation, reason = 0, None, "Starting episode"
         measured = None
@@ -354,7 +354,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None)
                 fell = False
                 while env.ticks < target:
                     with torch.no_grad():
-                        if env.ticks % POLICY_INTERVAL == 0:
+                        if env.ticks % net.layout["policy_interval"] == 0:
                             excitation = net.actor(env.observe()).sigmoid()
                         _, falls = env.step(perturb_excitation(excitation, episode_noise, noise_rng))
                     if not env.valid[0] or (mode == "live" and falls[0]):

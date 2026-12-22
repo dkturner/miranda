@@ -5,7 +5,9 @@ import signal
 import time
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
+from functools import lru_cache
 from tempfile import NamedTemporaryFile
 
 import numpy as np
@@ -15,6 +17,8 @@ from hotfish import direct
 
 from .body import Body, TARGETS, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
 from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, rank
+from .collection import Collector
+from .settings import PPOSettings
 from .ppo import Policy, rollout, update
 
 
@@ -121,22 +125,23 @@ def validate_cohort(state, policy, path):
     return state
 
 
-def initialize_cohort(env, task, path, old_crouch):
+def initialize_cohort(env, task, path, old_crouch, config=None):
     sources = [path.with_name("controller.pt"), path.with_name("controller.npz")]
     if old_crouch is not None:
         sources.extend((old_crouch, old_crouch.with_suffix(".npz")))
     for source in sources:
         if source.exists():
             raise ValueError(f"Prior actuator experiment at {source}. Use a fresh --run-dir.")
-    policy = Policy(env)
+    count = config.members if config else COHORT_SIZE
+    policy = Policy(env, config)
     state = dict(format="cohort-muscles-v1", task=task, layout=policy.layout, generation=0, best_generation=0,
-                 members=[], evaluations=[None]*COHORT_SIZE, next_id=COHORT_SIZE+1, cursor=0,
+                 members=[], evaluations=[None]*count, next_id=count+1, cursor=0,
                  pool_updates=0, protected_id=None, champion_id=1, champion_eval=None,
                  seconds=0., score=-1., loss_history=[], loss_weights=[], mean_work_j=None,
                  mean_hold_j=None, holding_since=1, energy_weight=DEFAULT_ENERGY_WEIGHT)
-    for slot in range(COHORT_SIZE):
+    for slot in range(count):
         if slot:
-            policy = Policy(env)
+            policy = Policy(env, config)
             with torch.no_grad():
                 policy.actor[-1].bias.add_(torch.randn_like(policy.actor[-1].bias), alpha=.06)
         state["members"].append(member(slot+1, policy, state["generation"]))
@@ -144,11 +149,18 @@ def initialize_cohort(env, task, path, old_crouch):
     return state
 
 
-def trial_means(trials):
+@lru_cache(maxsize=16)
+def selection_leans(generation, seed):
+    epoch = generation // 10
+    rng = np.random.default_rng(np.random.SeedSequence([seed, epoch, 713]))
+    return EVALUATION_LEANS + tuple(map(tuple, rng.uniform(-.045,.045,(2,2)).tolist()))
+
+
+def trial_means(trials, starts=None):
     # Each row is one policy's two evaluation starts, in the same order for
     # standalone reassessment and the regular incumbent/challenger comparison.
     values = torch.stack((trials.duration, trials.reward, trials.work_j + trials.hold_j), dim=-1)
-    return values.reshape(-1, len(EVALUATION_LEANS), 3).mean(dim=1).tolist()
+    return values.reshape(-1, starts or len(EVALUATION_LEANS), 3).mean(dim=1).tolist()
 
 
 def assessment(means, weight, noise, duration):
@@ -183,21 +195,25 @@ def series_assessment(rows, weight, noise, duration):
     return combined
 
 
-def evaluate_series(worlds, policy, tilts, weight, ready, champion, generator, noise, duration, groups=1):
+def evaluate_series(worlds, policy, tilts, weight, ready, champion, generator, noise, duration, groups=1, interval=4):
     trials = {}
+    starts = len(tilts)//(2 if policy is not None else groups)
     for key, world in worlds.items():
+        extra = None
+        if starts > len(EVALUATION_LEANS):
+            extra = (len(EVALUATION_LEANS), torch.Generator(device=world.place).manual_seed(EVALUATION_NOISE_SEED+1))
         sampled = rollout(world, policy, tilts, weight, ready, champion=champion, noise_groups=groups,
                           generator=generator.manual_seed(EVALUATION_NOISE_SEED),
-                          noise_percent=noise, duration_seconds=duration)
+                          noise_percent=noise, duration_seconds=duration, interval=interval, extra_noise=extra)
         if sampled is None:
             return None
-        trials[key] = trial_means(sampled[0])
+        trials[key] = trial_means(sampled[0], starts)
     return [dict(zip(trials, row)) for row in zip(*trials.values(), strict=True)]
 
 
 def cohort_paths(run_dir=None):
     if run_dir is None:
-        base = Path("training/runs/balance-v2")
+        base = Path("training/runs/ppo-v3")
         crouch = base / "targets" / "crouch"
     else:
         base = Path(run_dir)
@@ -210,14 +226,14 @@ def training_worker(*args):
     train(*args)
 
 
-def train(bind, path, num_envs, seed, generations, stop, pause=None, backend="auto", task="standing", old_crouch=None, first_generation=None):
+def train(bind, path, num_envs, seed, generations, stop, pause=None, backend="auto", task="standing", old_crouch=None, first_generation=None, config=None):
     if path.name == "controller.pt":
         raise ValueError(f"Prior controller path {path}. Use a fresh --run-dir for muscle training.")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         # Also exclude older trainers still running against this directory.
         with FileLock(str(path.with_name("controller.npz.lock")), timeout=0):
-            run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation)
+            run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config)
     except Timeout as error:
         raise RuntimeError(f"Another trainer is writing to {path.parent}") from error
 
@@ -233,7 +249,9 @@ def training_device(device, backend):
     return torch.device("cpu")
 
 
-def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation):
+def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config):
+    persisted = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else None
+    config = config or PPOSettings(**(persisted or {}).get("ppo_settings", {}))
     device = direct.Device()
     place = training_device(device, backend)
     if place.type == "cpu":
@@ -246,23 +264,29 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
     body = Body(bind)
     actions = action_series(task)
     task = "+".join(actions)
-    per_action = (num_envs + len(actions)-1) // len(actions)
-    worlds = {key: TARGETS[key](device, body, per_action, place) for key in actions}
-    assess = {key: TARGETS[key](device, body, 2*len(EVALUATION_LEANS), place) for key in actions}
+    lane_count = max(num_envs, len(actions))
+    quotas = {key: lane_count//len(actions) + int(i < lane_count%len(actions)) for i,key in enumerate(actions)}
+    worlds = {key: TARGETS[key](device, body, n, place) for key,n in quotas.items()}
+    assess = {key: TARGETS[key](device, body, 2*len(selection_leans(0, seed)), place) for key in actions}
     first_world = worlds[actions[0]]
-    policy = Policy(first_world).to(place)
-    if path.exists():
-        state = load(path, policy, actions[0])
+    policy = Policy(first_world, config).to(place)
+    if persisted is not None:
+        state = validate_cohort(persisted, policy, path)
+        if "ppo_settings" not in state or PPOSettings(**state["ppo_settings"]) != config:
+            raise ValueError("PPO settings differ from saved cohort. Use a fresh --run-dir.")
     else:
-        state = initialize_cohort(first_world, task, path, old_crouch)
+        state = initialize_cohort(first_world, task, path, old_crouch, config)
+        state["ppo_settings"] = asdict(config)
+    count = len(state["members"])
     previous_actions = state.get("actions", [state["task"]])
     if list(actions) != previous_actions:
         # Reserve the outgoing champion only when removing an action.
         departing = set(previous_actions).difference(actions)
-        state["protected_id"] = state["champion_id"] if departing and state["champion_eval"] else None
-        state.update(task=task, evaluations=[None]*COHORT_SIZE, champion_eval=None,
+        state["protected_id"] = state["champion_id"] if count > 1 and departing and state["champion_eval"] else None
+        state.update(task=task, evaluations=[None]*count, champion_eval=None,
                      seconds=0., score=-1., mean_hold_j=None, mean_work_j=None, mean_stand_s=None, mean_action_seconds={})
-    state["actions"] = list(actions)
+    state.update(actions=list(actions), ppo_settings=asdict(config), training_seed=seed, num_envs=num_envs, lane_quotas=quotas,
+                 resume_boundary="fresh episodes")
     if "tilt_rng" in state:
         rng.bit_generator.state = json.loads(state["tilt_rng"])
         if state["rng_backend"] == place.type:
@@ -274,6 +298,8 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
     for actor, entry in zip(elites, state["members"]):
         actor.load_state_dict(entry["best"])
     champion_worlds = {}
+    collectors = {}
+    reusable_worlds = worlds.copy()
 
     def pool_actor(obs):
         return torch.cat([actor(chunk) for actor, chunk in zip(elites, obs.chunk(len(elites)))])
@@ -300,7 +326,8 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         while not stop.is_set():
             weight, noise, duration = settings()
             previous = state["evaluations"]
-            if all(item and item.get("by_action", {}).keys() == worlds.keys()
+            starts = selection_leans(state["generation"], seed)
+            if state.get("selection_leans") == starts and all(item and item.get("by_action", {}).keys() == worlds.keys()
                    and (item["noise_percent"], item["duration_seconds"]) == (noise, duration)
                    for item in previous):
                 if all(item["energy_weight"] == weight for item in previous):
@@ -309,7 +336,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
                          for item in previous]
             else:
                 if not champion_worlds:
-                    champion_worlds.update({key: TARGETS[key](device, body, len(elites)*len(EVALUATION_LEANS), place)
+                    champion_worlds.update({key: TARGETS[key](device, body, len(elites)*len(starts), place)
                                             for key in actions})
 
                 def keep_trial():
@@ -320,8 +347,8 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
                             pause.acknowledged.clear()
                     return not stop.is_set() and settings()[1:] == (noise, duration)
 
-                means = evaluate_series(champion_worlds, None, EVALUATION_LEANS*len(elites), weight, keep_trial,
-                                        pool_actor, champion_rng, noise, duration, groups=len(elites))
+                means = evaluate_series(champion_worlds, None, starts*len(elites), weight, keep_trial,
+                                        pool_actor, champion_rng, noise, duration, groups=len(elites), interval=config.interval)
                 if means is None:
                     continue
 
@@ -329,7 +356,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
             if (latest_noise, latest_duration) != (noise, duration):
                 continue
             results = [series_assessment(row, weight, noise, duration) for row in means]
-            state.update(evaluations=results, duration_seconds=duration,
+            state.update(evaluations=results, selection_leans=starts, duration_seconds=duration,
                          **champion_fields(state["members"], results, state["champion_id"]))
             # Member weights, optimizer and RNG here are the last committed
             # generation. Training works on private copies between checkpoints.
@@ -349,7 +376,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
             first_generation.value = initial
         initial = first_generation.value
     target = None if generations is None else initial + generations
-    print(f"PPO on {place}; Hotfish on {device.adapter.name}; {per_action} episodes per action ({task}). "
+    print(f"PPO on {place}; Hotfish on {device.adapter.name}; {config.block_steps} decisions per lane, quotas {quotas} ({task}). "
           f"Starting at generation {state['generation']}.", flush=True)
     while (target is None or state["generation"] < target) and ready():
         weight, noise, duration = settings(force=True)
@@ -359,28 +386,39 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         optimizer = torch.optim.Adam(policy.parameters(), lr=3e-4, eps=1e-5)
         if learner["optimizer"] is not None:
             optimizer.load_state_dict(deepcopy(learner["optimizer"]))
+        started = time.perf_counter()
         samples = {}
-        for key, world in worlds.items():
-            sample = rollout(world, policy, rng.uniform(-.035, .035, (per_action, 2)), weight,
-                             lambda: ready() and settings()[2] == duration,
-                             generator=generator, noise_percent=noise, duration_seconds=duration)
+        # Lanes continue across policy blocks. Every action in the block is
+        # drawn from this learner before any optimizer step.
+        for key in actions:
+            identity = (learner["id"], key)
+            if identity not in collectors:
+                world = reusable_worlds.pop(key, None)
+                if world is None:
+                    world = TARGETS[key](device, body, quotas[key], place)
+                collectors[identity] = Collector(world, rng.uniform(-.035, .035, (world.batch, 2)),
+                                                 horizon=config.episode_decisions)
+            sample = collectors[identity].collect(policy, generator, rng, weight, noise, ready)
             if sample is None:
                 break
             samples[key] = sample
+        collection_seconds = time.perf_counter()-started
         if len(samples) != len(actions):
             continue
         batches = [collected for _, collected in samples.values()]
         batch = tuple(torch.cat(tensors) for tensors in zip(*batches, strict=True))
+        started = time.perf_counter()
         ppo_loss = update(policy, optimizer, batch, generator, ready)
+        optimization_seconds = time.perf_counter()-started
         if ppo_loss is None:
             break
         # Keep this generation's rollout statistics under its original settings.
         # Rank both actors under the latest requested settings, even after a pause.
         while not stop.is_set():
             eval_weight, eval_noise, eval_duration = settings(force=True)
-            evaluated = evaluate_series(assess, policy, EVALUATION_LEANS*2, eval_weight,
+            evaluated = evaluate_series(assess, policy, state["selection_leans"]*2, eval_weight,
                                         lambda: ready() and settings()[1:] == (eval_noise, eval_duration),
-                                        elites[slot], evaluation_rng, eval_noise, eval_duration)
+                                        elites[slot], evaluation_rng, eval_noise, eval_duration, interval=config.interval)
             eval_weight, latest_noise, latest_duration = settings(force=True)
             if evaluated is not None and (latest_noise, latest_duration) == (eval_noise, eval_duration):
                 break
@@ -409,25 +447,35 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         losses = []
         for key, (episodes, _) in samples.items():
             maximum = TARGETS[key].max_reward_per_second
-            gap = duration * maximum - episodes.fitness(weight).mean().item()
+            span = config.block_steps*config.interval/60
+            gap = maximum - episodes.fitness(weight).mean().item()/span
             losses.append(gap / maximum if len(actions) > 1 else gap)
         loss = sum(losses) / len(losses)
-        times = {key: ep.duration.mean().item() for key, (ep, _) in samples.items()}
+        times = {key: (ep.muscle_report["completed_seconds"]/ep.muscle_report["resets"]
+                       if ep.muscle_report["resets"] else None) for key,(ep,_) in samples.items()}
+        reports = [ep.muscle_report for ep,_ in samples.values()]
+        resets = sum(r["resets"] for r in reports)
+        avg_seconds = sum(r["completed_seconds"] for r in reports)/resets if resets else None
         mean_work = sum(ep.work_j.mean().item() for ep, _ in samples.values()) / len(actions)
         mean_hold = sum(ep.hold_j.mean().item() for ep, _ in samples.values()) / len(actions)
         prior_noise = state.get("loss_noise", [0.] * len(state["loss_history"]))
         prior_durations = state.get("loss_durations", [DEFAULT_DURATION_SECONDS] * len(state["loss_history"]))
-        state.update(generation=generation, muscle_reports={key: ep.muscle_report for key, (ep, _) in samples.items()},
+        state.update(generation=generation, ppo_metrics=dict(policy.update_metrics, samples=len(batch[0]),
+                     collection_seconds=collection_seconds, optimization_seconds=optimization_seconds,
+                     decisions_per_second=len(batch[0])/collection_seconds), muscle_reports={key: ep.muscle_report for key, (ep, _) in samples.items()},
                      loss_tasks=(state.get("loss_tasks", []) + [task])[-LOSS_WINDOW:],
-                     mean_stand_s=sum(times.values()) / len(times), mean_action_seconds=times, noise_percent=noise,
+                     mean_stand_s=avg_seconds, mean_action_seconds=times, noise_percent=noise,
                      duration_seconds=eval_duration, loss_durations=(prior_durations + [duration])[-LOSS_WINDOW:],
                      loss_noise=(prior_noise + [noise])[-LOSS_WINDOW:],
                      mean_hold_j=mean_hold,
                      energy_weight=weight, mean_work_j=mean_work, ppo_loss=ppo_loss,
                      loss_history=(state["loss_history"] + [loss])[-LOSS_WINDOW:],
                      loss_weights=(state["loss_weights"] + [weight])[-LOSS_WINDOW:])
-        if all(results):
+        if count > 1 and all(results):
             evolve(state, policy, generator)
+            live_ids = {entry["id"] for entry in state["members"]}
+            for identity in [k for k in collectors if k[0] not in live_ids]:
+                reusable_worlds[identity[1]] = collectors.pop(identity).env
             for i, result in enumerate(results):
                 if result is None:
                     elites[i].load_state_dict(state["members"][i]["best"])
@@ -435,5 +483,5 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         refresh_champion()
         print(f"Generation {generation:5d} | trained #{learner['id']} | {task} champion #{state['champion_id']} | "
               f"{state['seconds']:.2f}/{eval_duration} s | PPO loss {ppo_loss:.4f} | "
-              f"mean balanced {state['mean_stand_s']:.2f} s | champion score {state['score']:.3f}", flush=True)
+              f"{len(batch[0])} decisions | champion score {state['score']:.3f}", flush=True)
     device.wait_idle()

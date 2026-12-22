@@ -13,12 +13,40 @@ from .body import DT, DEFAULT_DURATION_SECONDS, GOAL_FIELDS, perturb_excitation
 POLICY_INTERVAL = 4  # 15 decisions per simulated second.
 
 
-def network(inputs, outputs):
-    return nn.Sequential(nn.Linear(inputs, 24), nn.Tanh(), nn.Linear(24, outputs))
+class ObservationNorm(nn.Module):
+    """Parallel running moments, updated only between PPO updates."""
+    def __init__(self, inputs, mask):
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(inputs))
+        self.register_buffer("variance", torch.ones(inputs))
+        self.register_buffer("count", torch.tensor(0., dtype=torch.float64))
+        self.register_buffer("continuous", torch.tensor(mask, dtype=torch.bool))
+
+    @torch.no_grad()
+    def fit_block(self, obs):
+        var, mean = torch.var_mean(obs, dim=0, unbiased=False)
+        total = self.count + len(obs)
+        fraction = (len(obs)/total).to(mean.dtype)
+        delta = mean-self.mean
+        self.variance.copy_(self.variance*(1-fraction) + var*fraction + delta.square()*fraction*(1-fraction))
+        self.mean.add_(fraction*delta)
+        self.count.copy_(total)
+
+    def forward(self, x):
+        scaled = ((x-self.mean)*self.variance.clamp_min(.01).rsqrt()).clamp(-10, 10)
+        return torch.where(self.continuous, scaled, x)
+
+
+def network(inputs, outputs, hidden, mask=None):
+    layers = [] if mask is None else [ObservationNorm(inputs, mask)]
+    for width in hidden:
+        layers.extend((nn.Linear(inputs, width), nn.Tanh()))
+        inputs = width
+    return nn.Sequential(*layers, nn.Linear(inputs, outputs))
 
 
 class Policy(nn.Module):
-    def __init__(self, env):
+    def __init__(self, env, config=None):
         super().__init__()
         inputs, outputs = env.observe().shape[1], env.body.actions
         body = env.body
@@ -54,8 +82,16 @@ class Policy(nn.Module):
                 velocity_gain=balance.VELOCITY_GAIN, max_excitation=balance.STANCE_LIMIT))
         if getattr(body, "knee_settings", None):
             self.layout["knee_joint_settings"] = dict(body.knee_settings)
-        self.actor = network(inputs, outputs)
-        self.critic = network(inputs, 1)
+        self.config = config
+        hidden = (256, 256, 128) if config and config.architecture == "wide" else (24,)
+        mask = None
+        if config:
+            self.layout.update(version=6, hidden=list(hidden), policy_interval=config.interval,
+                               normalization="running-continuous-v1")
+            selectors = {"stand", "crouch", "walk", "sit", "grasp"}
+            mask = [name not in selectors for name in channels] if len(channels) == inputs else [True]*inputs
+        self.actor = network(inputs, outputs, hidden, mask)
+        self.critic = network(inputs, 1, hidden, mask)
         self.log_std = nn.Parameter(torch.full((outputs,), -.9))
         nn.init.orthogonal_(self.actor[-1].weight, gain=.03)
         nn.init.constant_(self.actor[-1].bias, -1.)
@@ -87,91 +123,49 @@ class EpisodeResult:
         return self.reward - weight*(self.work_j + self.hold_j)/1000
 
 
-def gae(rewards, values, continuing, gamma=.99, lam=.95):
-    # Episodes end on a fall or at the configured episode horizon.
-    advantages = torch.empty_like(rewards)
-    carry = next_value = torch.zeros_like(values[0])
-    for t in reversed(range(len(rewards))):
-        discount = gamma * continuing[t]
-        delta = rewards[t] + discount*next_value - values[t]
-        carry = delta + discount*lam*carry
+def gae(rewards, values, final_values, bootstrap, trace, gamma=.99, lam=.95):
+    """The final observation for each decision precedes any lane reset."""
+    delta = rewards + gamma*torch.where(bootstrap, final_values, 0.) - values
+    advantages = torch.empty_like(values)
+    carry = torch.zeros_like(values[0])
+    for t in reversed(range(len(values))):
+        carry = delta[t] + gamma*lam*torch.where(trace[t], carry, 0.)
         advantages[t] = carry
-        next_value = values[t]
     return advantages
 
 
 @torch.no_grad()
-def rollout(env, policy, tilts, weight, ready, *, generator=None, champion=None, noise_percent=0.,
-            duration_seconds=DEFAULT_DURATION_SECONDS, noise_groups=1):
-    """Collect training episodes, paired trials, or standalone champion trials (policy=None)."""
-    paired = champion is not None and policy is not None
+def rollout(env, policy, tilts, weight, ready, *, generator=None, champion, noise_percent=0.,
+            duration_seconds=DEFAULT_DURATION_SECONDS, noise_groups=1, interval=POLICY_INTERVAL, extra_noise=None):
+    """Evaluate matched champion and challenger episodes with frozen statistics."""
     env.reset(tilts)
+    paired = policy is not None
     alive = torch.ones(env.batch, dtype=torch.bool, device=env.place)
     totals = torch.zeros((4, env.batch), device=env.place)
-    diagnostic_sum = peak_raw = None
-    live_ticks = totals.new_zeros(())
-    steps = []
-    limit = round(duration_seconds / DT)
-    for t in range(0, limit, POLICY_INTERVAL):
+    limit = round(duration_seconds/DT)
+    for t in range(0, limit, interval):
         obs = env.observe()
-        if champion is None:
-            mean = policy.actor(obs)
-            noise = torch.randn(mean.shape, generator=generator, device=env.place)
-            action = mean + noise*policy.log_std.clamp(-4, 1).exp()
-            logp, value = policy.log_probability(mean, action), policy.value(obs)
-        elif paired:
+        if paired:
             old, new = obs.chunk(2)
-            action = torch.cat((champion(old), policy.actor(new)))
+            logits = torch.cat((champion(old), policy.actor(new)))
         else:
-            action = champion(obs)
-        target = action.sigmoid()
-        decision_alive = alive
-        decision_reward = torch.zeros_like(totals[0])
-        for _ in range(min(POLICY_INTERVAL, limit-t)):
+            logits = champion(obs)
+        target = logits.sigmoid()
+        for _ in range(min(interval, limit-t)):
             if not ready():
                 return None
-            excitation = perturb_excitation(target, noise_percent, generator, paired=paired, groups=noise_groups)
+            excitation = perturb_excitation(target, noise_percent, generator, paired=paired, groups=noise_groups,
+                                             extra_noise=extra_noise)
             reward, fall = env.step(excitation)
-            if champion is None and hasattr(env, "muscle_diagnostics"):
-                valid = alive & env.valid
-                metrics = torch.where(valid[:, None, None], env.muscle_diagnostics, 0.).sum(0)
-                diagnostic_sum = metrics if diagnostic_sum is None else diagnostic_sum + metrics
-                peak = torch.where(valid[:, None], env.peak_raw_nm, 0.).amax(0)
-                peak_raw = peak if peak_raw is None else torch.maximum(peak_raw, peak)
-                live_ticks += valid.sum()
-            continuing = alive & ~fall
-            work = torch.where(alive & env.valid, env.work_j, 0.)
-            hold = torch.where(alive & env.valid, env.hold_j, 0.)
-            reward = torch.where(continuing, reward, 0.)
-            totals[0] += reward
-            totals[1] += continuing
-            totals[2] += work
-            totals[3] += hold
-            # Preserve the full energy estimate in the score. For learning, bound the
-            # effort cost so an early fall cannot save more than staying upright earns.
-            decision_reward += reward - (weight*(work+hold)/1000).clamp_max(.5*DT) - 2.*(alive & fall)
-            alive = continuing
-        if champion is None:
-            steps.append((obs, action, logp, value, decision_reward, decision_alive, alive))
+            valid = alive & env.valid
+            alive = valid & ~fall
+            totals[0] += torch.where(alive, reward, 0.)
+            totals[1] += alive
+            totals[2] += torch.where(valid, env.work_j, 0.)
+            totals[3] += torch.where(valid, env.hold_j, 0.)
         if not alive.any().item():
             break
-    result = EpisodeResult(totals[0], totals[1]*DT, totals[2], totals[3])
-    if diagnostic_sum is not None:
-        averages = (diagnostic_sum/live_ticks.clamp_min(1)).T.tolist()
-        names = ("active_pull", "passive_pull", "raw_Nm", "saturation_fraction", "reflex_delta", "active_W")
-        result.muscle_report = dict(zip(names, averages))
-        result.muscle_report["peak_abs_raw_Nm"] = peak_raw.tolist()
-        result.muscle_report["mean_joint_work_J"] = result.work_j.mean().item()
-        result.muscle_report["mean_holding_J"] = result.hold_j.mean().item()
-        result.muscle_report["mean_active_effort_J"] = (diagnostic_sum[:, -1].sum()*DT/env.batch).item()
-    if champion is not None:
-        return result, None
-    obs, actions, logp, values, rewards, mask, continuing = map(torch.stack, zip(*steps))
-    adv = gae(rewards, values, continuing)
-    returns = (adv + values)[mask]
-    adv = adv[mask]
-    adv = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-6)
-    return result, (obs[mask], actions[mask], logp[mask], returns, adv)
+    return EpisodeResult(totals[0], totals[1]*DT, totals[2], totals[3]), None
 
 
 def update(policy, optimizer, batch, generator, ready):
@@ -179,7 +173,7 @@ def update(policy, optimizer, batch, generator, ready):
     losses = []
     for _ in range(4):
         order = torch.randperm(len(obs), generator=generator, device=obs.device)
-        for idx in order.split(256):
+        for idx in order.split(policy.config.minibatch if policy.config else 256):
             if not ready():
                 return None
             logp = policy.log_probability(policy.actor(obs[idx]), actions[idx])
@@ -194,4 +188,16 @@ def update(policy, optimizer, batch, generator, ready):
             nn.utils.clip_grad_norm_(policy.parameters(), .5, error_if_nonfinite=True)
             optimizer.step()
             losses.append(loss.detach())
+    with torch.no_grad():
+        change = policy.log_probability(policy.actor(obs), actions) - old_logp
+        prediction = policy.value(obs)
+        variance = returns.var(unbiased=False)
+        policy.update_metrics = dict(approx_kl=((change.exp()-1)-change).mean().item(),
+                                     clip_fraction=((change.exp()-1).abs() > .2).float().mean().item(),
+                                     explained_variance=(1-(returns-prediction).var(unbiased=False)/variance).item()
+                                     if variance.item() > 1e-12 else None,
+                                     action_std=policy.log_std.clamp(-4, 1).exp().mean().item())
+        if policy.config:
+            policy.actor[0].fit_block(obs)
+            policy.critic[0].load_state_dict(policy.actor[0].state_dict())
     return torch.stack(losses).mean().item()

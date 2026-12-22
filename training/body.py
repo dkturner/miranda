@@ -228,14 +228,22 @@ class Body:
         return self._geometries[key]
 
 
-def perturb_excitation(excitation, noise_percent, generator, *, paired=False, groups=1):
+def perturb_excitation(excitation, noise_percent, generator, *, paired=False, groups=1, extra_noise=None):
     """Add independent muscle noise before activation dynamics, in percent of full excitation."""
     if noise_percent == 0:
         return excitation
     # Evaluation runs the incumbent and challenger on identical disturbances.
     groups = 2 if paired else groups
     shape = (excitation.shape[0] // groups, excitation.shape[1])
-    noise = torch.randn(shape, dtype=excitation.dtype, device=excitation.device, generator=generator)
+    if extra_noise is None:
+        noise = torch.randn(shape, dtype=excitation.dtype, device=excitation.device, generator=generator)
+    else:
+        # Keep the original regression leans on their original random stream.
+        fixed_count, extra_generator = extra_noise
+        options = dict(dtype=excitation.dtype, device=excitation.device)
+        fixed = torch.randn((fixed_count, shape[1]), generator=generator, **options)
+        extra = torch.randn((shape[0]-fixed_count, shape[1]), generator=extra_generator, **options)
+        noise = torch.cat((fixed, extra))
     if groups > 1:
         noise = noise.repeat(groups, 1)
     return (excitation + noise * (noise_percent / 100)).clamp(0, 1)
@@ -370,11 +378,20 @@ class Standing:
         raw = bytearray(view.buffer.get_data(view.offset, view.byte_size))
         return torch.frombuffer(raw, dtype=torch.float32).reshape(tuple(view.shape))
 
-    def reset(self, tilt=(0., 0.)):
-        self.world.reset()
-        tilts = np.broadcast_to(tilt, (self.batch, 2))
+    def reset(self, tilt=(0., 0.), *, instances=None):
+        full = instances is None
+        lanes = list(range(self.batch)) if full else list(instances)
+        if not lanes:
+            return
+        if len(set(lanes)) != len(lanes) or min(lanes) < 0 or max(lanes) >= self.batch:
+            raise ValueError("Invalid reset lane indices")
+        tilts = np.broadcast_to(tilt, (len(lanes), 2))
+        if full:
+            self.world.reset()
+        else:
+            self.world.reset(lanes)
         origins, velocities, spins = [], [], []
-        for instance, angles in enumerate(tilts):
+        for instance, angles in zip(lanes, tilts, strict=True):
             # Pitch about the ankles. A lateral push supplies the second balance
             # disturbance without rolling either sole off the floor at reset.
             rotation = Rotation.from_rotvec([angles[0], 0., 0.])
@@ -394,24 +411,45 @@ class Standing:
                 angular = np.zeros(3) if i in self.body.ground_parts else omega
                 velocity = np.cross(angular, com_points[i]-support)
                 self.world.set_rigid_state(handle, physics.Pose(xyz, quat), velocity, angular, instance=instance)
-        self.origin = self.constant(np.array(origins))
-        self.prev_root = self.origin
-        self.activation = torch.empty((self.batch, self.body.actions), device=self.place)
-        reset_activation(self.activation)
-        self.velocity = self.constant(np.array(velocities))
-        self.spin = self.constant(np.array(spins))
-        self.work_j = torch.zeros(self.batch, device=self.place)
-        self.hold_j = torch.zeros_like(self.work_j)
-        self.ticks = 0
-        if self.body.spatial:
-            self.previous_com = self.previous_feet = None
-            self.support_load = self.work_j.new_zeros(self.batch, 2, 3)
-            self.contact_seconds = self.work_j.new_zeros(self.batch, 2)
-        self.read()
+        if full:
+            self.origin = self.constant(np.array(origins))
+            self.prev_root = self.origin.clone()
+            self.activation = torch.empty((self.batch, self.body.actions), device=self.place)
+            self.velocity = self.constant(np.array(velocities))
+            self.spin = self.constant(np.array(spins))
+            self.work_j = torch.zeros(self.batch, device=self.place)
+            self.hold_j = torch.zeros_like(self.work_j)
+            self.lane_ticks = torch.zeros(self.batch, dtype=torch.long, device=self.place)
+            self.ticks = 0
+            if self.body.spatial:
+                self.previous_com = self.previous_feet = None
+                self.support_load = self.work_j.new_zeros(self.batch, 2, 3)
+                self.contact_seconds = self.work_j.new_zeros(self.batch, 2)
+        else:
+            self.origin[lanes] = self.constant(np.array(origins))
+            self.prev_root[lanes] = self.origin[lanes]
+            self.velocity[lanes] = self.constant(np.array(velocities))
+            self.spin[lanes] = self.constant(np.array(spins))
+            self.work_j[lanes] = self.hold_j[lanes] = 0.
+            self.lane_ticks[lanes] = 0
+        reset_lanes = slice(None) if full else lanes
+        reset_activation(self.activation, reset_lanes)
+        if hasattr(self, "muscle_diagnostics"):
+            self.muscle_diagnostics[reset_lanes] = 0.
+            self.peak_raw_nm[reset_lanes] = 0.
+        if self.goal.ndim == 2:
+            self.goal = self.goal.clone()
+            self.goal[reset_lanes] = self.constant(self.goal_command)
+        self.read(reset_lanes=None if full else lanes)
         _, _, _, active, passive, _ = self.forces(self.activation, 0.)
-        self.tension = active + passive
+        if full:
+            self.tension = active + passive
+        else:
+            self.tension[lanes] = active[lanes] + passive[lanes]
+        # World.reset clears solver motor commands. The external command buffer
+        # is overwritten in full before each physics step.
 
-    def read(self, *, contacts=True):
+    def read(self, *, contacts=True, reset_lanes=None):
         b = self.body
         poses = self.snapshot(self.world.pose_tensor).reshape(self.batch, -1, 7)[:, :b.count]
         joint = self.snapshot(self.world.joint_tensor).reshape(self.batch, -1, 2)[:, :len(b.joints)]
@@ -434,9 +472,9 @@ class Standing:
         self.torso_up = 1 - 2*self.poses[:, self.body.torso, 3:5].square().sum(1)
 
         if b.spatial and contacts:
-            self.read_support(raw.nan_to_num())
+            self.read_support(raw.nan_to_num(), reset_lanes)
 
-    def read_support(self, raw):
+    def read_support(self, raw, reset_lanes=None):
         self.heading = balance.heading_frame(self.root)
         parts = self.poses[:, self.soles]
         pos = parts[..., :3]
@@ -451,11 +489,18 @@ class Standing:
         velocity = torch.zeros_like(com) if first else (com-self.previous_com)/dt
         foot_velocity = torch.zeros_like(feet) if first else (feet-self.previous_feet)/dt
         self.previous_com, self.previous_feet = com, feet
-        self.foot_velocity = torch.cat((foot_velocity[..., :2] @ self.heading, foot_velocity[..., 2:]), -1)
-        self.support_load, self.contact_seconds = balance.update_loads(
-            raw, heights, self.support_load, self.contact_seconds, 0. if first else dt)
+        if reset_lanes is None:
+            self.foot_velocity = torch.cat((foot_velocity[..., :2] @ self.heading, foot_velocity[..., 2:]), -1)
+            self.support_load, self.contact_seconds = balance.update_loads(
+                raw, heights, self.support_load, self.contact_seconds, 0. if first else dt)
+            self.com_velocity = (velocity[:, None, :2] @ self.heading).squeeze(1)
+        else:
+            # Reading the new poses is not another feedback interval for surviving lanes.
+            self.foot_velocity[reset_lanes] = 0.
+            self.com_velocity[reset_lanes] = 0.
+            self.support_load[reset_lanes] = 0.
+            self.contact_seconds[reset_lanes] = 0.
         self.contacts = self.support_load.sum(-1)
-        self.com_velocity = (velocity[:, None, :2] @ self.heading).squeeze(1)
         self.stance_inputs = (self.heading, com[:, :2], self.com_velocity, pos[..., :2], self.support_load)
 
     def set_goal(self, command):
@@ -549,6 +594,7 @@ class Standing:
         root = self.poses[:, 0, :3]
         self.velocity = (root-self.prev_root)/DT
         self.prev_root = root
+        self.lane_ticks += 1
         self.ticks += 1
         return self.task_reward(root)
 

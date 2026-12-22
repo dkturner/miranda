@@ -127,34 +127,12 @@ class StandingTests(unittest.TestCase):
         torch.testing.assert_close(result.fitness(.5), torch.tensor([-.055, DT-.32]))
         self.assertNotEqual(result.fitness(0).argmax(), result.fitness(.5).argmax())
 
-    def test_ppo_holds_targets_and_charges_a_fall_once_per_episode(self):
-        env = SimpleNamespace(batch=2, place=torch.device("cpu"), reset=lambda _: None,
-                              valid=torch.ones(2, dtype=torch.bool), observe=lambda: torch.zeros(2, 3),
-                              work_j=torch.zeros(2), hold_j=torch.full((2,), 100.))
-        policy = Policy(SimpleNamespace(observe=env.observe, body=SimpleNamespace(actions=2, joints=[])))
-        for parameter in policy.critic.parameters():
-            torch.nn.init.zeros_(parameter)
-        commands = []
-
-        def step(excitation):
-            commands.append(excitation.clone())
-            return torch.full((2,), DT), torch.tensor([True, len(commands) >= 5])
-
-        env.step = step
-        result, batch = rollout(env, policy, (), 10., lambda: True, generator=torch.Generator().manual_seed(2))
-        _, _, _, returns, _ = batch
-        self.assertEqual(len(returns), 3)
-        for command in commands[1:4]:
-            torch.testing.assert_close(command, commands[0])
-        self.assertFalse(torch.equal(commands[4], commands[0]))
-        torch.testing.assert_close(returns[[0, 2]], torch.full((2,), -2. - .5*DT))
-        torch.testing.assert_close(result.hold_j, torch.tensor([100., 500.]))
-
     def test_advantages_stop_at_each_environments_terminal_step(self):
         rewards = torch.tensor([[1., 1.], [2., 2.], [0., 3.]])
         values = torch.tensor([[.1, .1], [.2, .2], [9., .3]])
         continuing = torch.tensor([[True, True], [False, True], [False, False]])
-        advantages = gae(rewards, values, continuing, gamma=.5, lam=1.)
+        advantages = gae(rewards, values, torch.cat((values[1:], torch.zeros_like(values[:1]))),
+                         continuing, continuing, gamma=.5, lam=1.)
         torch.testing.assert_close(advantages + values, torch.tensor([[2., 2.75], [2., 3.5], [0., 3.]]))
 
     def test_ppo_updates_actor_critic_and_exploration(self):
@@ -241,7 +219,7 @@ class StandingTests(unittest.TestCase):
                 self.batch, self.place, self.body = batch, place, body
                 self.valid = torch.ones(batch, dtype=torch.bool)
                 self.work_j = self.hold_j = torch.zeros(batch)
-            def reset(self, tilts):
+            def reset(self, tilts, instances=None):
                 pass
             def observe(self):
                 return torch.full((self.batch, 3), float(self.goal))
@@ -385,7 +363,7 @@ class StandingTests(unittest.TestCase):
                 self.batch, self.place, self.body = batch, place, body
                 self.valid = torch.ones(batch, dtype=torch.bool)
 
-            def reset(self, tilts):
+            def reset(self, tilts, instances=None):
                 self.action = torch.zeros(self.batch, 2)
 
             def observe(self):
@@ -406,6 +384,13 @@ class StandingTests(unittest.TestCase):
 
             learn.set_run_duration(path, 1)
 
+            collect = learn.Collector.collect
+            def observe_collection(collector, *args):
+                training_limits.append(learn.run_duration(path))
+                learn.set_run_duration(path, 1)
+                time.sleep(.2)
+                return collect(collector, *args)
+
             def observe_rollout(env, policy, *args, **kwargs):
                 if policy is None:
                     solo.append((kwargs["noise_percent"], kwargs["duration_seconds"]))
@@ -414,11 +399,6 @@ class StandingTests(unittest.TestCase):
                     if len(paired) == 1:
                         set_actuation_noise(path, 3.)
                         learn.set_run_duration(path, 3)
-                else:
-                    training_limits.append(kwargs["duration_seconds"])
-                    if len(training_limits) == 1:
-                        learn.set_run_duration(path, 1)
-                        time.sleep(.2)  # Allow the worker’s settings poll to see the edit.
                 return rollout(env, policy, *args, **kwargs)
 
             def wait_for_score(weight, noise, duration=1):
@@ -438,6 +418,7 @@ class StandingTests(unittest.TestCase):
 
             with (patch.object(learn.direct, "Device"), patch.dict(learn.TARGETS, standing=TestWorld),
                   patch.object(learn, "Body", return_value=SimpleNamespace(actions=2, joints=[])),
+                  patch.object(learn.Collector, "collect", observe_collection),
                   patch.object(learn, "rollout", side_effect=observe_rollout), ThreadPoolExecutor(1) as pool):
                 worker = pool.submit(learn.train, {}, path, 2, 7, 1, stop, pause, "cpu")
                 try:
@@ -466,11 +447,11 @@ class StandingTests(unittest.TestCase):
                     stop.set()
                     pause.requested.clear()
             saved = torch.load(path, weights_only=True, map_location="cpu")
-            self.assertEqual(training_limits, [2, 1])
+            self.assertEqual(training_limits, [2])
             self.assertEqual(paired, [(2., 1), (3., 3)])
-            self.assertEqual(saved["loss_durations"], [1])
+            self.assertEqual(saved["loss_durations"], [2])
             self.assertEqual(saved["duration_seconds"], 3)
-            self.assertAlmostEqual(saved["mean_stand_s"], 1.)
+            self.assertIsNone(saved["mean_stand_s"])
             self.assertAlmostEqual(saved["seconds"], 3., places=5)
             self.assertEqual(saved["champion_eval"]["noise_percent"], 3.)
             self.assertEqual(saved["loss_noise"], [2.])

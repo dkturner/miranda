@@ -9,7 +9,8 @@ from PIL import Image
 
 from .body import Body, DT, TARGETS, perturb_excitation
 from .learn import EVALUATION_LEANS, EVALUATION_NOISE_SEED, training_device, validate_cohort
-from .ppo import Policy, POLICY_INTERVAL
+from .ppo import Policy
+from .settings import PPOSettings
 from .preview import posture_scene
 
 
@@ -27,7 +28,8 @@ def replay(path, task, output, ticks):
     # Reproduce archived trajectories with their original physical knee stops and solver rate.
     stage1 = "knee_joint_settings" not in state.get("layout", {})
     env = TARGETS[task](device, Body(skin.bind, stage1_replay=stage1, spatial=state["layout"].get("rig") == "balance-v2"), 1, place)
-    policy = Policy(env).to(place).eval()
+    config = PPOSettings(**state["ppo_settings"]) if "ppo_settings" in state else None
+    policy = Policy(env, config).to(place).eval()
     validate_cohort(state, policy, path)
     policy.actor.load_state_dict(state["best"])
     noise = state["champion_eval"]["noise_percent"]
@@ -37,7 +39,7 @@ def replay(path, task, output, ticks):
         generator = torch.Generator(device=place).manual_seed(EVALUATION_NOISE_SEED)
         trace, first_fall = [], None
         for tick in range(ticks):
-            if tick % POLICY_INTERVAL == 0:
+            if tick % policy.layout["policy_interval"] == 0:
                 action = policy.actor(env.observe()).sigmoid()
             _, fell = env.step(perturb_excitation(action, noise, generator))
             if not env.valid.item():
