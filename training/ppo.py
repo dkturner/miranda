@@ -20,13 +20,17 @@ class Policy(nn.Module):
         super().__init__()
         inputs, outputs = env.observe().shape[1], env.body.actions
         self.layout = {"version": 3, "inputs": inputs, "hidden": 24, "joints": [
-            name for name, _, _ in env.body.joints], "goals": list(GOAL_FIELDS)}
+            name for name, _, _ in env.body.joints], "goals": list(getattr(env, "goal_fields", GOAL_FIELDS))}
         self.layout["muscle_feedback"] = ["strain", "tension"]
         self.actor = network(inputs, outputs)
         self.critic = network(inputs, 1)
         self.log_std = nn.Parameter(torch.full((outputs,), -.9))
         nn.init.orthogonal_(self.actor[-1].weight, gain=.03)
         nn.init.constant_(self.actor[-1].bias, -1.)
+        initial = getattr(env, "initial_excitation", None)
+        if initial is not None:
+            with torch.no_grad():
+                self.actor[-1].bias.copy_(torch.logit(initial))
 
     def log_probability(self, mean, action):
         # Store the Gaussian logits before the sigmoid. The change-of-variables
@@ -65,7 +69,7 @@ def gae(rewards, values, continuing, gamma=.99, lam=.95):
 
 @torch.no_grad()
 def rollout(env, policy, tilts, weight, ready, *, generator=None, champion=None, noise_percent=0.,
-            duration_seconds=DEFAULT_DURATION_SECONDS):
+            duration_seconds=DEFAULT_DURATION_SECONDS, noise_groups=1):
     """Collect training episodes, paired trials, or standalone champion trials (policy=None)."""
     paired = champion is not None and policy is not None
     env.reset(tilts)
@@ -91,7 +95,7 @@ def rollout(env, policy, tilts, weight, ready, *, generator=None, champion=None,
         for _ in range(min(POLICY_INTERVAL, limit-t)):
             if not ready():
                 return None
-            excitation = perturb_excitation(target, noise_percent, generator, paired=paired)
+            excitation = perturb_excitation(target, noise_percent, generator, paired=paired, groups=noise_groups)
             reward, fall = env.step(excitation)
             continuing = alive & ~fall
             work = torch.where(alive & env.valid, env.work_j, 0.)

@@ -12,15 +12,15 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from hotfish import direct
+from hotfish import direct, pyscene, tensor
 from scipy.spatial.transform import Rotation
 
 from . import learn
-from .body import Body, HoldingCost, DT, Standing, joint_work_joules, perturb_excitation
+from .body import Body, Crouching, HoldingCost, DT, Standing, joint_work_joules, perturb_excitation
 from .learn import PauseControl, energy_weight, import_legacy, set_energy_weight, actuation_noise, set_actuation_noise, previous_layout, load
 from .ppo import Policy, gae, rollout, update
-from .preview import Readout, reset_reason
-from .rig import load_landmarks
+from .preview import Readout, next_preview_action, reset_reason, toggle_action
+from .rig import ASSET, Skeleton, load_landmarks
 
 
 class StandingTests(unittest.TestCase):
@@ -268,11 +268,125 @@ class StandingTests(unittest.TestCase):
         self.assertEqual(reset_reason(False, 600, 30), "Reset after 30 seconds")
         self.assertEqual(reset_reason(True, 2, .04), "Reset after fall")
 
+    def test_action_checkboxes_and_preview_cycle(self):
+        hud = Readout()
+        size = SimpleNamespace(width=960, height=720)
+        window = SimpleNamespace(window_size=lambda: size)
+        surface = SimpleNamespace(canvas_extent=(960, 720))
+
+        def click(x):
+            point = SimpleNamespace(x=x, y=48)
+            window.pointer_events = lambda: [SimpleNamespace(type=kind, position=point)
+                                             for kind in (direct.PointerEventType.PRESS, direct.PointerEventType.RELEASE)]
+            return hud.click(window, surface, "live")
+
+        both = ("standing", "crouch")
+        self.assertEqual(click(80), "standing")
+        self.assertEqual(click(210), "crouch")
+        self.assertEqual(toggle_action(both, click(80)), ("crouch",))
+        self.assertEqual(toggle_action(("crouch",), click(210)), ("crouch",))
+        self.assertEqual(toggle_action(("crouch",), click(80)), both)
+        self.assertEqual(next_preview_action(both, "standing"), "crouch")
+        self.assertEqual(next_preview_action(both, "crouch"), "standing")
+        self.assertEqual(next_preview_action(("standing",), "crouch"), "standing")
+        with tempfile.TemporaryDirectory() as directory:
+            path, _ = learn.cohort_paths(Path(directory))
+            self.assertEqual(learn.training_actions(path), both)
+            learn.write_setting(path.with_name("training-actions.json"), ["crouch"])
+            self.assertEqual(learn.training_actions(path), ("crouch",))
+
+    def test_all_selected_commands_feed_the_same_ppo_update_and_comparison(self):
+        class TestWorld:
+            goal = 0
+            max_reward_per_second = 1.
+            def __init__(self, device, body, batch, place):
+                self.batch, self.place, self.body = batch, place, body
+                self.valid = torch.ones(batch, dtype=torch.bool)
+                self.work_j = self.hold_j = torch.zeros(batch)
+            def reset(self, tilts):
+                pass
+            def observe(self):
+                return torch.full((self.batch, 3), float(self.goal))
+            def step(self, action):
+                return torch.full((self.batch,), DT*self.max_reward_per_second), ~self.valid
+
+        class CrouchWorld(TestWorld):
+            goal = 1
+            max_reward_per_second = 2.5
+
+        seen = []
+        def update(policy, optimizer, batch, generator, ready):
+            seen.append(batch[0][:, 0].unique(return_counts=True))
+            return original(policy, optimizer, batch, generator, ready)
+
+        original = learn.update
+        with (tempfile.TemporaryDirectory() as directory, patch.object(learn.direct, "Device"),
+              patch.dict(learn.TARGETS, standing=TestWorld, crouch=CrouchWorld),
+              patch.object(learn, "Body", return_value=SimpleNamespace(actions=2, joints=[])),
+              patch.object(learn, "update", side_effect=update)):
+            path = Path(directory)/"cohort.pt"
+            learn.set_run_duration(path, 1)
+            for selection in (("standing", "crouch"), ("crouch",)):
+                learn.train({}, path, 1, 7, 1, threading.Event(), backend="cpu", task=selection)
+                state = torch.load(path, weights_only=True, map_location="cpu")
+                self.assertEqual(tuple(state["actions"]), selection)
+                self.assertEqual(list(state["champion_eval"]["by_action"]), list(selection))
+                self.assertAlmostEqual(state["champion_eval"]["score"], 1 if len(selection)==2 else 2.5, places=5)
+            self.assertEqual(state["generation"], 2)
+            self.assertEqual(state["loss_tasks"], ["standing+crouch", "crouch"])
+            self.assertEqual(seen[0][0].tolist(), [0., 1.])
+            self.assertEqual(seen[0][1][0], seen[0][1][1])
+            self.assertEqual(seen[1][0].tolist(), [1.])
+
+    def test_grounded_reset_and_crouch_objective(self):
+        device = direct.Device(graphics=True)
+        scene = pyscene.Scene()
+        avatar = scene.load_blender(ASSET)
+        graph, _ = scene.create_drawables(device, [avatar], device.add_render_pass(device.allocate_image(8, 8)))
+        rigs = [graph.rig(0, i) for i in range(graph.rig_count(0))]
+        skin = Skeleton(rigs[0])
+        body = Body(skin.bind)
+        env = Crouching(device, body, 3)
+        env.reset(((0., 0.), (.035, -.035), (-.035, .035)))
+        for pose in env.poses:
+            # Check the deformed shoe vertices after applying the preview's world transform.
+            matrix = np.array(skin.drive(body, pose.numpy(), rigs)).T
+            shoes = rigs[-1]
+            frame = device.draw_context()
+            shoes.record(frame)
+            buffer, offset, size = shoes.deformed_vertices(frame, 0, "position")
+            shape = (size//12, 3)
+            vertices = tensor.input("vertices", shape)
+            copy = tensor.compile(device, [vertices], [vertices])
+            output = tensor.Tensor(device, shape, host_visible=True)
+            copy.record(frame, [tensor.TensorView(buffer, shape, offset=offset)], [output.view])
+            frame.submit().wait()
+            points = np.frombuffer(output.view.buffer.get_data(), np.float32).reshape(-1, 3)
+            world = points @ matrix[:3, :3].T + matrix[:3, 3]
+            for side in (-1, 1):
+                self.assertAlmostEqual(world[points[:, 0]*side > 0, 2].min(), 0., delta=.001)
+            for foot in body.feet:
+                self.assertAlmostEqual(pose[foot, 2].item() - body.half_sizes[foot][2], 0., places=6)
+
+        env.reset()
+        standing, fell = env.task_reward(env.poses[:, 0, :3])
+        self.assertFalse(fell.any())
+        # Lower the pelvis and head below the standing task's fall threshold.
+        env.poses[:, :2, 2] -= .48
+        lowered, fell = env.task_reward(env.poses[:, 0, :3])
+        self.assertFalse(fell.any())
+        self.assertTrue((lowered > standing).all())
+        env.poses[:, body.hands[0], 2] = .025
+        rejected, fell = env.task_reward(env.poses[:, 0, :3])
+        self.assertTrue(fell.all())
+        self.assertTrue((rejected == 0).all())
+
     def test_duration_slider_previews_then_commits_once(self):
         hud = Readout()
         surface = SimpleNamespace(canvas_extent=(960, 720))
         window = SimpleNamespace(window_size=lambda: SimpleNamespace(width=480, height=360))
         left, y, right = hud.slider_track
+        y += hud.header_height
 
         def pointer(kind, x):
             event = SimpleNamespace(type=kind, position=SimpleNamespace(x=x/2, y=y/2))
@@ -327,6 +441,8 @@ class StandingTests(unittest.TestCase):
 
     def test_setting_edits_reassess_while_paused_and_supersede_a_challenge(self):
         class TestWorld:
+            label = "Standing"
+            max_reward_per_second = 1.
             def __init__(self, device, body, batch, place):
                 self.batch, self.place, self.body = batch, place, body
                 self.valid = torch.ones(batch, dtype=torch.bool)
@@ -348,7 +464,7 @@ class StandingTests(unittest.TestCase):
         pause.requested.set()
         solo, paired, training_limits = [], [], []
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/"controller.pt"
+            path = Path(directory)/"cohort.pt"
 
             learn.set_run_duration(path, 1)
 
@@ -375,17 +491,17 @@ class StandingTests(unittest.TestCase):
                         self.fail("Trainer exited before reassessment")
                     if path.exists():
                         state = torch.load(path, weights_only=True, map_location="cpu")
-                        current = state.get("champion_eval", {})
+                        current = state.get("champion_eval") or {}
                         if (current.get("energy_weight"), current.get("noise_percent"),
                                 current.get("duration_seconds")) == (weight, noise, duration):
                             return state
                     time.sleep(.02)
                 self.fail("Timed out waiting for champion reassessment")
 
-            with (patch.object(learn.direct, "Device"), patch.object(learn, "Standing", TestWorld),
+            with (patch.object(learn.direct, "Device"), patch.dict(learn.TARGETS, standing=TestWorld),
                   patch.object(learn, "Body", return_value=SimpleNamespace(actions=2, joints=[])),
                   patch.object(learn, "rollout", side_effect=observe_rollout), ThreadPoolExecutor(1) as pool):
-                worker = pool.submit(learn.train, {}, path, 2, 7, 1, stop, pause, "cpu")
+                worker = pool.submit(learn.train, {}, path.with_name("controller.pt"), 2, 7, 1, stop, pause, "cpu")
                 try:
                     initial = wait_for_score(.5, 1.)
                     set_energy_weight(path, 2.)
@@ -403,8 +519,9 @@ class StandingTests(unittest.TestCase):
                     self.assertEqual(changed["generation"], initial["generation"])
                     self.assertEqual(changed["loss_history"], initial["loss_history"])
                     self.assertTrue(torch.equal(changed["torch_rng"], initial["torch_rng"]))
-                    for key in initial["policy"]:
-                        torch.testing.assert_close(initial["policy"][key], changed["policy"][key])
+                    for a, b in zip(initial["members"], changed["members"]):
+                        for key in a["policy"]:
+                            torch.testing.assert_close(a["policy"][key], b["policy"][key])
                     pause.requested.clear()
                     worker.result(timeout=15)
                 finally:
@@ -420,6 +537,79 @@ class StandingTests(unittest.TestCase):
             self.assertEqual(saved["champion_eval"]["noise_percent"], 3.)
             self.assertEqual(saved["loss_noise"], [2.])
             self.assertEqual(saved["generation"], 1)
+
+    def test_shared_goal_input_preserves_legacy_actor_critic_and_adam(self):
+        body = SimpleNamespace(actions=4, joints=[("hip", 0, 1), ("knee", 1, 2)])
+        obs = torch.randn(2, 59)
+        old = Policy(SimpleNamespace(body=body, observe=lambda: obs))
+        optimizer = torch.optim.Adam(old.parameters())
+        (old.actor(obs).sum()+old.value(obs).sum()).backward()
+        optimizer.step()
+        source = dict(policy=old.state_dict(), best=old.actor.state_dict(), optimizer=optimizer.state_dict())
+        learn.add_crouch_input(source, old)
+        col = obs.shape[1]-2*body.actions
+        expanded = torch.cat((obs[:, :col], torch.zeros(2, 1), obs[:, col:]), dim=1)
+        new = Policy(SimpleNamespace(body=body, observe=lambda: expanded))
+        new.load_state_dict(source["policy"])
+        torch.testing.assert_close(new.actor(expanded), old.actor(obs))
+        torch.testing.assert_close(new.value(expanded), old.value(obs))
+        new.actor.load_state_dict(source["best"])
+        torch.testing.assert_close(new.actor(expanded), old.actor(obs))
+        resumed = torch.optim.Adam(new.parameters())
+        resumed.load_state_dict(source["optimizer"])
+        for first in (new.actor[0], new.critic[0]):
+            moments = resumed.state[first.weight]
+            for key in ("exp_avg", "exp_avg_sq"):
+                self.assertEqual(moments[key].shape, first.weight.shape)
+                self.assertTrue((moments[key][:, col] == 0).all())
+        (new.actor(expanded).sum()+new.value(expanded).sum()).backward()
+        resumed.step()
+
+    def test_direct_load_upgrades_only_the_known_standing_layout(self):
+        from .body import GOAL_FIELDS
+        body = SimpleNamespace(joints=[("hip", 0, 1), ("knee", 1, 2)], actions=4)
+        obs = torch.randn(2, 59)
+        old = Policy(SimpleNamespace(body=body, observe=lambda: obs))
+        shared_obs = torch.cat((obs[:, :-8], torch.zeros(2, 1), obs[:, -8:]), dim=1)
+        shared = Policy(SimpleNamespace(body=body, observe=lambda: shared_obs, goal_fields=(*GOAL_FIELDS, "crouch")))
+        state = dict(format="ppo-3", layout=old.layout, generation=231, optimizer=None,
+                     policy=old.state_dict(), best=old.actor.state_dict())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/"controller.pt"
+            torch.save(state, path)
+            restored = load(path, shared)
+            self.assertEqual(restored["layout"], shared.layout)
+            self.assertEqual(restored["generation"], 231)
+            shared.load_state_dict(restored["policy"])
+            torch.testing.assert_close(shared.actor(shared_obs), old.actor(obs))
+            torch.testing.assert_close(shared.value(shared_obs), old.value(obs))
+            self.assertEqual(torch.load(path, weights_only=True)["layout"], old.layout)
+            state["layout"] = dict(old.layout, joints=["knee", "hip"])
+            torch.save(state, path)
+            with self.assertRaisesRegex(ValueError, "Incompatible PPO"):
+                load(path, shared)
+            expected = learn.cohort_paths(Path(directory))
+            self.assertEqual(learn.legacy_run_paths(path, "standing"), expected)
+            self.assertEqual(learn.legacy_run_paths(expected[1], "crouch"), expected)
+
+    def test_selection_preserves_elite_and_specialist(self):
+        from .cohort import evolve, member, SELECTION_INTERVAL
+        body = SimpleNamespace(actions=2, joints=[])
+        policy = Policy(SimpleNamespace(body=body, observe=lambda: torch.zeros(1, 3)))
+        members = [member(i+1, policy, 0) for i in range(4)]
+        results = [dict(seconds=s, score=s, duration_seconds=10) for s in (10, 9, 5, 1)]
+        state = dict(members=members, evaluations=results, champion_eval=results[0], champion_id=1,
+                     protected_id=4, generation=SELECTION_INTERVAL, pool_updates=SELECTION_INTERVAL-1,
+                     next_id=5)
+        rng = torch.Generator().manual_seed(42)
+        evolve(state, policy, rng)
+        self.assertEqual([m["id"] for m in members], [1, 2, 3, 4])
+        state["pool_updates"] += 1
+        evolve(state, policy, rng)
+        self.assertEqual([m["id"] for m in members], [1, 2, 5, 4])
+        self.assertEqual(members[2]["parent"], 1)
+        self.assertIsNone(results[2])
+        self.assertFalse(torch.equal(members[2]["best"]["0.weight"], members[0]["best"]["0.weight"]))
 
     def test_opposing_muscles_move_separate_physics_instances(self):
         device = direct.Device(graphics=True)

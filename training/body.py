@@ -8,12 +8,14 @@ DT = 1 / 60
 DEFAULT_DURATION_SECONDS = 30
 MIN_DURATION_SECONDS = 1
 MAX_DURATION_SECONDS = 120
-# Goal inputs use the pelvis frame, metres, m/s and radians/s. Only stand is trained.
+# Goal inputs use the pelvis frame, metres, m/s and radians/s. Both targets use the same selector and feedback layout.
 GOAL_FIELDS = ("stand", "walk", "sit", "grasp", "velocity_x", "velocity_y", "turn_rate",
                "seat_x", "seat_y", "seat_z", "left_target_x", "left_target_y", "left_target_z",
                "right_target_x", "right_target_y", "right_target_z", "left_grip", "right_grip")
 STAND = np.zeros(len(GOAL_FIELDS), dtype=np.float32)
 STAND[0] = 1
+# Lowest skinned vertex of Miranda's ballet flats, in the Blender rig's bind frame (metres).
+SOLE_Z = -.008931
 
 
 class Body:
@@ -22,6 +24,7 @@ class Body:
         self.names = []
         self.handles = []
         self.centers = []
+        self.half_sizes = []
         rotations, efforts, masses = [], [], []
         self.ankles = []
         self.strain_per_rad = []
@@ -42,6 +45,7 @@ class Body:
             self.names.append(name)
             self.handles.append(handle)
             self.centers.append(np.asarray(center))
+            self.half_sizes.append(np.asarray(size) / 2)
             rotations.append(rotation.as_quat())
             masses.append(mass)
             return len(self.handles)-1
@@ -77,6 +81,7 @@ class Body:
         torso = segment("torso", spine, bind["head"]+[0, 0, .15], .28, .17, 23.)
         motor("spine05", pelvis, torso, (-.55, .65), 140)
         self.feet, self.hands, wrists = [], [], []
+        self.ankle_pivot = (bind["foot.L"] + bind["foot.R"]) / 2
         for side in ("L", "R"):
             thigh, shin, ankle, toe, arm, elbow, wrist, finger = [
                 f"{n}.{side}" for n in ("upperleg01","lowerleg01","foot","toe1-1",
@@ -84,7 +89,7 @@ class Body:
             upper = segment(thigh, bind[thigh], bind[shin], .13, .14, 7.5)
             lower = segment(shin, bind[shin], bind[ankle], .095, .10, 3.6)
             foot_center = (bind[toe]+bind[ankle])/2 + [0, .025, 0]
-            foot = box(ankle, foot_center, (.105, .26, 2*foot_center[2]), 1.35)
+            foot = box(ankle, foot_center, (.105, .26, 2*(foot_center[2]-SOLE_Z)), 1.35)
             self.feet.append(foot)
             motor(thigh, pelvis, upper, (-1.8, .8), 155)
             motor(shin, upper, lower, (-.12, 2.5), 140)
@@ -107,6 +112,8 @@ class Body:
         self.max_torque_nm = np.asarray(efforts)
         self.centers = np.array(self.centers)
         self.rest_rotation = Rotation.from_quat(rotations)
+        self.head_offset = self.rest_rotation[torso].inv().apply(bind["head"]-self.centers[torso])
+        self.rest_head_z = bind["head"][2]-SOLE_Z
         self.wrist_offsets = self.rest_rotation[self.hands].inv().apply(wrists-self.centers[self.hands])
         self.masses = np.array(masses)
         self.mass_fractions = self.masses / self.masses.sum()
@@ -114,15 +121,16 @@ class Body:
         self.actions = 2 * len(self.joints)
 
 
-def perturb_excitation(excitation, noise_percent, generator, *, paired=False):
+def perturb_excitation(excitation, noise_percent, generator, *, paired=False, groups=1):
     """Add independent muscle noise before activation dynamics, in percent of full excitation."""
     if noise_percent == 0:
         return excitation
     # Evaluation runs the incumbent and challenger on identical disturbances.
-    shape = excitation.chunk(2)[0].shape if paired else excitation.shape
+    groups = 2 if paired else groups
+    shape = (excitation.shape[0] // groups, excitation.shape[1])
     noise = torch.randn(shape, dtype=excitation.dtype, device=excitation.device, generator=generator)
-    if paired:
-        noise = torch.cat((noise, noise))
+    if groups > 1:
+        noise = noise.repeat(groups, 1)
     return (excitation + noise * (noise_percent / 100)).clamp(0, 1)
 
 
@@ -203,6 +211,11 @@ class HoldingCost:
 
 
 class Standing:
+    max_reward_per_second = 1.
+    label = "Standing"
+    goal_fields = (*GOAL_FIELDS, "crouch")
+    goal_command = np.append(STAND, np.float32(0))
+
     def __init__(self, device, body, batch, place="cpu"):
         self.body, self.batch = body, batch
         self.place = torch.device(place)
@@ -221,7 +234,7 @@ class Standing:
         self.ankles = torch.tensor(body.ankles, device=self.place)
         self.wrists = self.constant(body.wrist_offsets)
         self.end_indices = torch.tensor(body.feet + body.hands, device=self.place)
-        self.goal = self.constant(STAND)
+        self.goal = self.constant(self.goal_command)
         self.spine_axis = self.constant(body.axes[0])
         self.z_axis = self.constant([0, 0, 1])
         self.identity = self.constant([0, 0, 0, 1])
@@ -242,20 +255,31 @@ class Standing:
     def reset(self, tilt=(0., 0.)):
         self.world.reset()
         tilts = np.broadcast_to(tilt, (self.batch, 2))
-        origins = []
+        origins, velocities, spins = [], [], []
         for instance, angles in enumerate(tilts):
-            rotation = Rotation.from_rotvec([*angles, 0])
-            points = rotation.apply(self.body.centers)
+            # Pitch about the ankles. A lateral push supplies the second balance
+            # disturbance without rolling either sole off the floor at reset.
+            rotation = Rotation.from_rotvec([angles[0], 0., 0.])
+            pivot = self.body.ankle_pivot
+            points = rotation.apply(self.body.centers-pivot) + pivot
+            points[self.body.feet] = self.body.centers[self.body.feet]
+            points[:, 2] -= SOLE_Z
+            orientations = (rotation * self.body.rest_rotation).as_quat()
+            orientations[self.body.feet] = self.body.rest_rotation[self.body.feet].as_quat()
             origins.append(points[0])
-            if angles.any():
-                orientations = rotation * self.body.rest_rotation
-                for handle, xyz, quat in zip(self.body.handles, points, orientations.as_quat()):
-                    self.world.set_rigid_state(handle, physics.Pose(xyz, quat), instance=instance)
+            omega = np.array([0., angles[1]*3., 0.])
+            support = points[self.body.feet].mean(axis=0)
+            velocities.append(np.cross(omega, points[0]-support))
+            spins.append(rotation.inv().apply(omega))
+            for i, (handle, xyz, quat) in enumerate(zip(self.body.handles, points, orientations)):
+                angular = np.zeros(3) if i in self.body.feet else omega
+                velocity = np.cross(angular, xyz-support)
+                self.world.set_rigid_state(handle, physics.Pose(xyz, quat), velocity, angular, instance=instance)
         self.origin = self.constant(np.array(origins))
         self.prev_root = self.origin
         self.activation = torch.full((self.batch, self.body.actions), .25, device=self.place)
-        self.velocity = torch.zeros_like(self.origin)
-        self.spin = torch.zeros_like(self.origin)
+        self.velocity = self.constant(np.array(velocities))
+        self.spin = self.constant(np.array(spins))
         self.work_j = torch.zeros(self.batch, device=self.place)
         self.hold_j = torch.zeros_like(self.work_j)
         self.ticks = 0
@@ -314,11 +338,15 @@ class Standing:
             self.commands.view.buffer.set_data(0, command.contiguous().numpy())
         self.world.step(dt, substeps=4, commands=self.commands.view)
 
+    def reflex_target(self, flex, extend):
+        return self.neutral
+
     def step(self, excitation):
         self.activation = torch.lerp(self.activation, excitation, .24)
         flex, extend = self.activation[:, ::2], self.activation[:, 1::2]
         # Muscle co-contraction changes joint impedance around the bind posture.
         stiffness = self.stiffness * (.9 + .2*(flex+extend))
+        reference = self.reflex_target(flex, extend)
         previous_rotation = self.root
         work = torch.zeros_like(self.work_j)
         hold = torch.zeros_like(work)
@@ -326,7 +354,7 @@ class Standing:
         dt = DT / 3
         for substep in range(3):
             angle, rate = self.joint.unbind(-1)
-            restoring = stiffness*(self.neutral-angle) - self.damping*rate
+            restoring = stiffness*(reference-angle) - self.damping*rate
             torso_up = rotate(self.poses[:, 1, 3:], self.z_axis)
             # Apply a bounded spinal muscle correction about the pelvis hinge.
             # A pelvis can stay balanced over the feet while the chest slumps.
@@ -357,10 +385,58 @@ class Standing:
         self.velocity = (root-self.prev_root)/DT
         self.prev_root = root
         self.ticks += 1
-        height = root[:, 2]/self.body.centers[0, 2]
+        return self.task_reward(root)
+
+    def task_reward(self, root):
+        height = root[:, 2]/(self.body.centers[0, 2]-SOLE_Z)
         fall = ~self.valid | (height < .67) | (self.torso_up < .5) | (self.up[:, 2] < .45)
         distance = torch.linalg.vector_norm(root[:, :2]-self.origin[:, :2], dim=1)
         quality = (.38*self.torso_up.clamp(0, 1) + .24*torch.exp(-4*(height-1).abs()) +
                    .18*torch.exp(-3*distance) + .1*torch.exp(-(self.joint[:, :, 0]-self.neutral).square().mean(1)) +
                    .1*(1-self.activation.square().mean(1)))
         return torch.where(fall, 0., DT*(.5+.5*quality)), fall
+
+
+class Crouching(Standing):
+    max_reward_per_second = 2.5
+    label = "Crouch"
+    goal_command = np.array([0.] * len(GOAL_FIELDS) + [1.], dtype=np.float32)
+
+    def __init__(self, device, body, batch, place="cpu"):
+        super().__init__(device, body, batch, place)
+        self.head_offset = self.constant(body.head_offset)
+        self.box_extents = self.constant(np.array(body.half_sizes))
+        self.nonfeet = torch.tensor([i for i in range(body.count) if i not in body.feet], device=self.place)
+        # Antagonist recruitment shifts the leg stretch-reflex setpoint. Retain
+        # stiffness around that angle so a bent knee can still support weight.
+        excursions = {"upperleg01": 1.8, "lowerleg01": 2.5, "foot": .65}
+        self.excursion = self.constant([excursions.get(name.split(".")[0], 0.)
+                                        for name, _, _ in body.joints])
+
+        # Seed a shallow squat so PPO explores depth from a load-bearing posture.
+        bias = {"upperleg01": -.06, "lowerleg01": .055, "foot": -.08}
+        delta = self.constant([bias.get(name.split(".")[0], 0.) for name, _, _ in body.joints])
+        self.initial_excitation = .27 + torch.stack((delta.clamp_min(0), (-delta).clamp_min(0)), 1).flatten()
+
+    def reflex_target(self, flex, extend):
+        return self.neutral + self.excursion*(flex-extend)
+
+    def head_height(self):
+        torso = self.poses[:, 1]
+        return torso[:, 2] + rotate(torso[:, 3:], self.head_offset)[:, 2]
+
+    def task_reward(self, root):
+        local_up = rotate(self.poses[:, :, 3:], self.z_axis, inverse=True)
+        bottoms = self.poses[:, :, 2] - (local_up.abs()*self.box_extents).sum(-1)
+        on_feet = bottoms.index_select(1, self.end_indices[:2]).amin(1) <= .035
+        other_body_down = bottoms.index_select(1, self.nonfeet).amin(1) <= .002
+        fall = ~self.valid | ~on_feet | other_body_down | (self.torso_up < .4) | (self.up[:, 2] < .25)
+        # Reward sustained head lowering. Limit credit for simply bowing at the waist.
+        head_drop = self.body.rest_head_z - self.head_height()
+        hip_height = self.body.centers[0, 2] - SOLE_Z
+        drop = torch.minimum(head_drop, hip_height-root[:, 2]+.08)
+        depth = (drop / hip_height).clamp(0, 1)
+        return torch.where(fall, 0., DT*(.5 + (self.max_reward_per_second-.5)*depth)), fall
+
+
+TARGETS = {"standing": Standing, "crouch": Crouching}

@@ -8,22 +8,29 @@ from PIL import Image, ImageDraw
 
 from app.overlay import font
 from app.viewer import Surface
-from .body import (Body, Standing, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS,
+from .body import (Body, TARGETS, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS,
                    perturb_excitation)
 from .ppo import POLICY_INTERVAL, Policy
 from .learn import (training_device, load, energy_weight, set_energy_weight, DEFAULT_ENERGY_WEIGHT,
                     ENERGY_WEIGHT_STEP, MAX_ENERGY_WEIGHT, actuation_noise, set_actuation_noise,
                     DEFAULT_NOISE_PERCENT, NOISE_STEP_PERCENT, MAX_NOISE_PERCENT, EVALUATION_NOISE_SEED,
-                    run_duration, set_run_duration)
+                    run_duration, set_run_duration, action_series, write_setting)
 from .rig import ASSET, Skeleton
 
 
 class Readout:
-    size = (352, 590)  # Includes the panels and their outer margins.
+    header_height = 40 + 30*((len(TARGETS)+1)//2)
+    size = (352, 590 + header_height)  # Includes the panels and their outer margins.
     version = None
     pressed = None
     duration_draft = None
     slider_track = (36, 546, 316)  # left, center y, right in HUD pixels
+
+    @staticmethod
+    def action_boxes():
+        for i, key in enumerate(TARGETS):
+            x, y = 24 + 154*(i % 2), 33 + 30*(i // 2)
+            yield key, (x, y, x+149, y+28)
 
     @staticmethod
     def buttons(mode):
@@ -45,6 +52,19 @@ class Readout:
         for event in window.pointer_events():
             x = event.position.x * width / size.width
             y = event.position.y * height / size.height
+            if self.duration_draft is None and y < self.header_height:
+                choice = next((key for key, (l, t, r, b) in self.action_boxes()
+                               if l <= x <= r and t <= y <= b), None)
+                if event.type == direct.PointerEventType.PRESS:
+                    self.pressed = choice
+                elif event.type == direct.PointerEventType.RELEASE:
+                    if choice == self.pressed:
+                        action = choice
+                    self.pressed = None
+                elif event.type == direct.PointerEventType.CANCEL:
+                    self.pressed = None
+                continue
+            y -= self.header_height
             left, center, right = self.slider_track
             on_slider = left-8 <= x <= right+8 and abs(y-center) <= 16
             if (event.type == direct.PointerEventType.PRESS and on_slider
@@ -74,14 +94,14 @@ class Readout:
     def paint(self, width, height):
         (gen, seconds, elapsed, reason, mode, latest, losses, weights, selected, work_j,
          noise_history, selected_noise, mean_stand, hold_j, holding_since, score, duration, slider_seconds,
-         duration_history) = self.version
+         duration_history, task, actions, head_z, tasks) = self.version
         image = Image.new("RGBA", (width, height))
         pen = ImageDraw.Draw(image)
-        title = f"Replay   {elapsed:.1f} s" if mode == "replay" else f"Standing   {elapsed:.1f} / {duration} s"
+        title = f"{TARGETS[task].label} replay   {elapsed:.1f} s" if mode == "replay" else f"{TARGETS[task].label}   {elapsed:.1f} / {duration} s"
         if score is None:
-            detail = f"Champion {gen}   ·   Reassessing…"
+            detail = f"Gen {latest}   ·   Champion #{gen}   ·   Assessing…" if gen else "Loading cohort…"
         else:
-            detail = f"Champion {gen}   ·   {seconds:.2f} s   ·   {score:.2f} pts"
+            detail = f"Gen {latest}  ·  #{gen} champion  ·  {seconds:.1f} s  ·  {score:.2f} pts"
         pen.rounded_rectangle((16, 16, 336, 107), 8, fill="#152326")
         pen.text((28, 22), title, font=font(21, True), fill="#edf2ec")
         pen.text((28, 55), detail, font=font(15), fill="#b8ddcb")
@@ -105,7 +125,8 @@ class Readout:
                 for i, (a, b) in enumerate(zip(points, points[1:])):
                     next_generation = latest - len(losses) + i + 2
                     if (weights[i] == weights[i+1] and noise_history[i] == noise_history[i+1]
-                            and duration_history[i] == duration_history[i+1] and next_generation != holding_since):
+                            and duration_history[i] == duration_history[i+1] and tasks[i] == tasks[i+1]
+                            and next_generation != holding_since):
                         pen.line((a, b), fill="#8aded0", width=2)
                     else:
                         pen.point(a, fill="#8aded0")
@@ -116,7 +137,9 @@ class Readout:
             pen.text((right, 205), f"Generation {latest}", anchor="rt", font=font(11), fill="#b9c5c9")
         else:
             pen.text((28, 170), "Waiting for a completed generation", font=font(13), fill="#b9c5c9")
-        if mean_stand is not None:
+        if head_z is not None:
+            pen.text((28, 226), f"Head height   {head_z:.2f} m", font=font(14), fill="#b8ddcb")
+        elif mean_stand is not None:
             pen.text((28, 226), f"Training mean stand   {mean_stand:.2f} s", font=font(14), fill="#b8ddcb")
         pen.rounded_rectangle((16, 307, 336, 403), 8, fill="#152326")
         pen.text((28, 314), "Energy penalty", font=font(15, True), fill="#edf2ec")
@@ -149,7 +172,31 @@ class Readout:
             l, t, r, b = bounds
             pen.rounded_rectangle(bounds, 5, fill="#294449", outline="#507075")
             pen.text(((l+r)/2,(t+b)/2), label, anchor="mm", font=font(14, True), fill="#edf2ec")
-        return image.tobytes()
+        canvas = Image.new("RGBA", (width, height))
+        canvas.paste(image, (0, self.header_height))
+        pen = ImageDraw.Draw(canvas)
+        pen.rounded_rectangle((16, 8, 336, self.header_height-3), 6, fill="#152326")
+        pen.text((28, 13), "Actions to train", font=font(15, True), fill="#edf2ec")
+        for key, (x, y, _, _) in self.action_boxes():
+            checked = key in actions
+            fill = "#294449"
+            if checked:
+                fill = "#8aded0" if len(actions) > 1 else "#93a5a5"
+            pen.rounded_rectangle((x+4, y+5, x+22, y+23), 3, fill=fill, outline="#739497")
+            if checked:
+                pen.line((x+8,y+14,x+12,y+18,x+19,y+10), fill="#152326", width=2)
+            pen.text((x+31, y+14), TARGETS[key].label, anchor="lm", font=font(15), fill="#edf2ec")
+        return canvas.tobytes()
+
+
+def toggle_action(actions, key):
+    chosen = set(actions)
+    chosen.symmetric_difference_update([key])
+    return tuple(item for item in TARGETS if item in chosen) or actions
+
+
+def next_preview_action(actions, current):
+    return actions[(actions.index(current)+1) % len(actions)] if current in actions else actions[0]
 
 
 def reset_reason(fell, ticks, elapsed, duration=DEFAULT_DURATION_SECONDS):
@@ -160,8 +207,8 @@ def reset_reason(fell, ticks, elapsed, duration=DEFAULT_DURATION_SECONDS):
     return None
 
 
-def preview(path, seed, start_worker, stop, pause, backend="auto"):
-    window = direct.Window(title="Miranda · Standing training", width=960, height=720)
+def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None):
+    window = direct.Window(title="Miranda | Posture training", width=960, height=720)
     try:
         scene = pyscene.Scene()
         avatar = scene.load_blender(ASSET)
@@ -180,23 +227,29 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
         camera_offset = np.array([1.75, -4., .58])
         surface, hud = Surface(window, subpass, overlay_size=Readout.size), Readout()
         place = training_device(window, backend)
-        env = Standing(window, Body(skin.bind), 1, place)
+        body = Body(skin.bind)
+
+        actions = action_series(list(TARGETS) if actions is None else actions)
+        task = actions[0]
+        worlds = {task: TARGETS[task](window, body, 1, place)}
+        env = worlds[task]
+        advance = False
         live_noise_rng = torch.Generator(device=place).manual_seed(seed)
         replay_noise_rng = torch.Generator(device=place)
         torch.manual_seed(seed)
         net = Policy(env).to(place).eval()
-        worker = start_worker(skin.bind)
-        generation, reason = 0, "Starting episode"
+        worker = start_worker(skin.bind, actions)
+        generation, actor_generation, reason = 0, None, "Starting episode"
         measured = None
         rng = np.random.default_rng(seed+1)
-        mode, restart = "live", True
+        mode, restart = "pausing" if pause.requested.is_set() else "live", True
         latest_state, stamp, next_check = None, None, 0.
         latest, losses, weights_used, work_j = 0, (), (), None
         selected = energy_weight(path, DEFAULT_ENERGY_WEIGHT)
         selected_noise = actuation_noise(path, DEFAULT_NOISE_PERCENT)
         noise_history, mean_stand, hold_j, holding_since = (), None, None, 1
         duration = run_duration(path)
-        duration_history = ()
+        duration_history, tasks = (), ()
         matrix = skin.drive(env.body, env.poses[0].cpu().numpy(), rigs)
         while not window.should_close() and not stop.is_set():
             window.poll_events()
@@ -208,7 +261,16 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
             if mode == "pausing" and pause.acknowledged.is_set():
                 mode, reason, next_check = "paused", "Training paused", 0.
             action = hud.click(window, surface, mode)
-            if isinstance(action, int):
+            if action in TARGETS:
+                chosen = toggle_action(actions, action)
+                if chosen != actions:
+                    actions = chosen
+                    write_setting(path.with_name("training-actions.json"), list(actions))
+                    worker = start_worker(skin.bind, actions)
+                    stamp, measured, next_check = None, None, 0.
+                    if task not in actions:
+                        advance, restart = True, True
+            elif isinstance(action, int):
                 set_run_duration(path, action)
                 next_check = 0.
             elif action in ("less", "more"):
@@ -220,6 +282,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
                 selected_noise = min(MAX_NOISE_PERCENT, max(0., selected_noise + step))
                 set_actuation_noise(path, selected_noise)
             elif action == "pause":
+                advance = False
                 pause.requested.set()
                 mode, reason, restart = "pausing", "Pausing training…", False
             elif action == "resume":
@@ -228,6 +291,12 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
             elif action == "replay":
                 mode, reason, restart = "replay", "Training paused", True
 
+            if advance and restart:
+                task = next_preview_action(actions, task)
+                if task not in worlds:
+                    worlds[task] = TARGETS[task](window, body, 1, place)
+                env = worlds[task]
+                advance = False
             if now >= next_check or restart:
                 next_check = now + .5
                 try:
@@ -236,18 +305,19 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
                 except FileNotFoundError:
                     current = None
                 if current is not None and current != stamp:
-                    latest_state = load(path, net)
+                    first_checkpoint = latest_state is None
+                    latest_state = load(path, net, task)
                     latest = int(latest_state["generation"])
                     losses = tuple(latest_state["loss_history"])
                     weights_used = tuple(latest_state["loss_weights"])
                     noise_history = tuple(latest_state.get("loss_noise", [0.] * len(losses)))
                     duration_history = tuple(latest_state.get("loss_durations", [DEFAULT_DURATION_SECONDS] * len(losses)))
-                    mean_stand = latest_state.get("mean_stand_s")
+                    tasks = tuple(latest_state["loss_tasks"]) if losses else ()
                     work_j = latest_state["mean_work_j"]
                     hold_j = latest_state["mean_hold_j"]
                     holding_since = latest_state["holding_since"]
-                    generation = int(latest_state["best_generation"])
-                    measured = latest_state.get("champion_eval")
+                    if first_checkpoint:
+                        restart = True
                     stamp = current
                 if latest_state is not None:
                     selected = energy_weight(path, latest_state["energy_weight"])
@@ -258,8 +328,11 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
                     restart, reason = True, "Test run duration changed"
                 duration = new_duration
             if restart:
+                measured = None
                 if latest_state is not None:
                     net.actor.load_state_dict(latest_state["best"])
+                    generation = latest_state["champion_id"]
+                    actor_generation = latest_state["best_generation"]
                 tilt = (.018, -.012) if mode == "replay" else rng.uniform(-.03, .03, 2)
                 episode_noise = selected_noise
                 noise_rng = replay_noise_rng.manual_seed(EVALUATION_NOISE_SEED) if mode == "replay" else live_noise_rng
@@ -296,16 +369,25 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
                 if mode == "live":
                     ended = reset_reason(fell, env.ticks, now-episode_start, duration)
                     if ended:
-                        reason, restart = ended, True
+                        reason, advance, restart = ended, True, True
 
-            current_eval = (measured and measured["energy_weight"] == selected
+            if latest_state is not None:
+                if tuple(latest_state.get("actions", (latest_state["task"],))) == actions:
+                    for elite, result in zip(latest_state["members"], latest_state["evaluations"]):
+                        if (elite["id"], elite["best_generation"]) == (generation, actor_generation) and result:
+                            measured = result.get("by_action", {}).get(task)
+                            break
+                mean_stand = latest_state.get("mean_action_seconds", {}).get(task)
+            current_eval = (measured and measured.get("grounded_start") and measured["energy_weight"] == selected
                             and measured["noise_percent"] == selected_noise
                             and measured.get("duration_seconds", DEFAULT_DURATION_SECONDS) == duration)
             seconds = measured["seconds"] if current_eval else -1.
             score = measured["score"] if current_eval else None
+            head_z = round(env.head_height().item(), 2) if task == "crouch" else None
             hud.version = (generation, seconds, round(env.ticks*DT,1), reason, mode, latest,
                            losses, weights_used, selected, work_j, noise_history, selected_noise, mean_stand,
-                           hold_j, holding_since, score, duration, hud.duration_draft or duration, duration_history)
+                           hold_j, holding_since, score, duration, hud.duration_draft or duration, duration_history,
+                           task, actions, head_z, tasks)
             with direct.DrawScope(window) as frame:
                 for rig in rigs:
                     rig.record(frame)
@@ -315,6 +397,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto"):
                 avatar_draw.draw(frame, matrix)
                 surface.draw(frame, hud)
             time.sleep(max(0., 1/30-(time.monotonic()-now)))
+
     finally:
         stop.set()
         window.wait_idle()
