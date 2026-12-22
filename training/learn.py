@@ -7,14 +7,13 @@ from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from types import SimpleNamespace
 
 import numpy as np
 import torch
 from filelock import FileLock, Timeout
 from hotfish import direct
 
-from .body import Body, GOAL_FIELDS, TARGETS, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
+from .body import Body, TARGETS, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
 from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, rank
 from .ppo import Policy, rollout, update
 
@@ -111,182 +110,36 @@ def save(path, state):
         torch.save(state, stream)
 
 
-def previous_channels(policy):
-    """Column/row positions of the pre-adduction rig in the current networks."""
-    names = policy.layout["joints"]
-    inputs, outputs = policy.actor[0].in_features, policy.actor[-1].out_features
-    joint = [not name.startswith("shoulder01.") for name in names]
-    if all(joint):
-        return torch.arange(inputs), torch.arange(outputs)
-    muscle = [keep for keep in joint for _ in range(2)]
-    # Match Standing.observe: root motion, joint angles/rates, contacts and
-    # endpoints, activations, goal, muscle strain and tension.
-    mask = [True]*11 + joint*2 + [True]*14 + muscle + [True]*len(policy.layout["goals"]) + muscle*2
-    if len(mask) != inputs or len(muscle) != outputs:
-        raise ValueError("Unexpected standing observation or actuator layout")
-    return torch.tensor(mask).nonzero().flatten(), torch.tensor(muscle).nonzero().flatten()
-
-
-def previous_layout(policy, version=1):
-    columns, rows = previous_channels(policy)
-    layout = dict(policy.layout, version=version, inputs=len(columns),
-                  joints=[n for n in policy.layout["joints"] if not n.startswith("shoulder01.")])
-    if version == 1:
-        layout.pop("muscle_feedback")
-        layout["inputs"] -= 2*len(rows)
-    return layout
-
-
-def expand_weights(old, template, indices, dim, fill=0.):
-    # New observations have zero influence and new shoulder outputs start at
-    # equal, low antagonist excitation. Original channels retain their order.
-    result = torch.full(template.shape, fill, dtype=old.dtype)
-    result.index_copy_(dim, indices, old)
-    return result
-
-
-def expand_actor(weights, actor, cols, rows, prefix=""):
-    weights[prefix+"0.weight"] = expand_weights(weights[prefix+"0.weight"], actor[0].weight, cols, 1)
-    weights[prefix+"2.weight"] = expand_weights(weights[prefix+"2.weight"], actor[2].weight, rows, 0)
-    weights[prefix+"2.bias"] = expand_weights(weights[prefix+"2.bias"], actor[2].bias, rows, 0, -1.)
-
-
 def load(path, policy, task="standing"):
     state = torch.load(path, weights_only=True, map_location="cpu")
-    if state.get("format") == "cohort-1":
-        if state["layout"] != policy.layout:
-            raise ValueError(f"Incompatible cohort controller in {path}")
-        return state
-    if state.get("task", "standing") != task:
-        raise ValueError(f"Checkpoint in {path} belongs to a different training target")
-    target = policy
-    if (task == "standing" and state.get("format") in ("ppo-1", "ppo-2", "ppo-3")
-            and policy.layout["goals"] == [*GOAL_FIELDS, "crouch"]
-            and state.get("layout", {}).get("goals") == list(GOAL_FIELDS)):
-        policy = old_standing_policy(target)
-    if state.get("format") in ("ppo-1", "ppo-2"):
-        version = int(state["format"][-1])
-        if state["layout"] != previous_layout(policy, version):
-            raise ValueError(f"Incompatible standing controller in {path}")
-        cols, rows = previous_channels(policy)
-        cols = cols[:state["layout"]["inputs"]]
-        weights = state["policy"]
-        expand_actor(weights, policy.actor, cols, rows, "actor.")
-        expand_actor(state["best"], policy.actor, cols, rows)
-        weights["critic.0.weight"] = expand_weights(weights["critic.0.weight"], policy.critic[0].weight, cols, 1)
-        weights["log_std"] = expand_weights(weights["log_std"], policy.log_std, rows, 0, -.9)
-        state.update(format="ppo-3", layout=policy.layout, optimizer=None, champion_eval=None,
-                     seconds=-1., score=0., mean_work_j=None, mean_hold_j=None, loss_history=[],
-                     loss_weights=[], loss_noise=[], mean_stand_s=None, migrated_from=version,
-                     holding_since=state.get("generation", 0)+1)
-    if state.get("format") != "ppo-3" or state.get("layout") != policy.layout:
-        raise ValueError(f"Incompatible PPO controller in {path}")
-    if policy is not target:
-        add_crouch_input(state, policy)
-        state["layout"] = target.layout
+    return validate_cohort(state, policy, path)
+
+
+def validate_cohort(state, policy, path):
+    if state.get("format") != "cohort-muscles-v1" or state.get("layout") != policy.layout:
+        raise ValueError(f"Incompatible motor dynamics or policy schema in {path}. Use a fresh --run-dir.")
     return state
 
 
-def import_legacy(path, policy, state):
-    with np.load(path, allow_pickle=False) as old:
-        layout = json.loads(str(old["layout"]))
-        if layout != previous_layout(policy):
-            raise ValueError(f"Incompatible standing controller in {path}")
-        flat = torch.from_numpy(old["best"])
-        cols, rows = previous_channels(policy)
-        inputs, hidden, outputs = layout["inputs"], layout["hidden"], len(rows)
-        a, b, c, d = flat.split((inputs*hidden, hidden, hidden*outputs, outputs))
-        if not flat.isfinite().all():
-            raise ValueError(f"Non-finite legacy champion in {path}")
-        weights = {"0.weight": a.reshape(inputs, hidden).T, "0.bias": b,
-                   "2.weight": c.reshape(hidden, outputs).T, "2.bias": d}
-        expand_actor(weights, policy.actor, cols[:inputs], rows)
-        policy.actor.load_state_dict(weights)
-        for key in ("generation", "best_generation", "seconds", "score", "mean_work_j", "energy_weight"):
-            if key in old:
-                state[key] = old[key].item()
-        state["loss_history"] = old["loss_history"].tolist() if "loss_history" in old else []
-        state["loss_weights"] = old["loss_weights"].tolist() if "loss_weights" in old else [0.]*len(state["loss_history"])
-
-
-def old_standing_policy(policy):
-    # Only the architecture is needed to validate or expand an older checkpoint.
-    layout = policy.layout
-    body = SimpleNamespace(joints=[(name, 0, 0) for name in layout["joints"]],
-                           actions=policy.actor[-1].out_features)
-    legacy_env = SimpleNamespace(body=body, goal_fields=GOAL_FIELDS,
-                                 observe=lambda: torch.empty(1, layout["inputs"]-1))
-    return Policy(legacy_env)
-
-
-def add_crouch_input(source, old_policy):
-    width = old_policy.actor[0].in_features
-    column = width - 2*old_policy.actor[-1].out_features
-
-    def widen(matrix):
-        return torch.cat((matrix[:, :column], matrix.new_zeros(matrix.shape[0], 1), matrix[:, column:]), dim=1)
-
-    for name in ("actor.0.weight", "critic.0.weight"):
-        source["policy"][name] = widen(source["policy"][name])
-    source["best"]["0.weight"] = widen(source["best"]["0.weight"])
-    optimizer = source.get("optimizer")
-    if optimizer:
-        ids = optimizer["param_groups"][0]["params"]
-        for param_id, (name, _) in zip(ids, old_policy.named_parameters(), strict=True):
-            if name in ("actor.0.weight", "critic.0.weight"):
-                moments = optimizer["state"].get(param_id, {})
-                for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
-                    if key in moments:
-                        moments[key] = widen(moments[key])
-
-
 def initialize_cohort(env, task, path, old_crouch):
+    sources = [path.with_name("controller.pt"), path.with_name("controller.npz")]
+    if old_crouch is not None:
+        sources.extend((old_crouch, old_crouch.with_suffix(".npz")))
+    for source in sources:
+        if source.exists():
+            raise ValueError(f"Prior actuator experiment at {source}. Use a fresh --run-dir.")
     policy = Policy(env)
-    state = dict(format="cohort-1", task=task, layout=policy.layout, generation=0, best_generation=0,
+    state = dict(format="cohort-muscles-v1", task=task, layout=policy.layout, generation=0, best_generation=0,
                  members=[], evaluations=[None]*COHORT_SIZE, next_id=COHORT_SIZE+1, cursor=0,
                  pool_updates=0, protected_id=None, champion_id=1, champion_eval=None,
                  seconds=0., score=-1., loss_history=[], loss_weights=[], mean_work_j=None,
                  mean_hold_j=None, holding_since=1, energy_weight=DEFAULT_ENERGY_WEIGHT)
-    sources = [("standing", path.with_name("controller.pt")), ("crouch", old_crouch)]
-    for origin, source_path in sources:
-        if source_path is None or source_path == path:
-            continue
-        npz = source_path.with_suffix(".npz")
-        if not source_path.exists() and (origin != "standing" or not npz.exists()):
-            continue
-        if source_path.exists():
-            source = load(source_path, policy, origin)
-        else:
-            source = dict(generation=0, best_generation=0, optimizer=None)
-            old = old_standing_policy(policy)
-            import_legacy(npz, old, source)
-            source.update(policy=old.state_dict(), best=old.actor.state_dict())
-            add_crouch_input(source, old)
-        policy.load_state_dict(source["policy"])
-        entry = member(len(state["members"])+1, policy, source["generation"])
-        entry.update(best=source["best"], optimizer=source["optimizer"], best_generation=source["best_generation"])
-        state["members"].append(entry)
-        if source["generation"] >= state["generation"]:
-            for key in ("generation", "loss_history", "loss_weights", "loss_noise", "loss_durations",
-                        "holding_since", "energy_weight", "noise_percent", "duration_seconds",
-                        "torch_rng", "tilt_rng", "rng_backend"):
-                if key in source:
-                    state[key] = source[key]
-            state["loss_tasks"] = [origin]*len(state["loss_history"])
-            state.update(champion_id=entry["id"], best_generation=entry["best_generation"])
-        print(f"Imported {origin} learner and champion into model #{entry['id']} from {source_path.parent}", flush=True)
-    imported = list(state["members"])
-    while len(state["members"]) < COHORT_SIZE:
-        slot = len(state["members"])
-        parent = imported[slot % len(imported)] if imported else None
-        policy = Policy(env)
-        if parent is not None:
-            policy.load_state_dict(parent["policy"])
-            policy.actor.load_state_dict(parent["best"])
+    for slot in range(COHORT_SIZE):
         if slot:
+            policy = Policy(env)
             with torch.no_grad():
                 policy.actor[-1].bias.add_(torch.randn_like(policy.actor[-1].bias), alpha=.06)
-        state["members"].append(member(slot+1, policy, state["generation"], parent["id"] if parent else None))
+        state["members"].append(member(slot+1, policy, state["generation"]))
     state["best"] = next(m["best"] for m in state["members"] if m["id"] == state["champion_id"])
     return state
 
@@ -344,23 +197,12 @@ def evaluate_series(worlds, policy, tilts, weight, ready, champion, generator, n
 
 def cohort_paths(run_dir=None):
     if run_dir is None:
-        base = Path("training/runs/standing")
-        crouch = base.parent / "crouch"
+        base = Path("training/runs/balance-v2")
+        crouch = base / "targets" / "crouch"
     else:
         base = Path(run_dir)
         crouch = base / "targets" / "crouch"
     return base.resolve() / "cohort.pt", crouch.resolve() / "controller.pt"
-
-
-def legacy_run_paths(path, task):
-    # Previously the preview handed a spawned trainer its target's controller.pt.
-    directory = path.resolve().parent
-    default, default_crouch = cohort_paths()
-    if directory == default.parent or (task == "crouch" and directory == default_crouch.parent):
-        return default, default_crouch
-    if task == "crouch" and directory.name == "crouch" and directory.parent.name == "targets":
-        directory = directory.parent.parent
-    return cohort_paths(directory)
 
 
 def training_worker(*args):
@@ -370,9 +212,7 @@ def training_worker(*args):
 
 def train(bind, path, num_envs, seed, generations, stop, pause=None, backend="auto", task="standing", old_crouch=None, first_generation=None):
     if path.name == "controller.pt":
-        path, inferred_crouch = legacy_run_paths(path, task)
-        if old_crouch is None:
-            old_crouch = inferred_crouch
+        raise ValueError(f"Prior controller path {path}. Use a fresh --run-dir for muscle training.")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         # Also exclude older trainers still running against this directory.
@@ -577,7 +417,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         mean_hold = sum(ep.hold_j.mean().item() for ep, _ in samples.values()) / len(actions)
         prior_noise = state.get("loss_noise", [0.] * len(state["loss_history"]))
         prior_durations = state.get("loss_durations", [DEFAULT_DURATION_SECONDS] * len(state["loss_history"]))
-        state.update(generation=generation,
+        state.update(generation=generation, muscle_reports={key: ep.muscle_report for key, (ep, _) in samples.items()},
                      loss_tasks=(state.get("loss_tasks", []) + [task])[-LOSS_WINDOW:],
                      mean_stand_s=sum(times.values()) / len(times), mean_action_seconds=times, noise_percent=noise,
                      duration_seconds=eval_duration, loss_durations=(prior_durations + [duration])[-LOSS_WINDOW:],

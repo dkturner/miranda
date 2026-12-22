@@ -34,7 +34,7 @@ def fixture():
             ("lowerarm01", .30, 1.17), ("wrist", .33, .90), ("finger3-1", .35, .80),
         ]:
             bind[f"{name}.{side}"] = (sign*x, -.15 if name == "toe1-1" else 0., z)
-    rig = body.Body({k: np.asarray(v) for k, v in bind.items()})
+    rig = body.Body({k: np.asarray(v) for k, v in bind.items()}, spatial=False)
     rig.model = SimpleNamespace(compile=lambda *args, **kwargs: None)
     return rig
 
@@ -71,9 +71,8 @@ class Probe:
         env.joint[:, i, 0] = math.radians(degrees)
         env.activation = torch.full((env.batch, env.body.actions), .25)
         env.activation[:, 2*i:2*i+2] = self.pair
-        com, _ = env.support_state()
-        env.previous_com = com - speed_y * (body.DT / 3)
-        env.com_speed = torch.full_like(com, speed_y)
+        env.velocity = torch.zeros_like(env.poses[:, 0, :3])
+        env.velocity[:, 1] = speed_y
         try:
             env.step(env.activation.clone())  # settled activation, no filter transient
         except CommandCaptured as captured:

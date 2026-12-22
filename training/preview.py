@@ -207,22 +207,27 @@ def reset_reason(fell, ticks, elapsed, duration=DEFAULT_DURATION_SECONDS):
     return None
 
 
+def posture_scene(device, subpass):
+    scene = pyscene.Scene()
+    avatar = scene.load_blender(ASSET)
+    mat = scene.add_material("pbr").set_param("baseColorFactor", (.20,.25,.27,1))
+    floor = scene.add_apply().set(mat).set(scene.add_transform().scale(5,5,.05).translate(0,0,-.025))
+    floor.then(scene.add_mesh(geom.PolygonMesh.cuboid()))
+    lights = scene.add_parallel()
+    lights.add(scene.add_light("Key", direction=(-.5,1,-.7), color=(1,.92,.84), intensity=3.1))
+    lights.add(scene.add_light("Fill", direction=(.8,.4,-.2), color=(.8,.9,1), intensity=1.4))
+    subpass.clear_color((.045,.060,.066,1))
+    graph, lighting, stage, avatar_draw = scene.create_drawables(device,[lights,floor,avatar],subpass)
+    rigs = [graph.rig(2,i) for i in range(graph.rig_count(2))]
+    skin = Skeleton(rigs[0])
+    return graph, lighting, stage, avatar_draw, rigs, skin
+
+
 def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None):
     window = direct.Window(title="Miranda | Posture training", width=960, height=720)
     try:
-        scene = pyscene.Scene()
-        avatar = scene.load_blender(ASSET)
-        mat = scene.add_material("pbr").set_param("baseColorFactor", (.20,.25,.27,1))
-        floor = scene.add_apply().set(mat).set(scene.add_transform().scale(5,5,.05).translate(0,0,-.025))
-        floor.then(scene.add_mesh(geom.PolygonMesh.cuboid()))
-        lights = scene.add_parallel()
-        lights.add(scene.add_light("Key", direction=(-.5,1,-.7), color=(1,.92,.84), intensity=3.1))
-        lights.add(scene.add_light("Fill", direction=(.8,.4,-.2), color=(.8,.9,1), intensity=1.4))
         subpass = window.add_render_pass().add_subpass()
-        subpass.clear_color((.045,.060,.066,1))
-        graph, lighting, stage, avatar_draw = scene.create_drawables(window,[lights,floor,avatar],subpass)
-        rigs = [graph.rig(2,i) for i in range(graph.rig_count(2))]
-        skin = Skeleton(rigs[0])
+        graph, lighting, stage, avatar_draw, rigs, skin = posture_scene(window, subpass)
         standing_focus = np.array([0., 0., 1.07])
         camera_offset = np.array([1.75, -4., .58])
         surface, hud = Surface(window, subpass, overlay_size=Readout.size), Readout()

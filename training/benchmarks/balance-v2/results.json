@@ -1,0 +1,241 @@
+{
+  "adapter": "NVIDIA GeForce RTX 4090",
+  "placement": {
+    "mass_kg": 67.29999999999998,
+    "axes": 23,
+    "duration_seconds": 0.2,
+    "pelvis_travel_m": 0.009037894196808338,
+    "maximum_foot_load_N": 0.0,
+    "foot_x_change_m": {
+      "hip_abduction.L": [
+        0.1654929518699646,
+        0.0013649612665176392
+      ],
+      "hip_abduction.R": [
+        -0.0021845102310180664,
+        -0.16941624879837036
+      ]
+    },
+    "motion_rad": {
+      "spine_roll": 0.2572867274284363,
+      "spine_twist": 0.5933107733726501,
+      "hip_abduction.L": 0.5654765367507935,
+      "hip_rotation.L": 0.6392331719398499,
+      "ankle_roll.L": 0.9274396896362305,
+      "toe1-1.L": 0.9918389916419983,
+      "hip_abduction.R": 0.5612534880638123,
+      "hip_rotation.R": 0.6389853358268738,
+      "ankle_roll.R": 0.6936532258987427,
+      "toe1-1.R": 0.9793833494186401
+    }
+  },
+  "contacts": {
+    "peak_patch_loads_N": [
+      [
+        [
+          173.48532104492188,
+          2.374133586883545
+        ],
+        [
+          0.0,
+          0.0
+        ]
+      ],
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          173.45748901367188,
+          2.3725643157958984
+        ]
+      ],
+      [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0
+        ]
+      ],
+      [
+        [
+          319.2606201171875,
+          2.0219781398773193
+        ],
+        [
+          229.86642456054688,
+          2.1995997428894043
+        ]
+      ]
+    ],
+    "peak_ankle_feedback": [
+      [
+        0.0885208249092102,
+        0.0
+      ],
+      [
+        0.0,
+        0.08856365084648132
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.03614175319671631,
+        0.03429687023162842
+      ]
+    ],
+    "contact_seconds": [
+      [
+        0.10000000149011612,
+        0.0
+      ],
+      [
+        0.0,
+        0.10000000149011612
+      ],
+      [
+        0.0,
+        0.0
+      ],
+      [
+        0.10000000149011612,
+        0.10000000149011612
+      ]
+    ],
+    "contact_tensor_shape": [
+      4,
+      25,
+      3
+    ]
+  },
+  "software": {
+    "python": "3.14.3",
+    "torch": "2.11.0+cu130",
+    "hotfish": "1.3.2",
+    "cuda": "13.0"
+  },
+  "source_sha256": {
+    "__init__.py": "544c3650ea847dd83345ad62ab4b39a36e362bec91f978a5fc7bd0733b740879",
+    "__main__.py": "03257a254f4d06be3d57b4e90061c7f08295c519748d1a5982bbe26b5b35a1f5",
+    "balance.py": "35bf2ee25a4b0ee89608066487cb1878011d6c85be33c87e5c8d190db16561e0",
+    "body.py": "b2f98d9bfbf6f1301553680a4acf7946366010475219374a0f16c362a605697d",
+    "cohort.py": "665512ae9b82644e963129248cf5afc8e38711ec2d080a3b521773e931c6b085",
+    "learn.py": "96a192df184d8604de11dfab855f29714952d499f86f97d81c34cd0b9b5c5ac2",
+    "muscles.py": "e63afc489defa6ad57f1a7da8a6113cef4e62935d63451d2b28dd052d456adfe",
+    "ppo.py": "cf112eec6b895d57a59c06f82dabbdaab3ce04c15d0f1c84177db53aeaf330cb",
+    "preview.py": "653882aeb82f8ba9b23aa3cc634c14104f135d2e31576eb8bcda9fad5ebc11ab",
+    "probe_actuators.py": "b2087652f7679a79db2716ce320037439ac28880d119e654361f52e76d08e06d",
+    "probe_balance.py": "5da9059127b695d4616b4cdc233d8c15e56cde957b21bdc1978c367a09affdb1",
+    "probe_muscles.py": "56400a37b130f46a9091a8f2e2e06151eea89a596e4f315704afe505eaf0f842",
+    "replay_muscles.py": "184365e3a99faf96cd51f48249a30a9abd9444da7c976a58844f3a750225bd7c",
+    "rig.py": "0f9c9010cdc054b05fb229fda72b23c04d4d323a58eff7a08cb9ffffb41c2ffb",
+    "test_balance.py": "5644d46c1141ed3541b9f577114bbba9af1564619e4c3d0ce9faa08e64f19c66",
+    "test_muscles.py": "811b3d32fcc3cd431cc92feaf935c57efdac371e4949ae23fad2920487b15871",
+    "test_standing.py": "0f543fcc76a6308d105d33fb33032538a2a572bccbbc6f0e32814f55c97079f2"
+  },
+  "training": {
+    "seed": 7,
+    "eval_seed": 713,
+    "eval_leans": [
+      [
+        0.018,
+        -0.012
+      ],
+      [
+        -0.024,
+        0.013
+      ]
+    ],
+    "envs": 12,
+    "generations": 2,
+    "member": 1,
+    "inputs": 244,
+    "evaluation": {
+      "seconds": 0.5500000268220901,
+      "reward": 0.6320100724697113,
+      "energy_j": 498.0895690917969,
+      "score": 0.21348600745201113,
+      "energy_weight": 0.5,
+      "noise_percent": 1.0,
+      "duration_seconds": 30,
+      "grounded_start": true,
+      "by_action": {
+        "standing": {
+          "seconds": 0.38333335518836975,
+          "reward": 0.3636128306388855,
+          "energy_j": 325.22637939453125,
+          "score": 0.20099964094161987,
+          "energy_weight": 0.5,
+          "noise_percent": 1.0,
+          "duration_seconds": 30,
+          "grounded_start": true
+        },
+        "crouch": {
+          "seconds": 0.7166666984558105,
+          "reward": 0.9004073143005371,
+          "energy_j": 670.9527587890625,
+          "score": 0.5649309349060059,
+          "energy_weight": 0.5,
+          "noise_percent": 1.0,
+          "duration_seconds": 30,
+          "grounded_start": true
+        }
+      }
+    }
+  },
+  "held_out": {
+    "leans": [
+      [
+        -0.04,
+        -0.02
+      ],
+      [
+        -0.015,
+        0.03
+      ],
+      [
+        0.03,
+        -0.025
+      ],
+      [
+        0.045,
+        0.02
+      ]
+    ],
+    "noise_seed": 997,
+    "tasks": {
+      "standing": {
+        "seconds": [
+          0.3666667640209198,
+          0.3833334445953369,
+          0.40000012516975403,
+          0.40000012516975403
+        ],
+        "completed_30s": 0,
+        "invalid": 0
+      },
+      "crouch": {
+        "seconds": [
+          0.583333432674408,
+          0.583333432674408,
+          0.9666664004325867,
+          0.5500001311302185
+        ],
+        "completed_30s": 0,
+        "invalid": 0
+      }
+    }
+  },
+  "replay": {
+    "task": "crouch",
+    "ticks": 90,
+    "first_fall_tick": 40,
+    "max_repeat_error": 0
+  }
+}

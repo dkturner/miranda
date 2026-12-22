@@ -1,0 +1,141 @@
+"""Stage 2 geometry, proprioception and physically loaded balance regressions."""
+import unittest
+
+import numpy as np
+import torch
+from hotfish import direct, pyscene
+from scipy.spatial.transform import Rotation
+
+from . import balance
+from .body import Body, Standing
+from .ppo import Policy
+from .probe_balance import contact_trials, placement
+from .rig import ASSET, Skeleton, load_landmarks
+
+
+class BalanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device = direct.Device(graphics=True)
+        cls.bind = load_landmarks(cls.device)
+
+    def test_bind_mass_inertia_and_observation_order(self):
+        old, new = Body(self.bind, spatial=False), Body(self.bind)
+        self.assertEqual(len(new.skin_joints), len({j[0] for j in new.skin_joints}))
+        self.assertEqual((len(new.hinges), new.actions), (23, 46))
+        self.assertAlmostEqual(new.masses.sum(), 67.3)
+
+        def aggregate(body, names):
+            idx = [body.names.index(n) for n in names]
+            rot = body.rest_rotation[idx]
+            centers = body.centers[idx] + rot.apply(body.com_offsets[idx])
+            m = body.masses[idx]
+            com = np.average(centers, axis=0, weights=m)
+            inertia = np.zeros((3, 3))
+            for r, diag, dr, mass in zip(rot.as_matrix(), body.inertias[idx], centers-com, m):
+                inertia += r @ np.diag(diag) @ r.T + mass*((dr@dr)*np.eye(3)-np.outer(dr,dr))
+            return np.r_[m.sum(), com, inertia.flatten()]
+
+        groups = {"torso": ["trunk_pitch_frame", "trunk_roll_frame"]}
+        for side in ("L", "R"):
+            groups["upperleg01."+side] = ["hip_abduction."+side, "hip_rotation."+side]
+            groups["foot."+side] = ["ankle_frame."+side, "toe1-1."+side]
+        for name, added in groups.items():
+            np.testing.assert_allclose(aggregate(old, [name]), aggregate(new, [name, *added]), atol=1e-10)
+        env = Standing(self.device, new, 1)
+        policy = Policy(env)
+        self.assertEqual(len(policy.layout["observations"]), env.observe().shape[-1])
+        self.assertEqual(policy.layout["actions"], new.muscle_names)
+
+    def test_compound_hip_drives_one_mesh_rotation(self):
+        scene = pyscene.Scene()
+        avatar = scene.load_blender(ASSET)
+        render_pass = self.device.add_render_pass(self.device.allocate_image(8, 8))
+        graph, _ = scene.create_drawables(self.device, [avatar], render_pass)
+        rig = graph.rig(0, 0)
+        skin = Skeleton(rig)
+        body = Body(skin.bind)
+        pose = np.column_stack((body.centers, body.rest_rotation.as_quat()))
+        root = Rotation.from_euler("z", 35, degrees=True)
+        pose[0, 3:] = root.as_quat()
+        for side, sign in (("L", 1), ("R", -1)):
+            chain = (("hip_abduction."+side, "y", -sign*15),
+                     ("hip_rotation."+side, "z", sign*10), ("upperleg01."+side, "x", -25))
+            orientation = root
+            for name, axis, angle in chain:
+                orientation = orientation * Rotation.from_euler(axis, angle, degrees=True)
+                idx = body.names.index(name)
+                pose[idx, 3:] = (orientation * body.rest_rotation[idx]).as_quat()
+        skin.drive(body, pose, [rig])
+        for side in ("L", "R"):
+            bone = "upperleg01."+side
+            idx = body.names.index(bone)
+            expected = root.inv() * Rotation.from_quat(pose[idx, 3:]) * body.rest_rotation[idx].inv()
+            local = Rotation.from_quat(rig.joint_pose(bone).rotation)
+            actual = skin.basis[bone] * skin.local[bone].inv() * local * skin.basis[bone].inv()
+            self.assertLess((actual.inv()*expected).magnitude(), 1e-5)
+
+    def test_heading_equivariance_and_command_tracking(self):
+        # Rotate a tilted pelvis, COM, all contact patches and a world velocity command.
+        env = Standing(self.device, Body(self.bind), 2)
+        rot = Rotation.from_euler("xyz", [12, -9, 22], degrees=True)
+        yaw = Rotation.from_euler("z", 90, degrees=True)
+        orientations = env.constant(np.stack((rot.as_quat(), (yaw*rot).as_quat())))
+        frame = balance.heading_frame(orientations)
+        def pair(vector):
+            return env.constant(np.stack((vector, yaw.apply(vector))))[..., :2]
+        com = pair([.1, .2, 1.])
+        velocity = pair([.32, -.12, .1])
+        goal = pair([.11, .24, 0.])
+        patches = pair(np.array([[.12, -.1, 0.], [.12, .1, 0.], [.12, -.2, 0.],
+                                 [-.12, -.1, 0.], [-.12, .1, 0.], [-.12, -.2, 0.]])).reshape(2,2,3,2)
+        load = env.constant([[[180, 40, 60], [0, 0, 0]]]).expand(2,-1,-1)
+        local_velocity = (velocity[:, None] @ frame).squeeze(1)
+        local_goal = (goal[:, None] @ frame).squeeze(1)
+        response = balance.ankle_response(frame, com, local_velocity, patches, load, local_goal)
+        torch.testing.assert_close(response[0], response[1], atol=1e-6, rtol=0)
+        self.assertGreater(response[0,0].abs().sum().item(), .01)
+        self.assertEqual(response[:,1].abs().max().item(), 0.)
+        patches[:,1] += 123  # Moving the airborne foot cannot change stance.
+        torch.testing.assert_close(balance.ankle_response(frame, com, local_velocity, patches, load, local_goal), response)
+        centre = (patches * load[...,None]).sum((1,2))/load.sum((1,2))[:,None]
+        commands = env.goal.expand(2,-1).clone()
+        commands[:,4:6] = local_velocity
+        env.set_goal(commands)
+        env.stance_inputs = frame, centre, local_velocity, patches, load
+        u = torch.full_like(env.activation, .25)
+        corrected = env.feedback_excitation(u)
+        for sign in (0, 1):
+            torch.testing.assert_close(corrected[:, 2*env.ankle_joints+sign],
+                                       u[:, 2*env.ankle_joints+sign], atol=1e-6, rtol=0)
+
+    def test_contacts_flight_and_duration(self):
+        result = contact_trials(self.device, self.bind, "cpu")
+        self.assertEqual(result["contact_tensor_shape"], [4,25,3])
+        patches = np.array(result["peak_patch_loads_N"])
+        reflex = np.array(result["peak_ankle_feedback"])
+        expected = np.array([[1,0], [0,1], [0,0], [1,1]], dtype=bool)
+        np.testing.assert_array_equal(patches.sum(-1)>0, expected)
+        np.testing.assert_array_equal(reflex>0, expected)
+        self.assertTrue((patches[3] > 0).all())
+        np.testing.assert_allclose(result["contact_seconds"], expected*.1, atol=.006)
+        # Residual filtered load must drop on the first airborne feedback sample.
+        raw = torch.tensor([[[0., 60., 0.]]])
+        filtered, age = balance.update_loads(raw, torch.ones_like(raw), torch.ones_like(raw)*50,
+                                             torch.ones(1,1), 1/180)
+        self.assertEqual(filtered.sum().item() + age.sum().item(), 0.)
+
+    def test_supported_independent_mirrored_placement(self):
+        result = placement(self.device, self.bind, "cpu")
+        self.assertLess(result["pelvis_travel_m"], .02)
+        self.assertEqual(result["maximum_foot_load_N"], 0.)
+        left, right = (np.array(result["foot_x_change_m"]["hip_abduction."+side]) for side in ("L", "R"))
+        self.assertGreater(left[0], .08)
+        self.assertLess(right[1], -.08)
+        self.assertLess(max(abs(left[1]), abs(right[0])), .015)
+        self.assertLess(abs(left[0]+right[1]), .025)
+        self.assertTrue(all(delta > .04 for delta in result["motion_rad"].values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

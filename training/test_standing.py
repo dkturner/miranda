@@ -17,7 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from . import learn
 from .body import Body, Crouching, HoldingCost, DT, Standing, joint_work_joules, perturb_excitation
-from .learn import PauseControl, energy_weight, import_legacy, set_energy_weight, actuation_noise, set_actuation_noise, previous_layout, load
+from .learn import PauseControl, energy_weight, set_energy_weight, actuation_noise, set_actuation_noise, load
 from .ppo import Policy, gae, rollout, update
 from .preview import Readout, next_preview_action, reset_reason, toggle_action
 from .rig import ASSET, Skeleton, load_landmarks
@@ -72,8 +72,10 @@ class StandingTests(unittest.TestCase):
         # Rotate each unsupported arm about its shoulder. Compare identical
         # activation and zero joint travel in all three frozen poses.
         arms_down, arms_out = pose.copy(), pose.copy()
+        shoulders = [i for i, (name, _, _) in enumerate(body.joints) if name.startswith("shoulder01.")]
+        columns = [cost.indices.tolist().index(j) for j in shoulders]
         arms = []
-        for index, hand in zip(cost.indices[1::2].tolist(), body.hands):
+        for index, hand in zip(shoulders, body.hands):
             _, _, upper = body.joints[index]
             arm = [upper, body.joints[index+1][2], hand]
             arms.extend(arm)
@@ -85,8 +87,9 @@ class StandingTests(unittest.TestCase):
         lean = arms_down.copy()
         tilt = Rotation.from_euler("x", 20, degrees=True)
         spine = body.anchors[0]
-        rotate_about(lean, [1, *arms], spine, tilt)
-        for index, hand in zip(cost.indices[1::2].tolist(), body.hands):
+        rotate_about(lean, [body.torso, body.names.index("trunk_pitch_frame"),
+                            body.names.index("trunk_roll_frame"), *arms], spine, tilt)
+        for index, hand in zip(shoulders, body.hands):
             shoulder = spine + tilt.apply(body.anchors[index]-spine)
             rotate_about(lean, [body.joints[index][2], body.joints[index+1][2], hand], shoulder, tilt.inv())
         poses = torch.tensor(np.stack((arms_down, arms_out, lean)), dtype=torch.float32)
@@ -96,8 +99,8 @@ class StandingTests(unittest.TestCase):
         self.assertGreater(watts[1], watts[0])
         self.assertGreater(watts[2], watts[0])
         # Symmetric arms cancel at the spine but each shoulder supports its own load.
-        self.assertTrue((loads[0][1, 1::2] > 5).all())
-        self.assertTrue((loads[0][0, 1::2] < .001).all())
+        self.assertTrue((loads[0][1, columns] > 5).all())
+        self.assertTrue((loads[0][0, columns] < .001).all())
         self.assertGreater(loads[0][2, 0], loads[0][0, 0])
         # More co-contraction at the same net torque increases the holding cost.
         self.assertTrue((cost.power(2*pulls, 2*pulls, loads) > watts).all())
@@ -174,71 +177,6 @@ class StandingTests(unittest.TestCase):
         for key in ("actor.2.weight", "critic.2.weight", "log_std"):
             self.assertFalse(torch.equal(params[key], before[key]))
             self.assertEqual(optimizer.state[params[key]]["step"].item(), 4)
-
-    def test_legacy_champion_matches_numpy_actor(self):
-        rng = np.random.default_rng(17)
-        obs = rng.normal(size=(3, 5)).astype("f")
-        full_obs = torch.cat((torch.from_numpy(obs), torch.ones(3, 4)), dim=1)
-        env = SimpleNamespace(observe=lambda: full_obs, body=SimpleNamespace(actions=2, joints=[]))
-        policy = Policy(env)
-        w, b, v, c = [rng.uniform(-.3, .3, shape).astype("f") for shape in ((5, 24), 24, (24, 2), 2)]
-        expected = np.tanh(obs @ w + b) @ v + c
-        state = {}
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/"controller.npz"
-            np.savez(path, layout=json.dumps(previous_layout(policy)), best=np.concatenate([x.ravel() for x in (w,b,v,c)]),
-                     generation=12)
-            import_legacy(path, policy, state)
-        torch.testing.assert_close(policy.actor(full_obs), torch.from_numpy(expected))
-        self.assertEqual(state["generation"], 12)
-
-    def test_old_ppo_preserves_actor_critic_and_champion_on_sensor_expansion(self):
-        base = torch.randn(2, 5)
-        full = torch.cat((base, torch.rand(2, 4)), dim=1)
-        body = SimpleNamespace(actions=2, joints=[])
-        old = Policy(SimpleNamespace(observe=lambda: base, body=body))
-        new = Policy(SimpleNamespace(observe=lambda: full, body=body))
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/"controller.pt"
-            torch.save(dict(format="ppo-1", layout=previous_layout(new), policy=old.state_dict(),
-                            best=old.actor.state_dict()), path)
-            state = load(path, new)
-        new.load_state_dict(state["policy"])
-        torch.testing.assert_close(new.actor(full), old.actor(base))
-        torch.testing.assert_close(new.value(full), old.value(base))
-        new.actor.load_state_dict(state["best"])
-        torch.testing.assert_close(new.actor(full), old.actor(base))
-
-    def test_shoulder_migration_keeps_old_actions_and_discards_stale_scores(self):
-        names = ["spine05"]
-        for side in ("L", "R"):
-            names.extend(f"{part}.{side}" for part in
-                         ("upperleg01", "lowerleg01", "foot", "shoulder01", "upperarm01", "lowerarm01"))
-        old_names = [name for name in names if not name.startswith("shoulder01.")]
-        def policy_for(joints):
-            body = SimpleNamespace(actions=2*len(joints), joints=[(name, 0, 1) for name in joints])
-            return Policy(SimpleNamespace(observe=lambda: torch.zeros(1, 43+8*len(joints)), body=body))
-        old, new = policy_for(old_names), policy_for(names)
-        full = torch.randn(3, 147)
-        keep = [names.index(n) for n in old_names]
-        muscles = [2*i+j for i in keep for j in (0, 1)]
-        root, angle, rate, feet, active, goal, strain, tension = full.split((11,13,13,14,26,18,26,26), dim=1)
-        source = torch.cat((root, angle[:, keep], rate[:, keep], feet, active[:, muscles], goal,
-                            strain[:, muscles], tension[:, muscles]), dim=1)
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/"controller.pt"
-            torch.save(dict(format="ppo-2", layout=dict(old.layout, version=2), policy=old.state_dict(),
-                            best=old.actor.state_dict(), champion_eval={"score": 30.}), path)
-            migrated = load(path, new)
-        self.assertIsNone(migrated["champion_eval"])
-        new.load_state_dict(migrated["policy"])
-        torch.testing.assert_close(new.value(full), old.value(source))
-        torch.testing.assert_close(new.actor(full)[:, muscles], old.actor(source))
-        new.actor.load_state_dict(migrated["best"])
-        torch.testing.assert_close(new.actor(full)[:, muscles], old.actor(source))
-        for side in ("L", "R"):
-            j = 2*names.index("shoulder01."+side)
-            torch.testing.assert_close(new.actor(full)[:, j:j+2], torch.full((3, 2), -1.))
 
     def test_shoulders_can_move_both_arms_inward_or_outward(self):
         device = direct.Device(graphics=True)
@@ -501,7 +439,7 @@ class StandingTests(unittest.TestCase):
             with (patch.object(learn.direct, "Device"), patch.dict(learn.TARGETS, standing=TestWorld),
                   patch.object(learn, "Body", return_value=SimpleNamespace(actions=2, joints=[])),
                   patch.object(learn, "rollout", side_effect=observe_rollout), ThreadPoolExecutor(1) as pool):
-                worker = pool.submit(learn.train, {}, path.with_name("controller.pt"), 2, 7, 1, stop, pause, "cpu")
+                worker = pool.submit(learn.train, {}, path, 2, 7, 1, stop, pause, "cpu")
                 try:
                     initial = wait_for_score(.5, 1.)
                     set_energy_weight(path, 2.)
@@ -538,59 +476,31 @@ class StandingTests(unittest.TestCase):
             self.assertEqual(saved["loss_noise"], [2.])
             self.assertEqual(saved["generation"], 1)
 
-    def test_shared_goal_input_preserves_legacy_actor_critic_and_adam(self):
-        body = SimpleNamespace(actions=4, joints=[("hip", 0, 1), ("knee", 1, 2)])
-        obs = torch.randn(2, 59)
-        old = Policy(SimpleNamespace(body=body, observe=lambda: obs))
-        optimizer = torch.optim.Adam(old.parameters())
-        (old.actor(obs).sum()+old.value(obs).sum()).backward()
-        optimizer.step()
-        source = dict(policy=old.state_dict(), best=old.actor.state_dict(), optimizer=optimizer.state_dict())
-        learn.add_crouch_input(source, old)
-        col = obs.shape[1]-2*body.actions
-        expanded = torch.cat((obs[:, :col], torch.zeros(2, 1), obs[:, col:]), dim=1)
-        new = Policy(SimpleNamespace(body=body, observe=lambda: expanded))
-        new.load_state_dict(source["policy"])
-        torch.testing.assert_close(new.actor(expanded), old.actor(obs))
-        torch.testing.assert_close(new.value(expanded), old.value(obs))
-        new.actor.load_state_dict(source["best"])
-        torch.testing.assert_close(new.actor(expanded), old.actor(obs))
-        resumed = torch.optim.Adam(new.parameters())
-        resumed.load_state_dict(source["optimizer"])
-        for first in (new.actor[0], new.critic[0]):
-            moments = resumed.state[first.weight]
-            for key in ("exp_avg", "exp_avg_sq"):
-                self.assertEqual(moments[key].shape, first.weight.shape)
-                self.assertTrue((moments[key][:, col] == 0).all())
-        (new.actor(expanded).sum()+new.value(expanded).sum()).backward()
-        resumed.step()
-
-    def test_direct_load_upgrades_only_the_known_standing_layout(self):
-        from .body import GOAL_FIELDS
-        body = SimpleNamespace(joints=[("hip", 0, 1), ("knee", 1, 2)], actions=4)
-        obs = torch.randn(2, 59)
-        old = Policy(SimpleNamespace(body=body, observe=lambda: obs))
-        shared_obs = torch.cat((obs[:, :-8], torch.zeros(2, 1), obs[:, -8:]), dim=1)
-        shared = Policy(SimpleNamespace(body=body, observe=lambda: shared_obs, goal_fields=(*GOAL_FIELDS, "crouch")))
-        state = dict(format="ppo-3", layout=old.layout, generation=231, optimizer=None,
-                     policy=old.state_dict(), best=old.actor.state_dict())
+    def test_resume_requires_matching_motor_dynamics(self):
+        body = SimpleNamespace(actions=2, joints=[("hinge", 0, 1)])
+        env = SimpleNamespace(body=body, observe=lambda: torch.zeros(1, 3))
+        net = Policy(env)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)/"controller.pt"
-            torch.save(state, path)
-            restored = load(path, shared)
-            self.assertEqual(restored["layout"], shared.layout)
-            self.assertEqual(restored["generation"], 231)
-            shared.load_state_dict(restored["policy"])
-            torch.testing.assert_close(shared.actor(shared_obs), old.actor(obs))
-            torch.testing.assert_close(shared.value(shared_obs), old.value(obs))
-            self.assertEqual(torch.load(path, weights_only=True)["layout"], old.layout)
-            state["layout"] = dict(old.layout, joints=["knee", "hip"])
-            torch.save(state, path)
-            with self.assertRaisesRegex(ValueError, "Incompatible PPO"):
-                load(path, shared)
-            expected = learn.cohort_paths(Path(directory))
-            self.assertEqual(learn.legacy_run_paths(path, "standing"), expected)
-            self.assertEqual(learn.legacy_run_paths(expected[1], "crouch"), expected)
+            path = Path(directory)/"cohort.pt"
+            state = learn.initialize_cohort(env, "standing", path, None)
+            learn.save(path, state)
+            self.assertEqual(load(path, net)["layout"], net.layout)
+            for key in ("hinges", "actions", "observations", "curves", "dynamics", "rewards", "policy_interval"):
+                with self.subTest(key=key):
+                    learn.save(path, dict(state, layout=dict(net.layout, **{key: "changed"})))
+                    with self.assertRaisesRegex(ValueError, "fresh --run-dir"):
+                        load(path, net)
+            for fmt in ("cohort-1", "ppo-3", "ppo-2", "ppo-1"):
+                learn.save(path, dict(state, format=fmt))
+                with self.assertRaises(ValueError):
+                    load(path, net)
+            for name in ("controller.pt", "controller.npz"):
+                old = path.with_name(name)
+                old.write_bytes(b"original")
+                with self.assertRaises(ValueError):
+                    learn.initialize_cohort(env, "standing", path, None)
+                self.assertEqual(old.read_bytes(), b"original")
+                old.unlink()
 
     def test_selection_preserves_elite_and_specialist(self):
         from .cohort import evolve, member, SELECTION_INTERVAL
@@ -629,8 +539,8 @@ class StandingTests(unittest.TestCase):
         sensors = env.observe()[:, -2*width:]
         strain, tension = sensors.split(width, dim=1)
         torch.testing.assert_close(strain[:, ::2], -strain[:, 1::2])
-        torch.testing.assert_close(strain[:, 1::2], (env.joint[:, :, 0]-env.neutral)*env.strain_per_rad)
-        self.assertTrue((tension >= 0).all() and (tension <= 1).all())
+        torch.testing.assert_close(strain[:, 1::2], (env.joint[:, :, 0]-env.neutral)*env.geometry.S[:, ::2].diagonal())
+        self.assertTrue((tension >= 0).all() and tension.isfinite().all())
         self.assertTrue((tension[:, ::2].minimum(tension[:, 1::2]) > 0).any())
         torch.testing.assert_close(tension, env.tension)
         env.reset()

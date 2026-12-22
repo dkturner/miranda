@@ -37,7 +37,8 @@ class Skeleton:
         # The root drawable carries the floating pelvis. Intermediate twist bones
         # retain their bind pose and inherit the nearest driven bone's rotation.
         deltas = Rotation.from_quat(poses[:, 3:]) * body.rest_rotation.inv()
-        for bone, parent, child in body.joints:
+        # Endpoint rotations compose all serial axes sharing a skin bone.
+        for bone, parent, child in body.skin_joints:
             basis = self.basis[bone]
             relative = deltas[parent].inv() * deltas[child]
             rotation = (self.local[bone] * basis.inv() * relative * basis).as_quat()
