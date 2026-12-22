@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 import torch
-from hotfish import direct, pyscene
+from hotfish import direct, pyscene, tensor
 from scipy.spatial.transform import Rotation
 
 from . import balance
@@ -46,6 +46,50 @@ class BalanceTests(unittest.TestCase):
         policy = Policy(env)
         self.assertEqual(len(policy.layout["observations"]), env.observe().shape[-1])
         self.assertEqual(policy.layout["actions"], new.muscle_names)
+
+    def test_front_knee_skin_retains_depth_in_deep_flexion(self):
+        scene = pyscene.Scene()
+        avatar = scene.load_blender(ASSET)
+        render_pass = self.device.add_render_pass(self.device.allocate_image(8, 8))
+        graph, _ = scene.create_drawables(self.device, [avatar], render_pass)
+        rig = graph.rig(0, 0)  # Miranda's body mesh
+        skin = Skeleton(rig)
+        body = Body(skin.bind)
+
+        def surface(pose):
+            skin.drive(body, pose, [rig])
+            frame = self.device.draw_context()
+            rig.record(frame)
+            buffer, offset, size = rig.deformed_vertices(frame, 0, "position")
+            shape = (size // 12, 3)
+            positions = tensor.input("positions", shape)
+            readback = tensor.compile(self.device, [positions], [positions])
+            output = tensor.Tensor(self.device, shape, host_visible=True)
+            readback.record(frame, [tensor.TensorView(buffer, shape, offset=offset)], [output.view])
+            frame.submit().wait()
+            return np.frombuffer(output.view.buffer.get_data(), np.float32).reshape(shape).copy()
+
+        pose = np.column_stack((body.centers, body.rest_rotation.as_quat()))
+        rest = surface(pose)
+        bend = Rotation.from_euler("x", 150, degrees=True)
+        for side in ("L", "R"):
+            shin = "lowerleg01." + side
+            pivot = skin.bind[shin]
+            moved = set()
+            for joint, parent, child in body.joints:
+                if joint == shin or parent in moved:
+                    moved.add(child)
+                    pose[child, :3] = pivot + bend.apply(body.centers[child] - pivot)
+                    pose[child, 3:] = (bend * body.rest_rotation[child]).as_quat()
+        bent = surface(pose)
+        for side in ("L", "R"):
+            pivot = skin.bind["lowerleg01." + side]
+            x, y, z = (rest - pivot).T
+            front = (abs(x) < .029) & (abs(z) < .028) & (y < -.032)
+            self.assertGreaterEqual(front.sum(), 3)
+            outward = (bend ** .5).apply((0, -1, 0))
+            depth = np.median((bent[front] - pivot) @ outward)
+            self.assertGreater(depth, .75 * np.median(-y[front]))
 
     def test_compound_hip_drives_one_mesh_rotation(self):
         scene = pyscene.Scene()

@@ -153,6 +153,10 @@ class ChairMotion:
             lower_delta = align(second, axis*d-joint)
             set_bone(upper, parent, upper_delta)
             set_bone(lower, upper_delta, lower_delta)
+            if lower.startswith("lowerleg01."):
+                cap = lower.replace("lowerleg01.", "kneecap.")
+                half_bend = (upper_delta.inv() * lower_delta) ** .5
+                set_bone(cap, upper_delta, upper_delta * half_bend)
             return lower_delta
 
         set_bone('spine05', neutral, torso)

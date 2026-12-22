@@ -33,27 +33,34 @@ class Skeleton:
             self.translation[name] = np.asarray(pose.translation)
             self.to_parent_frame[name] = joint[:3,:3] @ np.linalg.inv(world[:3,:3])
 
+    def _pose_bone(self, rigs, bone, relative, offset):
+        basis = self.basis[bone]
+        rotation = (self.local[bone] * basis.inv() * relative * basis).as_quat()
+        translation = self.translation[bone] + self.to_parent_frame[bone] @ offset
+        for rig in rigs:
+            pose = rig.joint_pose(bone)
+            pose.rotation = rotation
+            pose.translation = translation
+            rig.set_joint_pose(bone, pose)
+
     def drive(self, body, poses, rigs):
         # The root drawable carries the floating pelvis. Intermediate twist bones
         # retain their bind pose and inherit the nearest driven bone's rotation.
         deltas = Rotation.from_quat(poses[:, 3:]) * body.rest_rotation.inv()
         # Endpoint rotations compose all serial axes sharing a skin bone.
         for bone, parent, child in body.skin_joints:
-            basis = self.basis[bone]
             relative = deltas[parent].inv() * deltas[child]
-            rotation = (self.local[bone] * basis.inv() * relative * basis).as_quat()
             # Compliant joints shorten under load. Place each skin joint at the
             # simulated child anchor so the soles stay with their contact bodies.
             anchor = self.bind[bone]
             predicted = poses[parent,:3] + deltas[parent].apply(anchor-body.centers[parent])
             actual = poses[child,:3] + deltas[child].apply(anchor-body.centers[child])
             offset = deltas[parent].inv().apply(actual-predicted)
-            translation = self.translation[bone] + self.to_parent_frame[bone] @ offset
-            for rig in rigs:
-                pose = rig.joint_pose(bone)
-                pose.rotation = rotation
-                pose.translation = translation
-                rig.set_joint_pose(bone, pose)
+            self._pose_bone(rigs, bone, relative, offset)
+            if bone.startswith("lowerleg01."):
+                # The patella shares the shin pivot and follows half its bend and displacement.
+                cap = bone.replace("lowerleg01.", "kneecap.")
+                self._pose_bone(rigs, cap, relative ** .5, .5 * offset)
         matrix = np.eye(4)
         matrix[:3, :3] = deltas[0].as_matrix()
         matrix[:3, 3] = poses[0, :3] - matrix[:3, :3] @ body.centers[0]
