@@ -84,6 +84,10 @@ The policy observes filtered hindfoot and forefoot loads, sole clearance, foot v
 
 The serial joint frames share the original segment's mass, bind-space centre of mass and inertia. Their collision boxes tile the previous volume. The skinned mesh uses the relative rotation between the first parent and final child of each chain and writes each bone once. The [Stage 2 measurements](benchmarks/balance-v2/README.md) include single support, flight, and independent swing-foot placement with the pelvis supported.
 
+The three trunk hinges share one waist pivot. Their stops engage at 20° of backward bend, 32° of forward bend, 16° of side bend and 22° of twist. These are simulation settings. Ground impacts can briefly carry the torso past a stop. The preview distributes the resulting rotation over three lower-spine bones and keeps the head and shoulders aligned with the simulated chest.
+
+Resuming an existing PPO cohort keeps its networks and optimizer state. On the first run with these trunk settings, the trainer clears the old scores and loss chart and evaluates the cohort again. The standalone replay tool uses the physics recorded for each archived checkpoint.
+
 ## Continuous PPO training
 
 The default four-member cohort keeps a separate continuing simulation for each member and action. A single learner skips evolution. To train a single wide policy at 30 Hz in the 3.14 environment:

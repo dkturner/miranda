@@ -23,6 +23,10 @@ MIN_KNEE_GAP = math.radians(15)
 KNEE_STOP_ALLOWANCE = math.radians(8)
 # Sagittal hip–knee–ankle openings in miranda.blend, for the asset-free torque probe.
 BIND_KNEE_OPENINGS = tuple(map(math.radians, (170.88296378428723, 170.8829618815859)))
+# Stop angles in the pelvis frame. Reserve travel for compliant stops under impact.
+SPINE_LIMITS = {name: tuple(map(math.radians, angles)) for name, angles in (
+    ("spine05", (-20, 32)), ("spine_roll", (-16, 16)), ("spine_twist", (-22, 22)))}
+LEGACY_SPINE_LIMITS = {"spine05": (-.55, .65), "spine_roll": (-.40, .40), "spine_twist": (-.55, .55)}
 SPINE_GAIN = 1.8
 MAX_REFLEX = .25
 INITIAL_ACTIVATION = .25
@@ -37,11 +41,12 @@ class Hinge:
     neutral: float = 0.
 
 
-def posture_hinges(shoulder_angles=(.7252594193983067, .7252595184886279), *, knee_limits=None, balance=True):
+def posture_hinges(shoulder_angles=(.7252594193983067, .7252595184886279), *, knee_limits=None, balance=True, legacy_spine=False):
     """The asset-free probe uses the shoulder and knee angles measured in Miranda’s bind pose."""
-    hinges = [Hinge("spine05", (-.55, .65), 140.)]
+    limits = LEGACY_SPINE_LIMITS if legacy_spine or not balance else SPINE_LIMITS
+    hinges = [Hinge("spine05", limits["spine05"], 140.)]
     if balance:
-        hinges.extend((Hinge("spine_roll", (-.40, .40), 100.), Hinge("spine_twist", (-.55, .55), 75.)))
+        hinges.extend((Hinge("spine_roll", limits["spine_roll"], 100.), Hinge("spine_twist", limits["spine_twist"], 75.)))
     if knee_limits is None:
         knee_limits = [angle - MIN_KNEE_GAP - KNEE_STOP_ALLOWANCE for angle in BIND_KNEE_OPENINGS]
     for side, hang, flexion_limit in zip(("L", "R"), shoulder_angles, knee_limits, strict=True):

@@ -1,5 +1,7 @@
 """Stage 2 geometry, proprioception and physically loaded balance regressions."""
 import unittest
+from copy import deepcopy
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -7,7 +9,7 @@ from hotfish import direct, pyscene, tensor
 from scipy.spatial.transform import Rotation
 
 from . import balance
-from .body import Body, Standing
+from .body import Body, Crouching, Standing
 from .ppo import Policy
 from .probe_balance import contact_trials, placement
 from .rig import ASSET, Skeleton, load_landmarks
@@ -90,6 +92,73 @@ class BalanceTests(unittest.TestCase):
             outward = (bend ** .5).apply((0, -1, 0))
             depth = np.median((bent[front] - pivot) @ outward)
             self.assertGreater(depth, .75 * np.median(-y[front]))
+
+    def test_spine_limits_under_combined_actuation_and_landing(self):
+        body = Body(self.bind)
+        env = Crouching(self.device, body, 8)
+        env.reset([(.018, -.012)] * env.batch)
+        excitation = torch.zeros_like(env.activation)
+        for lane in range(6):
+            excitation[lane, lane] = 1.
+        excitation[6, :6:2] = 1.
+        excitation[7, 1:6:2] = 1.
+        pivot = self.bind["spine05"]
+        samples = []
+        for _ in range(120):
+            env.step(excitation)
+            self.assertTrue(env.valid.all())
+            p = env.poses.numpy()
+            pelvis = Rotation.from_quat(p[:, 0, 3:]) * body.rest_rotation[0].inv()
+            chest = Rotation.from_quat(p[:, body.torso, 3:]) * body.rest_rotation[body.torso].inv()
+            # Measure the torso endpoints, including off-axis drift in the serial hinges.
+            angles = (pelvis.inv()*chest).as_euler("XYZ", degrees=True)
+            waist = p[:, 0, :3] + pelvis.apply(pivot-body.centers[0])
+            base = p[:, body.torso, :3] + chest.apply(pivot-body.centers[body.torso])
+            samples.append(np.column_stack((angles, np.linalg.norm(base-waist, axis=1))))
+        readings = np.concatenate(samples)
+        self.assertTrue((readings.min(0)[:3] > [-32., -25., -30.]).all(), readings.min(0))
+        self.assertTrue((readings.max(0) < [40., 25., 30., .015]).all(), readings.max(0))
+        self.assertTrue((readings.max(0)[:3] > [25., 12., 17.]).all(), readings.max(0))
+
+    def test_spine_skin_distributes_bend_and_keeps_head_on_torso(self):
+        scene = pyscene.Scene()
+        avatar = scene.load_blender(ASSET)
+        graph, _ = scene.create_drawables(self.device, [avatar], self.device.add_render_pass(self.device.allocate_image(8, 8)))
+        rig = graph.rig(0, 0)
+        skin = Skeleton(rig)
+        body = Body(skin.bind)
+        pose = np.column_stack((body.centers, body.rest_rotation.as_quat()))
+        bend = Rotation.from_euler("XYZ", (24., -15., 18.), degrees=True)
+        pivot = skin.bind["spine05"]
+        shift = np.array([.002, -.003, .001])
+        torso = body.torso
+        pose[torso, :3] = pivot + shift + bend.apply(body.centers[torso]-pivot)
+        pose[torso, 3:] = (bend * body.rest_rotation[torso]).as_quat()
+        skin.drive(body, pose, [rig])
+        posed = Skeleton(rig)
+        for name, fraction in (("spine05", .4), ("spine04", .75), ("spine03", 1.), ("head", 1.)):
+            delta = posed.basis[name] * skin.basis[name].inv()
+            np.testing.assert_allclose(delta.as_rotvec(), fraction*bend.as_rotvec(), atol=1e-5)
+        np.testing.assert_allclose(posed.bind["head"], pivot+shift+bend.apply(skin.bind["head"]-pivot), atol=1e-5)
+
+    def test_existing_ppo_cohort_is_rescored_only_for_known_spine_revision(self):
+        from .learn import validate_cohort
+        from .settings import PPOSettings
+
+        path = Path(__file__).parent / "benchmarks/ppo-v3/champion-cohort.pt"
+        old = torch.load(path, map_location="cpu", weights_only=True)
+        config = PPOSettings(**old["ppo_settings"])
+        net = Policy(Standing(self.device, Body(self.bind), 1), config)
+        incompatible = deepcopy(old)
+        incompatible["layout"]["tick_seconds"] *= 2
+        with self.assertRaises(ValueError):
+            validate_cohort(incompatible, net, path)
+        members = old["members"]
+        restored = validate_cohort(old, net, path)
+        self.assertIs(restored["members"], members)
+        self.assertEqual(restored["layout"], net.layout)
+        self.assertEqual(restored["evaluations"], [None]*len(members))
+        self.assertIsNone(restored["champion_eval"])
 
     def test_compound_hip_drives_one_mesh_rotation(self):
         scene = pyscene.Scene()

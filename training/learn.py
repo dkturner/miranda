@@ -20,6 +20,7 @@ from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, r
 from .collection import Collector
 from .settings import PPOSettings
 from .ppo import Policy, rollout, update
+from .muscles import LEGACY_SPINE_LIMITS
 
 
 LOSS_WINDOW = 100
@@ -120,7 +121,20 @@ def load(path, policy, task="standing"):
 
 
 def validate_cohort(state, policy, path):
-    if state.get("format") != "cohort-muscles-v1" or state.get("layout") != policy.layout:
+    layout = policy.layout
+    if (state.get("format") == "cohort-muscles-v1" and "shared_spine_pivot" in layout
+            and "shared_spine_pivot" not in state.get("layout", {})):
+        # This revision changes only the trunk stops. Verify the entire previous
+        # schema before reusing the networks, optimizer and observation statistics.
+        previous = dict(layout)
+        del previous["shared_spine_pivot"]
+        previous["hinges"] = [dict(h, limits=LEGACY_SPINE_LIMITS.get(h["name"], h["limits"])) for h in layout["hinges"]]
+        if previous == state.get("layout"):
+            state.update(layout=layout, evaluations=[None]*len(state["members"]), champion_eval=None,
+                         seconds=0., score=-1., mean_hold_j=None, mean_work_j=None, mean_stand_s=None,
+                         mean_action_seconds={}, muscle_reports={}, ppo_metrics={}, ppo_loss=None,
+                         loss_history=[], loss_noise=[], loss_tasks=[], loss_durations=[], loss_weights=[])
+    if state.get("format") != "cohort-muscles-v1" or state.get("layout") != layout:
         raise ValueError(f"Incompatible motor dynamics or policy schema in {path}. Use a fresh --run-dir.")
     return state
 

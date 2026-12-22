@@ -24,6 +24,7 @@ STAND[0] = 1
 SOLE_Z = -.008931
 
 
+SPINE_SETTINGS = dict(stiffness=1800000., damping=850., angular_stiffness=65000., angular_damping=225.)
 KNEE_SETTINGS = dict(stiffness=1800000., damping=600., angular_stiffness=48000., angular_damping=75.)
 
 
@@ -36,9 +37,10 @@ def knee_flexion_limit(hip, knee, ankle):
 
 
 class Body:
-    def __init__(self, bind, *, stage1_replay=False, spatial=True, ground_height=0.):
+    def __init__(self, bind, *, stage1_replay=False, spatial=True, ground_height=0., legacy_spine=False):
         self.ground_height = ground_height
         self.spatial = spatial and not stage1_replay
+        self.spine_settings = SPINE_SETTINGS if self.spatial and not legacy_spine else None
         self.model = physics.Model()
         self.names = []
         self.handles = []
@@ -54,7 +56,7 @@ class Body:
             hangs.append(np.arctan2(np.sign(arm[0])*(elbow[0]-arm[0]), arm[2]-elbow[2]))
             hip, knee, ankle = (bind[f"{name}.{side}"] for name in ("upperleg01", "lowerleg01", "foot"))
             knee_limits.append(2.5 if stage1_replay else knee_flexion_limit(hip, knee, ankle))
-        self.hinges = posture_hinges(hangs, knee_limits=knee_limits, balance=self.spatial)
+        self.hinges = posture_hinges(hangs, knee_limits=knee_limits, balance=self.spatial, legacy_spine=legacy_spine)
         self.muscle_names = [f"{h.name}:{sign}" for h in self.hinges for sign in ("positive", "negative")]
         self.joints, self.anchors, self.axes = [], [], []
         contact = physics.ContactMaterial(friction=.9)
@@ -62,6 +64,8 @@ class Body:
                                          angular_damping=14)
 
         knee_settings = physics.JointSettings(**self.knee_settings) if self.knee_settings else settings
+
+        trunk_settings = physics.JointSettings(**self.spine_settings) if self.spine_settings else settings
 
         def box(name, center, size, mass, rotation=None, *, inertia=None, offset=None):
             rotation = Rotation.identity() if rotation is None else rotation
@@ -119,9 +123,11 @@ class Body:
             spec = self.hinges[len(self.joints)]
             if spec.name != (name or bone):
                 raise ValueError(f"Expected {spec.name} in actuator table, got {bone}")
+            joint_settings = trunk_settings if bone == "spine05" else settings
+            if bone.startswith("lowerleg01."):
+                joint_settings = knee_settings
             hinge = self.model.add_joint(physics.JointType.HINGE, self.handles[parent], self.handles[child],
-                                         bind[bone], axis, spec.limits,
-                                         knee_settings if bone.startswith("lowerleg01.") else settings)
+                                         bind[bone], axis, spec.limits, joint_settings)
             self.model.add_motor(hinge, spec.cap)
             self.joints.append((spec.name, parent, child))
             self.anchors.append(bind[bone])
@@ -196,6 +202,14 @@ class Body:
             # a previously filtered parent/child joint. A zero-wrench joint only
             # registers the pair with the collision filter.
             excluded = {tuple(sorted((p, c))) for _, p, c in self.joints}
+            if self.spine_settings:
+                # Close the three-axis chain at its common pivot. Zero angular
+                # coefficients leave all trunk rotation to the three hinges.
+                pivot_settings = physics.JointSettings(stiffness=trunk_settings.stiffness, damping=trunk_settings.damping,
+                                                       angular_stiffness=0., angular_damping=0.)
+                self.model.add_joint(physics.JointType.FIXED, self.handles[pelvis], self.handles[torso],
+                                     spine, settings=pivot_settings)
+                excluded.add((pelvis, torso))
             pairs = set()
             for parts in partitions.values():
                 pairs.update(combinations(parts, 2))

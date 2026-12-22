@@ -27,7 +27,10 @@ def replay(path, task, output, ticks):
     state = torch.load(path, weights_only=True, map_location="cpu")
     # Reproduce archived trajectories with their original physical knee stops and solver rate.
     stage1 = "knee_joint_settings" not in state.get("layout", {})
-    env = TARGETS[task](device, Body(skin.bind, stage1_replay=stage1, spatial=state["layout"].get("rig") == "balance-v2"), 1, place)
+    layout = state["layout"]
+    body = Body(skin.bind, stage1_replay=stage1, spatial=layout.get("rig") == "balance-v2",
+                legacy_spine="shared_spine_pivot" not in layout)
+    env = TARGETS[task](device, body, 1, place)
     config = PPOSettings(**state["ppo_settings"]) if "ppo_settings" in state else None
     policy = Policy(env, config).to(place).eval()
     validate_cohort(state, policy, path)

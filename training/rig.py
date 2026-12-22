@@ -43,6 +43,22 @@ class Skeleton:
             pose.translation = translation
             rig.set_joint_pose(bone, pose)
 
+    def _pose_spine(self, rigs, bend, offset):
+        # Express the three skin pivots in the pelvis frame. The upper lumbar
+        # pivot reaches the rigid chest transform, so head and shoulders still
+        # follow the solver. Each bone receives only its share of the total bend.
+        waist = self.bind["spine05"]
+        previous_anchor = previous_position = waist
+        previous_rotation = Rotation.identity()
+        for bone, fraction in (("spine05", .4), ("spine04", .75), ("spine03", 1.)):
+            anchor = self.bind[bone]
+            rotation = bend ** fraction if fraction < 1. else bend
+            position = waist + offset + rotation.apply(anchor-waist)
+            predicted = previous_position + previous_rotation.apply(anchor-previous_anchor)
+            self._pose_bone(rigs, bone, previous_rotation.inv()*rotation,
+                            previous_rotation.inv().apply(position-predicted))
+            previous_anchor, previous_position, previous_rotation = anchor, position, rotation
+
     def drive(self, body, poses, rigs):
         # The root drawable carries the floating pelvis. Intermediate twist bones
         # retain their bind pose and inherit the nearest driven bone's rotation.
@@ -56,6 +72,9 @@ class Skeleton:
             predicted = poses[parent,:3] + deltas[parent].apply(anchor-body.centers[parent])
             actual = poses[child,:3] + deltas[child].apply(anchor-body.centers[child])
             offset = deltas[parent].inv().apply(actual-predicted)
+            if bone == "spine05" and body.spine_settings:
+                self._pose_spine(rigs, relative, offset)
+                continue
             self._pose_bone(rigs, bone, relative, offset)
             if bone.startswith("lowerleg01."):
                 # The patella shares the shin pivot and follows half its bend and displacement.

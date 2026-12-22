@@ -82,6 +82,8 @@ class Policy(nn.Module):
                 velocity_gain=balance.VELOCITY_GAIN, max_excitation=balance.STANCE_LIMIT))
         if getattr(body, "knee_settings", None):
             self.layout["knee_joint_settings"] = dict(body.knee_settings)
+        if getattr(body, "spine_settings", None):
+            self.layout["shared_spine_pivot"] = dict(body.spine_settings)
         self.config = config
         hidden = (256, 256, 128) if config and config.architecture == "wide" else (24,)
         mask = None
