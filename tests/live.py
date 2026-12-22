@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 import sqlite3
 import tempfile
 from contextlib import closing
@@ -13,7 +14,7 @@ import time
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -53,17 +54,76 @@ def endpoint(answer):
             thread.join()
 
 
-def wait_event(service,kind):
+def wait_event(service,kind, *, text=None):
     deadline = time.monotonic()+8
     while time.monotonic()<deadline:
         packet=service.poll()
         if packet["error"]:
             raise AssertionError(packet["error"])
         for event in packet["events"]:
-            if event[2]==kind:
+            if event[2]==kind and (text is None or event[3] == text):
                 return event[3]
         time.sleep(.02)
     raise AssertionError(f"no {kind} event: {service.poll()['events']}")
+
+
+class VoiceMemoryTest(unittest.TestCase):
+    class OutOfMemory(RuntimeError):
+        pass
+
+    def setUp(self):
+        from app.caramel import CaramelVoice
+        self.torch = Mock()
+        self.torch.cuda.OutOfMemoryError = self.OutOfMemory
+        self.torch.device = lambda name: SimpleNamespace(type=name)
+        self.voice = CaramelVoice.__new__(CaramelVoice)
+        self.voice.runtime = SimpleNamespace(torch=self.torch, master_audio=lambda x: x)
+        self.voice.device = self.torch.device("cuda")
+        self.voice.engine = object()
+        self.voice.on_cpu_fallback = Mock()
+
+    def test_out_of_memory_retries_only_the_current_phrase_on_cpu(self):
+        voice = self.voice
+        calls = []
+        def render(phrase, check):
+            calls.append((phrase, voice.device.type))
+            if phrase == "Second." and voice.device.type == "cuda":
+                raise self.OutOfMemory()
+            return np.array([0.5])
+        with patch.object(voice, "_render", render):
+            self.assertEqual(len(b"".join(voice.samples("First. Second. Third."))), 6)
+            self.assertEqual(calls, [("First.", "cuda"), ("Second.", "cuda"),
+                                     ("Second.", "cpu"), ("Third.", "cpu")])
+            self.torch.cuda.empty_cache.assert_called_once()
+            voice.on_cpu_fallback.assert_called_once()
+        with patch.object(voice, "_render", side_effect=self.OutOfMemory()):
+            with self.assertRaises(self.OutOfMemory):
+                list(voice.samples("Test."))
+
+    def test_cancel_during_gpu_failure_skips_the_retry(self):
+        voice = self.voice
+        cancelled = threading.Event()
+        def fail(*_):
+            cancelled.set()
+            raise self.OutOfMemory()
+        with patch.object(voice, "_render", side_effect=fail) as render:
+            self.assertEqual(list(voice.samples("Test.", cancelled.is_set)), [])
+            render.assert_called_once()
+
+
+    def test_managed_server_reserves_headroom_for_gpu_speech(self):
+        from app.runtime import model_server
+        with patch("app.runtime.subprocess.Popen") as spawn, patch("app.runtime.http.client.HTTPConnection") as http:
+            spawn.return_value.poll.return_value = None
+            http.return_value.getresponse.return_value.status = 200
+            for gpu, override, expected in ((True, None, "3072"), (False, None, None), (True, "4096", "4096")):
+                with self.subTest(gpu=gpu, override=override), patch.dict(os.environ):
+                    os.environ.pop("LLAMA_ARG_FIT_TARGET", None)
+                    if override is not None:
+                        os.environ["LLAMA_ARG_FIT_TARGET"] = override
+                    with model_server(sys.executable, __file__, __file__, "test", gpu_voice=gpu):
+                        env = spawn.call_args.kwargs["env"]
+                        self.assertEqual(env.get("LLAMA_ARG_FIT_TARGET"), expected)
 
 
 class LipSyncTest(unittest.TestCase):
@@ -98,6 +158,36 @@ class LipSyncTest(unittest.TestCase):
                 self.assertTrue(any("Lip sync unavailable" in s for s in statuses))
             finally:
                 speech.__exit__()
+
+    def test_followup_audio_queues_behind_reply_and_mute_clears_both(self):
+        results = []
+        audio = Audio(SimpleNamespace(device_status=lambda _: None,
+                                      playback_result=lambda i, status: results.append((i, status))),
+                      voice=SimpleNamespace(rate=48000))
+        audio.say(12, "First reply.")
+        audio.say(13, "A later correction.")
+        self.assertEqual([item[0] for item in audio.words], [12, 13])
+        self.assertFalse(results)
+        audio.toggle_mute()
+        self.assertEqual(results, [(12, "interrupted"), (13, "interrupted")])
+        self.assertFalse(audio.words)
+
+    def test_activity_scroll_and_long_captions(self):
+        from app.overlay import Overlay
+        overlay = Overlay("Camera")
+        text = " ".join(f"Sentence {i} describes the scene." for i in range(40))
+        overlay.update({"error":"", "active_tasks":[], "frame":None,
+                        "events":[(1,0,"thought",text), (2,0,"speech",text)]}, "")
+        self.assertEqual(" ".join([overlay.caption, *overlay.captions]), text)
+        last_page = overlay.paint(1024, 720)
+        overlay.scroll_activity(-1)
+        self.assertNotEqual(overlay.paint(1024, 720), last_page)
+        overlay.scroll_activity(None)
+        self.assertEqual(overlay.paint(1024, 720), last_page)
+        overlay.update({"error":"", "active_tasks":[], "frame":None,
+                        "events":[(3,1,"heard","Another question."), (4,2,"speech","New reply.")]}, "")
+        self.assertEqual(overlay.caption, "New reply.")
+        self.assertFalse(overlay.captions)
 
     def test_device_latency_gaps_and_mute(self):
         from app.playback import Playback
@@ -184,7 +274,7 @@ class LiveTest(unittest.TestCase):
             state = json.loads(request["messages"][1]["content"][0]["text"])
             event = state["event"]
             if event["kind"] == "transcript":
-                return 200, {"speech":"I'll read the manuscript.", "goal":"Review the ending.", "file":"draft.txt"}
+                return 200, {"follow_up":"done","speech":"I'll read the manuscript.", "goal":"Review the ending.", "file":"draft.txt"}
             if event["kind"] != "task_step":
                 return 200, {"summary":"Waiting."}
             page = state["file_page"]
@@ -228,7 +318,7 @@ class LiveTest(unittest.TestCase):
     def test_missing_promised_file_reports_blocker(self):
         from app.shared_files import SharedFiles
         def answer(request):
-            return 200, {"speech":"I'll review the draft.", "goal":"Review the draft.", "file":"gone.txt"}
+            return 200, {"follow_up":"done","speech":"I'll review the draft.", "goal":"Review the draft.", "file":"gone.txt"}
         with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
             service = ThinkingService("", "test", port, internet=False, file_reader=SharedFiles(directory).inspect)
             try:
@@ -302,7 +392,7 @@ class LiveTest(unittest.TestCase):
             page = json.loads(parts[0]["text"])["shared_file"]
             inspected.append(page["path"])
             if human:
-                return 200, {"goal":"","file":"","speech":page["text"]}
+                return 200, {"follow_up":"done","goal":"","file":"","speech":page["text"]}
             self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
             return 200, {"summary":"I inspected the shared image."}
 
@@ -356,14 +446,22 @@ class LiveTest(unittest.TestCase):
                 decisions.append(json.loads(raw))
                 return 200, {"action":"open","target":"http://127.0.0.1/"}
             state=json.loads(raw[0]["text"])
-            self.assertEqual(state["web_research"]["pages"],[])
-            self.assertIn("public internet",state["web_research"]["error"])
-            return 200, {"goal":"","file":"","speech":"I could not open that address."}
+            if state["event"]["kind"] == "transcript":
+                return 200, {"follow_up":"lookup","goal":"","file":"","speech":"I'll check."}
+            if state["event"]["kind"] != "conversation_review":
+                return 200, {"summary":"A notebook entry."}
+            lookup = state["conversation"]["web_research"]
+            self.assertEqual(lookup["pages"], [])
+            self.assertIn("public internet", lookup["error"])
+            return 200, {"next":"speak","note":"The address was unreachable.","speech":"I could not open that address."}
         with endpoint(answer) as port:
             service=ThinkingService("", "test", port)
             try:
                 service.submit_transcript("Please read http://127.0.0.1/")
-                self.assertIn("could not open",wait_event(service,"speech"))
+                self.assertEqual(wait_event(service,"speech"), "I'll check.")
+                self.assertEqual(wait_event(service,"thought"), "The address was unreachable.")
+                self.assertEqual(wait_event(service,"speech",text="I could not open that address."),
+                                 "I could not open that address.")
                 self.assertEqual(set(decisions[0]),{"date_unix","current_utterance","public_research_history"})
             finally:
                 service.stop()
@@ -380,7 +478,12 @@ class LiveTest(unittest.TestCase):
                     started.set()
                     release.wait(4)
                 return 200, {"action":"skip","target":""}
-            return 200, {"goal":"","file":"","speech":"Hello."}
+            state = json.loads(payload[0]["text"])
+            if state["event"]["kind"] != "transcript":
+                return 200, {"summary":"A notebook entry."}
+            if state["event"]["body"]["text"] == "Look up the tide.":
+                return 200, {"follow_up":"lookup","goal":"","file":"","speech":"I'll check."}
+            return 200, {"follow_up":"done","goal":"","file":"","speech":"Hello."}
         with endpoint(answer) as port:
             service=ThinkingService("", "test", port)
             try:
@@ -388,11 +491,58 @@ class LiveTest(unittest.TestCase):
                 self.assertTrue(started.wait(3))
                 service.submit_transcript("Say hello instead.")
                 release.set()
-                self.assertEqual(wait_event(service,"speech"),"Hello.")
-                self.assertEqual(planned,["Look up the tide.","Say hello instead."])
+                self.assertEqual(wait_event(service,"speech",text="Hello."),"Hello.")
+                self.assertEqual([turn for turn in planned if turn],["Look up the tide."])
+                self.assertEqual([p[2] for p in service.poll()["playback"]], ["I'll check.", "Hello."])
             finally:
                 release.set()
                 service.stop()
+
+    def test_conversation_revisits_saved_note_and_can_finish_quietly(self):
+        first_note = "I wonder if the 'bank' is the edge of the river."
+        reply = "It could mean a riverbank."
+        long_note = ("The illustration places the bench beside water. " * 12).strip()
+        for speak in (True, False):
+            with self.subTest(speak=speak), tempfile.TemporaryDirectory() as directory:
+                db = str(Path(directory)/"conversation.sqlite")
+                def answer(request):
+                    state = json.loads(request["messages"][1]["content"][0]["text"])
+                    event = state["event"]
+                    if event["kind"] == "transcript":
+                        props = request["response_format"]["json_schema"]["schema"]["properties"]
+                        self.assertNotIn("maxLength", props["speech"])
+                        return 200, {"speech":reply, "goal":"", "file":"", "follow_up":"reflect"}
+                    if event["kind"] != "conversation_review":
+                        return 200, {"summary":"A notebook entry."}
+                    thread = event["body"]
+                    self.assertEqual(thread["reply"], reply)
+                    if thread["round"] == 1:
+                        return 200, {"note":first_note, "next":"revisit", "speech":""}
+                    self.assertEqual(thread["notes"], [first_note])
+                    return 200, {"note":long_note, "next":"speak" if speak else "finish",
+                                 "speech":long_note if speak else ""}
+                with endpoint(answer) as port:
+                    service = ThinkingService(db, "test", port, internet=False)
+                    try:
+                        service.submit_transcript("What does bank mean in the drawing?")
+                        self.assertEqual(wait_event(service,"speech"), reply)
+                        self.assertEqual(wait_event(service,"thought"), first_note)
+                        self.assertEqual(len(service.poll()["playback"]), 1)
+                    finally:
+                        service.stop()
+                    with closing(sqlite3.connect(db)) as conn, conn:
+                        conn.execute("UPDATE events SET at=0 WHERE handled=0 AND kind='conversation_review'")
+                    service = ThinkingService(db, "test", port, internet=False)
+                    try:
+                        self.assertEqual(wait_event(service,"thought"), long_note)
+                        if speak:
+                            self.assertEqual(wait_event(service,"speech"), long_note)
+                        with closing(sqlite3.connect(db)) as conn:
+                            self.assertEqual(conn.execute("SELECT count(*) FROM outbox WHERE kind='speak'").fetchone()[0],
+                                             2 if speak else 1)
+                            self.assertEqual(conn.execute("SELECT count(*) FROM events WHERE handled=0 AND kind='conversation_review'").fetchone()[0], 0)
+                    finally:
+                        service.stop()
 
     def test_avatar_commands_and_monitor_follow_model_work(self):
         program = "for i in range(2):\n    print(i)"
@@ -403,7 +553,7 @@ class LiveTest(unittest.TestCase):
             event = state["event"]
             if event["kind"] == "transcript":
                 self.assertEqual(state["avatar_posture_target"], "sit")
-                return 200, {"goal":"","file":"","speech": "Coming back.", "posture": "stand"}
+                return 200, {"follow_up":"done","goal":"","file":"","speech": "Coming back.", "posture": "stand"}
             if "python_packages" in event["body"]:
                 self.assertEqual(state["avatar_posture_target"], "stand")
                 return 200, {"summary": "Count two steps.", "code": program, "packages": [], "posture": "sit"}
@@ -462,7 +612,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             event = json.loads(request["messages"][1]["content"][0]["text"])["event"]
             if event["kind"] == "transcript":
-                return 200, {"goal":"","file":"","speech":"Ready."}
+                return 200, {"follow_up":"done","goal":"","file":"","speech":"Ready."}
             return 200, {"summary":"Try an experiment.", "code":"print(3)", "packages":[]}
         def runner(code, packages, cancel):
             started.set()
@@ -501,7 +651,7 @@ class LiveTest(unittest.TestCase):
                     return 200, {"summary": "The listener asked about attention and memory."}
                 return 200, {"summary": "Two sourced observations about ice."}
             if event["kind"] == "transcript":
-                return 200, {"goal":"","file":"","speech": "I hear you.", **({"posture":"keep"} if "avatar_posture_target" in state else {})}
+                return 200, {"follow_up":"done","goal":"","file":"","speech": "I hear you.", **({"posture":"keep"} if "avatar_posture_target" in state else {})}
             return 200, {"summary": "What would help resolve this question?"}
 
         with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
@@ -782,7 +932,7 @@ class LiveTest(unittest.TestCase):
             if "speech" not in fields:
                 return 200,{"summary":"A red view."}
             requests.append(request)
-            return 200,({"unknown":"wrong"} if len(requests)==1 else {"goal":"","file":"","speech":"Red."})
+            return 200,({"unknown":"wrong"} if len(requests)==1 else {"follow_up":"done","goal":"","file":"","speech":"Red."})
 
         with endpoint(answer) as port:
             service=ThinkingService("","camera",port,internet=False)
@@ -900,7 +1050,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             started.set()
             release.wait(5)
-            return 200, {"goal":"","file":"","speech":"Hello!"}
+            return 200, {"follow_up":"done","goal":"","file":"","speech":"Hello!"}
 
         with endpoint(answer) as port:
             service = ThinkingService("", "test", port,internet=False)
@@ -921,7 +1071,7 @@ class LiveTest(unittest.TestCase):
             if not failed.is_set():
                 failed.set()
                 return 503,{}
-            return 200,{"goal":"","file":"","speech":"Recovered."}
+            return 200,{"follow_up":"done","goal":"","file":"","speech":"Recovered."}
         with endpoint(answer) as port:
             service=ThinkingService("","test",port,internet=False)
             try:
@@ -932,7 +1082,7 @@ class LiveTest(unittest.TestCase):
                 service.stop()
 
     def test_recovered_caption_does_not_replay(self):
-        with tempfile.TemporaryDirectory() as directory, endpoint(lambda r: (200, {"goal":"","file":"","speech":"Hello."})) as port:
+        with tempfile.TemporaryDirectory() as directory, endpoint(lambda r: (200, {"follow_up":"done","goal":"","file":"","speech":"Hello."})) as port:
             db = str(Path(directory)/"memory.sqlite")
             service = ThinkingService(db,"test",port,internet=False)
             try:
@@ -960,7 +1110,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             fields=request["response_format"]["json_schema"]["schema"]["required"]
             if "speech" in fields:
-                return 200,{"goal":"","file":"","speech":"I heard you."}
+                return 200,{"follow_up":"done","goal":"","file":"","speech":"I heard you."}
             if not started.is_set():
                 started.set()
                 release.wait(5)

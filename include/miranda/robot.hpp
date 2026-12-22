@@ -43,12 +43,17 @@ struct Speak {
     std::string words;
     std::string goal{}, file{};
     Id cancel_task = 0;
+    std::string follow_up = "done";
+};
+struct ConversationNote {
+    std::string note, speech;
+    bool revisit;
 };
 struct TaskProgress {
     std::string status, notes, file_version;
     Id next_offset = 0;
 };
-using Decision = std::variant<std::monostate, Investigate, Revise, InspectCamera, Speak, TaskProgress>;
+using Decision = std::variant<std::monostate, Investigate, Revise, InspectCamera, Speak, TaskProgress, ConversationNote>;
 
 struct Model {
     virtual ~Model() = default;
@@ -79,6 +84,7 @@ public:
     bool investigating() const;
     Json dialogue(Id before) const;
     Json recent_investigations() const;
+    Json recent_thoughts() const;
     Json recent_tasks() const;
     std::vector<std::pair<Id, std::string>> active_tasks() const;
     Json tasks() const;

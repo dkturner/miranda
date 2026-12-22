@@ -5,7 +5,7 @@
 namespace miranda {
 std::vector<Id> Context::input_ids() const {
     std::vector<Id> ids{trigger.id};
-    if (trigger.kind == "task_step") {
+    if (trigger.kind == "task_step" || trigger.kind == "conversation_review") {
         ids.push_back(trigger.body.at("source_event").get<Id>());
         if (trigger.body.contains("article_id")) ids.push_back(trigger.body.at("article_id").get<Id>());
     }

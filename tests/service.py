@@ -16,12 +16,31 @@ from _miranda import ThinkingService
 from app.camera import Capture
 from app.overlay import Overlay
 from app.monitor import Monitor
+from app.runtime import configured_server
 from app.shared_files import SharedFiles
 
 SIZE = 320*180*3
 
 
 class ServiceTest(unittest.TestCase):
+    def test_cmake_selected_server_survives_moving_the_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            build = root/"first"
+            (build/"bin").mkdir(parents=True)
+            name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+            server = build/"bin"/name
+            server.touch(mode=0o755)
+            manifest = build/"miranda-llama-server.txt"
+            manifest.write_text(f"bin/{name}\n")
+            build.rename(root/"moved")
+            module = root/"moved"/"_miranda.so"
+            self.assertEqual(Path(configured_server(module)), module.parent/"bin"/name)
+            installed = root/name
+            installed.touch(mode=0o755)
+            module.with_name(manifest.name).write_text(str(installed))
+            self.assertEqual(Path(configured_server(module)), installed)
+
     def test_shared_folder_pagination_binary_and_scope(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

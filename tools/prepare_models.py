@@ -1,4 +1,5 @@
 """Install the pinned live profile into build/; run once before going offline."""
+import argparse
 from hashlib import file_digest
 from pathlib import Path
 from shutil import copyfileobj
@@ -39,8 +40,11 @@ def verify(path, digest):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dest", type=Path, default=BUILD)
+    dest = parser.parse_args().dest
     for repo, revision, directory, files in MODELS:
-        root = BUILD/directory
+        root = dest/directory
         root.mkdir(parents=True,exist_ok=True)
         for name, digest in files.items():
             target = root/Path(name).name

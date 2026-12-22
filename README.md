@@ -4,14 +4,18 @@ Miranda pairs a persistent C++20 thinking service with a Python 3.14 desktop app
 
 ## Build and launch Miranda
 
-The viewer uses Hotfish, pybind11, NumPy, SciPy and Pillow from the `3.14` Conda environment. The native build needs CMake 3.20+, a C++20 compiler, development files for SQLite 3.25+, libcurl, libxml2 and libpng, and nlohmann/json 3.9+. From this checkout:
+Use CMake 3.24+, C and C++20 compilers, and Python 3.14 with its development headers for the viewer. From the checkout:
 
 ```sh
 conda activate 3.14
-cmake -S . -B build -DPython3_EXECUTABLE="$(command -v python)" -DCMAKE_PREFIX_PATH="$(conda info --base)"
+cmake -S . -B build
 cmake --build build --parallel
 python -m app
 ```
+
+CMake looks for SQLite, nlohmann/json, libxml2, libpng, libcurl and pybind11. It also searches the Conda base prefix when available. Missing libraries are built from pinned, hash-verified upstream sources. The first such configure needs network access. Standard CMake package hints and `FETCHCONTENT_SOURCE_DIR_<NAME>` work with local installations and offline source trees.
+
+For the viewer, CMake reuses a local `llama-server` from the build directory or PATH. To select a specific installation, configure with `-DMIRANDA_LLAMA_SERVER=/path/to/llama-server`. If none is found, the viewer build compiles a pinned llama.cpp server with multimodal support. CUDA is selected when a CUDA compiler is detected. Use `-DGGML_CUDA=OFF` for a CPU build. The app reads the configured executable location alongside its Python module. `--llama-server` and `LLAMA_SERVER` override it at launch. For an alternate build directory, set `MIRANDA_BUILD_DIR` before launching the app.
 
 ## Shared files
 
@@ -33,11 +37,13 @@ In live mode, small uniform exposure shifts are ignored. Miranda can leave a cam
 
 A native C++ worker sends selected frames and final transcripts to one llama.cpp slot on loopback. The model can summarize a scene, schedule a follow-up, compare a new frame or choose a spoken reply. Requests include recent conversation or investigation evidence as appropriate. Output is constrained to JSON and validated before committing a decision. Speech onset interrupts background inference. If the model goes offline, the service keeps the input pending and backs off between attempts.
 
+On hearing a question, Miranda can answer immediately and leave herself a conversation to revisit. During quiet time she can write a first-person note in Activity, reconsider it on a later pass, or speak a correction, answer or follow-up question. Each pass sees her first reply, earlier notes and the latest conversation. Pending reflections survive a restart. A thread gets up to five passes, with increasing waits between them. A greeting or a settled question can end with the first reply. Notes and speech have no per-field character limit. Complete decisions share a 2,048-token generation budget, and longer spoken captions appear phrase by phrase. Use Page Up and Page Down to read through Activity. End returns to the latest entry.
+
 In live mode the first scene can prompt a self-directed review, even in a completely still room. The service gives the model its most recent observation, recent dialogue and four recent investigations. It can wait, offer a timely comment, or choose a hypothesis, a camera check and a delay of 2–900 seconds. The SQLite intention survives a restart. The service keeps the chosen baseline frame in RAM for comparison with the fresh frame. After restart it supplies the surviving measurements and descriptions. Camera reviews normally run a minute apart and back off to 15 minutes after repeated waits. The notebook keeps working between camera reviews.
 
 Silero detects speech before the executive pauses background work. Capture keeps up to two seconds of preceding audio in memory so Whisper receives quiet opening words, and allows a short pause within a question. A new finalized transcript interrupts obsolete inference. Activity reports when a spoken reply is muted, expires, or fails. If lip alignment fails for a phrase, its audio still plays.
 
-Whisper transcribes English on CPU. Miranda speaks locally at 48 kHz using Cloudy’s Caramel-2 and its built-in female voice. Use `--voice caramel-2-male` to select the other preset. For speech without a window, run `python -m app --headless --speaker`. The app loads the voice before starting llama.cpp so the thinking model can fit itself to the available GPU memory. [Caramel-2 weights](https://huggingface.co/naklecha/caramel-2) · [PyTorch runtime](https://huggingface.co/axiomofmind/Caramel-2-Pytorch)
+Whisper transcribes English on CPU. Miranda speaks locally at 48 kHz using Cloudy’s Caramel-2 and its built-in female voice. Use `--voice caramel-2-male` to select the other preset. For speech without a window, run `python -m app --headless --speaker`. The app loads Caramel-2 first. When speech uses CUDA, the managed llama.cpp server targets 3 GiB of free GPU memory for synthesis and rendering. An explicit `LLAMA_ARG_FIT_TARGET` overrides that default in MiB. If GPU memory runs out, Caramel-2 moves to CPU, retries the current phrase, and stays on CPU for the session. [Caramel-2 weights](https://huggingface.co/naklecha/caramel-2) · [PyTorch runtime](https://huggingface.co/axiomofmind/Caramel-2-Pytorch)
 
 With speaker output enabled, the viewer blends Miranda’s 15 mouth shapes against the audio device’s playback clock. PocketSphinx aligns each synthesized English phrase locally, using acoustic phone recognition for words outside its dictionary. Caramel-2 and Piper share this path.
 
@@ -57,7 +63,7 @@ Public web research is on by default with a local model. Each newly retrieved ar
 
 Her recent research interests, public reading notes, findings and links inform the next choice of topic. The first independent browsing round can start within a few seconds of startup. Subsequent independent rounds are spaced at least 90 seconds apart. Conversation can interrupt research, and saved tasks resume across restarts.
 
-For a spoken request such as “Look up Project Gutenberg” or “Read https://example.org/”, Miranda can do the lookup before replying. The activity feed shows the search terms and opened sources. The local model chooses results from Mwmbl’s key-free web search API, with Bing’s RSS search as a fallback. Limits, coverage and site availability vary. [Mwmbl search API](https://developer.mwmbl.org/)
+For a spoken request such as “Look up Project Gutenberg” or “Read https://example.org/”, Miranda can acknowledge the request first, then look it up and speak again with what she found. A new confirmed turn supersedes a pending conversational lookup. The activity feed shows the search terms and opened sources. The local model chooses results from Mwmbl’s key-free web search API, with Bing’s RSS search as a fallback. Limits, coverage and site availability vary. [Mwmbl search API](https://developer.mwmbl.org/)
 
 The reader uses anonymous HTTP(S) GETs, checks the destination address at each connection, and follows up to four redirects. It extracts text from public HTML, plain text, Markdown and JSON, retaining the final URL and an excerpt of up to 10,000 bytes. Each download has a 3 MiB size limit and a 12-second deadline. Sites that require login, browser JavaScript or unsupported file formats can be unreadable. The autonomous search planner receives only public research history. For spoken requests the planner can also use the current utterance to formulate public search terms. Miranda can discuss her saved interests and follow-up questions from the local notebook. The Python experiment sandbox remains offline.
 
@@ -86,16 +92,17 @@ python -m app --headless --python-sandbox
 
 ### Set up another machine
 
-Install a CUDA build of llama.cpp with multimodal support, the GStreamer tools and plugins for V4L2, audio capture and video decoding, and PortAudio’s shared library (`libportaudio2` on Debian and Ubuntu). Put `llama-server` on PATH or set `LLAMA_SERVER` to its full path. In this workspace `build/llama-server` points to the working CUDA build. With the 3.14 environment active, run:
+Install the host GStreamer tools and plugins for V4L2, audio capture and video decoding, and PortAudio’s shared library (`libportaudio2` on Debian and Ubuntu). Bubblewrap and libseccomp are needed for the optional Linux Python sandbox. After configuring and building Miranda, provision live mode with:
 
 ```sh
-python -m pip install -r requirements-audio.txt
-python tools/prepare_models.py
+cmake --build build --target miranda-live-deps
 python -m app --probe
 python -m app --live
 ```
 
-The preparation script downloads and verifies pinned model files under the ignored `build/` directory. Allow about 20 GB for the 27B GGUF, matching F16 projector, English Whisper model and Caramel-2 voice files. In this checkout the optional speech packages are installed in `build/audio-packages`. Runtime inference uses local files. The managed llama.cpp process binds to an ephemeral loopback port, uses a 16,384-token context and Q8 KV cache. [Model files](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+This explicit target verifies or downloads the models, installs the viewer and audio Python packages into the configured interpreter, and fills the sandbox wheelhouse. Each part can be run independently with `miranda-models`, `miranda-python-packages` or `miranda-sandbox-wheels`. If Hotfish is distributed as a local wheel, set `PIP_FIND_LINKS` to its wheel directory.
+
+The preparation script downloads and verifies pinned model files under the ignored `build/` directory. Allow about 20 GB for the 27B GGUF, matching F16 projector, English Whisper model and Caramel-2 voice files. Previously installed packages under `build/audio-packages` are also supported. Runtime inference uses local files. The managed llama.cpp process binds to an ephemeral loopback port, uses a 16,384-token context and Q8 KV cache. [Model files](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
 
 To use an existing local vision server, run `python -m app --live --model-port 8080 --alias robot`. To launch another GGUF, provide both `--model PATH` and `--mmproj PATH`. For a webcam and model without audio, use `--camera /dev/video0 --model-port 8080`. The `--mic`, `--speaker`, `--whisper` and `--voice` flags select individual audio capabilities and local model files. Existing Piper `.onnx` voice paths also work when the optional `piper-tts` package is installed.
 

@@ -89,8 +89,8 @@ Id scalar(sqlite3* db, const char* sql) {
 void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
-void bounded(const std::string& value) {
-    require(!value.empty() && value.size() <= 4096, "decision text outside allowed bounds");
+void require_text(const std::string& value) {
+    require(!value.empty(), "decision text is empty");
 }
 void append_revision(sqlite3* db, Id item, int version, Time at, const std::string& text,
                      const std::vector<Id>& evidence) {
@@ -147,6 +147,11 @@ Json Store::dialogue(Id before) const {
     return Query(db_, "SELECT id,kind,body FROM (SELECT id,kind,body FROM events WHERE id<? "
                       "AND handled=1 AND kind IN ('transcript','caption') ORDER BY id DESC LIMIT 8) ORDER BY id", before).rows();
 }
+Json Store::recent_thoughts() const {
+    return Query(db_, "SELECT n.id,json_extract(t.body,'$.text') AS topic,json_extract(n.body,'$.text') AS note "
+                      "FROM events n JOIN events t ON t.id=json_extract(n.body,'$.source_event') "
+                      "WHERE n.kind='conversation_note' ORDER BY n.id DESC LIMIT 3").rows();
+}
 Json Store::recent_investigations() const {
     return Query(db_, "SELECT i.status, i.due, first.text AS task, latest.text AS latest_update FROM items i "
                       "JOIN revisions first ON first.item=i.id AND first.version=1 "
@@ -202,9 +207,15 @@ void Store::record_playback(Time at, Id caption, const std::string& status) {
           at, Json{{"caption_id",caption},{"status",status}}.dump(), caption).next();
 }
 void Store::record_transcript(Time at, const std::string& text) {
-    bounded(text);
+    require(!text.empty() && text.size() <= 4096, "invalid transcript length");
+    Transaction tx(db_);
+    // A new confirmed turn supersedes a pending conversational lookup. Open reflections
+    // can reconsider the new dialogue before deciding whether to say anything.
+    Query(db_, "UPDATE events SET handled=1 WHERE handled=0 AND kind='conversation_review' "
+               "AND json_extract(body,'$.follow_up')='lookup'").next();
     Query(db_, "INSERT INTO events(key,at,kind,source,body) VALUES('mic/'||hex(randomblob(16)),?,'transcript','microphone',?)",
           at, Json{{"text",text}}.dump()).next();
+    tx.commit();
 }
 void Store::advance(Time t) {
     Query(db_, "UPDATE state SET now=? WHERE now<=?", t, t).next();
@@ -226,7 +237,8 @@ void Store::activate_due(Time at) {
 
 std::optional<Context> Store::context(bool allow_tasks) const {
     Query pending(db_, "SELECT id,at,kind,source,body,intention FROM events WHERE handled=0 AND at<=(SELECT now FROM state) "
-                       "AND (kind!='task_step' OR ?) ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'task_step' THEN 2 "
+                       "AND (kind NOT IN ('task_step','conversation_review') OR ?) ORDER BY CASE kind WHEN 'transcript' THEN 0 "
+                       "WHEN 'conversation_review' THEN 2 WHEN 'task_step' THEN 2 "
                        "WHEN 'idle_review' THEN 3 WHEN 'observation' THEN 3 ELSE 1 END,at,id LIMIT 1", int(allow_tasks));
     if (!pending.next()) return {};
     Context c{now(), scalar(db_, "SELECT revision FROM state"), pending.event(), {}, {}};
@@ -264,7 +276,7 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
           c.trigger.id, Json(c.input_ids()).dump()).next();
     Id cycle = sqlite3_last_insert_rowid(db_);
     if (!summary.empty()) {
-        bounded(summary);
+        require_text(summary);
         Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES(?,?,'model_summary','local.model',?,1)",
               "model/"+std::to_string(c.trigger.id),c.now,Json{{"text",summary},{"evidence_id",c.trigger.id}}.dump()).next();
     }
@@ -275,8 +287,8 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
         std::vector<Id> evidence{c.previous->id};
         if (!review) evidence.push_back(c.trigger.id);
         require(d->after > 0 && d->after <= 86400, "invalid investigation deadline");
-        bounded(d->task);
-        bounded(d->hypothesis);
+        require_text(d->task);
+        require_text(d->hypothesis);
         exec(db_, "INSERT INTO items(kind,status) VALUES('hypothesis','open')");
         Id hypothesis = sqlite3_last_insert_rowid(db_);
         append_revision(db_, hypothesis, 1, c.now, d->hypothesis, evidence);
@@ -292,10 +304,16 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
               cycle, c.work->intention, c.now).next();
     } else if (auto d = std::get_if<Speak>(&decision)) {
         require(c.trigger.kind == "transcript" || c.trigger.kind == "idle_review", "unexpected speech trigger");
-        bounded(d->words);
+        if (d->follow_up != "done") {
+            require(c.trigger.kind == "transcript", "conversation review needs a transcript");
+            Json review = {{"source_event",c.trigger.id}, {"request",c.trigger.body.at("text")}, {"reply",d->words},
+                           {"notes",Json::array()}, {"round",1}, {"follow_up",d->follow_up}};
+            insert_event(db_, "conversation/" + std::to_string(c.trigger.id), c.now + 1,
+                         "conversation_review", "scheduler", review, {});
+        }
         if (!d->goal.empty()) {
             require(c.trigger.kind == "transcript", "a conversational task needs a request");
-            bounded(d->goal);
+            require_text(d->goal);
             Query(db_, "INSERT INTO tasks(source,goal,file) VALUES(?,?,?)", c.trigger.id, d->goal, d->file).next();
         }
         if (d->cancel_task) {
@@ -304,15 +322,36 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
             Query(db_, "UPDATE events SET handled=1 WHERE handled=0 AND kind='task_step' "
                        "AND json_extract(body,'$.task_id')=?", d->cancel_task).next();
         }
-        Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) SELECT ?,'speak',?,? WHERE ? "
+        if (!d->words.empty())
+            Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) SELECT ?,'speak',?,? WHERE ? "
                    "OR NOT EXISTS (SELECT 1 FROM outbox WHERE kind='speak' AND requested>?)",
-              cycle, Json{{"words", d->words}}.dump(), c.now, int(c.trigger.kind=="transcript"), c.now-120).next();
+                  cycle, Json{{"words", d->words}}.dump(), c.now, int(c.trigger.kind=="transcript"), c.now-120).next();
+    } else if (auto d = std::get_if<ConversationNote>(&decision)) {
+        require(c.trigger.kind == "conversation_review", "unexpected conversation note");
+        auto thread = c.trigger.body;
+        if (!d->note.empty()) {
+            Json entry = {{"source_event",thread.at("source_event")}, {"text",d->note}};
+            Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES(?,?,'conversation_note','local.model',?,1)",
+                  "note/" + std::to_string(c.trigger.id), c.now, entry.dump()).next();
+        }
+        if (d->revisit) {
+            const int round = thread.at("round");
+            thread["notes"].push_back(d->note);
+            thread["round"] = round + 1;
+            if (thread.at("follow_up") == "lookup" && !thread.contains("lookup_step"))
+                thread["lookup_step"] = c.trigger.id;
+            insert_event(db_, "revisit/" + std::to_string(c.trigger.id), c.now + 12 * round,
+                         "conversation_review", "scheduler", thread, {});
+        }
+        if (!d->speech.empty())
+            Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) VALUES(?,'speak',?,?)",
+                  cycle, Json{{"words",d->speech},{"source_event",thread.at("source_event")}}.dump(), c.now).next();
     } else if (auto d = std::get_if<TaskProgress>(&decision)) {
         require(c.trigger.kind == "task_step", "unexpected task result");
         const auto offset = c.trigger.body.at("offset").get<Id>();
         require(d->status == "completed" || d->status == "blocked" ||
                 (d->status == "open" && d->next_offset > offset), "invalid task progress");
-        bounded(d->notes);
+        require_text(d->notes);
         Query(db_, "UPDATE tasks SET status=?,notes=?,offset=?,file_version=? WHERE id=? AND status='open' AND offset=?",
               d->status, d->notes, d->status == "open" ? d->next_offset : offset,
               d->file_version, c.trigger.body.at("task_id").get<Id>(), offset).next();
@@ -323,15 +362,15 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
     } else if (auto d = std::get_if<Revise>(&decision)) {
         require((c.trigger.kind == "camera_frame" || c.trigger.kind == "camera_missing") && c.work,
                 "revision needs a camera result");
-        bounded(d->hypothesis);
-        bounded(d->outcome);
+        require_text(d->hypothesis);
+        require_text(d->outcome);
         const auto& w = *c.work;
         update_item(db_, w.hypothesis, w.hypothesis_version, "open");
         append_revision(db_, w.hypothesis, w.hypothesis_version+1, c.now, d->hypothesis, {w.anchor.id, c.trigger.id});
         update_item(db_, w.intention, w.intention_version, "completed");
         append_revision(db_, w.intention, w.intention_version+1, c.now, d->outcome, {c.trigger.id});
         if (d->speech && c.trigger.kind == "camera_frame") {
-            bounded(*d->speech);
+            require_text(*d->speech);
             Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) SELECT ?,'speak',?,? "
                        "WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE kind='speak' AND requested>?)",
                   cycle, Json{{"words", *d->speech}}.dump(), c.now, c.now-120).next();
@@ -368,7 +407,7 @@ Json Store::unread_page() const {
 }
 Json Store::unconsolidated(int limit) const {
     return Query(db_, "SELECT id,kind,source,body FROM events e WHERE handled=1 AND kind IN "
-                      "('model_summary','transcript','reading_note','python_result') AND NOT EXISTS "
+                      "('model_summary','transcript','reading_note','python_result','conversation_note') AND NOT EXISTS "
                       "(SELECT 1 FROM memory_links WHERE input=e.id AND stage='long_term_memory') ORDER BY id LIMIT ?", limit).rows();
 }
 Json Store::memories(const std::string& cue) const {
@@ -491,7 +530,7 @@ std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonom
 void Store::save_note(Time at, const std::string& kind, const std::string& note, const Json& sources,
                       const std::optional<std::string>& question) {
     const bool skipped = kind == "long_term_memory" && note.empty();
-    if (!skipped) bounded(note);
+    if (!skipped) require_text(note);
     require(!sources.empty(), "missing note evidence");
     Transaction tx(db_);
     Json body = {{"text", note}};

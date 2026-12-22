@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace miranda {
@@ -156,7 +157,7 @@ void ThinkingService::listening(bool active) {
 }
 void ThinkingService::device_status(const std::string& text) {
     if (!text.empty())
-        publish(utc(), "audio", text.substr(0, 320));
+        publish(utc(), "audio", text);
 }
 void ThinkingService::playback_result(Id caption, std::string status) {
     if (status != "delivered" && status != "interrupted" && status != "failed")
@@ -229,9 +230,7 @@ void ThinkingService::run() {
     };
     Notebook notebook(store_, model_port_, model_alias_, internet_, sleep_batch_, background_generation_, clock,
                       python_, progress, preview, files_);
-    Id lookup_trigger = 0, lookup_generation = 0;
-    std::vector<Id> lookup_sources;
-    Json lookup;
+    Id foreground_trigger = 0, foreground_generation = 0;
     publish(clock, "attention",
             model_port_ ? (internet_ ? "Awake. Local model and public web research enabled."
                                      : "Awake. Local model enabled. Internet off.")
@@ -335,9 +334,8 @@ void ThinkingService::run() {
             const auto& e = c->trigger;
             if (notebook.sleeping() && routine_camera_work(e))
                 break;
-            if (e.kind == "transcript" && e.id == lookup_trigger && generation != lookup_generation) {
-                // A newer confirmed turn interrupted this lookup. Keep the transcript in dialogue
-                // history without issuing its web requests or speaking its obsolete answer again.
+            if (e.kind == "transcript" && e.id == foreground_trigger && generation != foreground_generation) {
+                // A newer confirmed turn interrupted this response.
                 store_.commit(*c, Decision{});
                 continue;
             }
@@ -352,7 +350,8 @@ void ThinkingService::run() {
             const bool archived_followup = model_port_ && e.kind == "camera_frame" && !image;
             const bool use_model = model_port_ && !archived_followup &&
                                    (e.kind == "observation" || e.kind == "camera_frame" ||
-                                    e.kind == "transcript" || e.kind == "task_step" || e.kind == "idle_review");
+                                    e.kind == "transcript" || e.kind == "task_step" ||
+                                    e.kind == "conversation_review" || e.kind == "idle_review");
             const bool background = use_model && e.kind != "transcript";
             if (background && listening)
                 break;
@@ -381,61 +380,48 @@ void ThinkingService::run() {
                     if (e.kind == "transcript") {
                         memory = {{"dialogue", store_.dialogue(e.id)}, {"tasks",store_.recent_tasks()},
                                   {"long_term_memory", store_.memories(e.body.at("text").get<std::string>())}};
-                        auto public_history = store_.public_research_history();
-                        memory["research_notebook"] = public_history;
-                        if (internet_) {
-                            if (lookup_trigger != e.id) {
-                                lookup_trigger = e.id;
-                                lookup_generation = expected;
-                                lookup_sources.clear();
-                                try {
-                                    lookup = research(model_port_, model_alias_, now,
-                                                      e.body.at("text").get<std::string>(), public_history,
-                                                      token, expected, progress, preview);
-                                } catch (const std::exception& error) {
-                                    if (token.load() != expected)
-                                        break;
-                                    lookup = {{"pages", Json::array()},
-                                              {"error", std::string("Lookup unavailable. ") + error.what()}};
-                                }
-                                if (token.load() != expected)
-                                    break;
-                                if (!lookup.is_null()) {
-                                    const auto& pages = lookup.at("pages");
-                                    lookup_sources = store_.cache_research(utc(), lookup, false);
-                                    {
-                                        std::lock_guard lock(mutex_);
-                                        active_tasks_ = store_.active_tasks();
-                                        if (!desk_.posture.empty() && token.load() == expected) desk_.research(lookup);
-                                    }
-                                    for (const auto& page : pages)
-                                        publish(utc(), "source",
-                                                page.at("title").get<std::string>() + " — " +
-                                                    page.at("url").get<std::string>());
-                                    if (lookup.contains("error"))
-                                        publish(utc(), "network", lookup.at("error").get<std::string>());
-                                }
-                            }
-                            if (!lookup.is_null()) {
-                                auto cited = lookup;
-                                for (auto& page : cited.at("pages")) {
-                                    page.erase("links");
-                                    auto& excerpt = page.at("excerpt").get_ref<std::string&>();
-                                    size_t limit = 4000;
-                                    if (excerpt.size() > limit) {
-                                        while ((static_cast<unsigned char>(excerpt[limit]) & 0xc0) == 0x80)
-                                            --limit;
-                                        excerpt.resize(limit);
-                                    }
-                                }
-                                memory["web_research"] = std::move(cited);
-                                c->web_sources = lookup_sources;
-                            }
-                        }
+                        foreground_trigger = e.id;
+                        foreground_generation = expected;
+                        memory["internet"] = internet_;
+                        memory["recent_thoughts"] = store_.recent_thoughts();
+                        memory["research_notebook"] = store_.public_research_history();
                         auto experiment = store_.last_experiment();
                         if (!experiment.is_null()) {
                             experiment.erase("code");
                             memory["last_experiment"] = std::move(experiment);
+                        }
+                    }
+                    if (e.kind == "conversation_review") {
+                        memory = {{"recent_dialogue", store_.dialogue(std::numeric_limits<Id>::max())},
+                                  {"memories", store_.memories(e.body.at("request"))}};
+                        if (e.body.at("follow_up") == "lookup") {
+                            const Id step = e.body.value("lookup_step", e.id);
+                            auto lookup = store_.task_research(step, c->web_sources);
+                            if (lookup.is_null()) {
+                                if (internet_) {
+                                    try {
+                                        lookup = research(model_port_, model_alias_, now, e.body.at("request"),
+                                                          store_.public_research_history(), token, expected, progress, preview);
+                                    } catch (const std::exception& ex) {
+                                        if (token.load() != expected) break;
+                                        lookup = {{"error",ex.what()}, {"pages",Json::array()}};
+                                    }
+                                }
+                                if (token.load() != expected) break;
+                                if (lookup.is_null())
+                                    lookup = {{"error", internet_ ? "No lookup selected." : "Internet is off."},
+                                              {"pages",Json::array()}};
+                                c->web_sources = store_.cache_research(utc(), lookup, false, step);
+                                for (const auto& page : lookup.at("pages"))
+                                    publish(utc(), "source", page.at("title").get<std::string>() + " — " +
+                                                            page.at("url").get<std::string>());
+                                if (lookup.contains("error")) publish(utc(), "network", lookup.at("error"));
+                                std::lock_guard lock(mutex_);
+                                active_tasks_ = store_.active_tasks();
+                                if (!desk_.posture.empty() && token.load() == expected) desk_.research(lookup);
+                            }
+                            for (auto& page : lookup.at("pages")) page.erase("links");
+                            memory["web_research"] = std::move(lookup);
                         }
                     }
                     if (e.kind == "idle_review")
@@ -500,6 +486,7 @@ void ThinkingService::run() {
                     active_tasks_ = store_.active_tasks();
                 desk_.command(posture);
                 if (std::holds_alternative<Speak>(d) || std::holds_alternative<Revise>(d) ||
+                    std::holds_alternative<ConversationNote>(d) ||
                     (std::holds_alternative<TaskProgress>(d) && e.body.at("kind") == "commitment"))
                     speech_generation = generation;
             }
@@ -507,6 +494,8 @@ void ThinkingService::run() {
                 if (!reply->goal.empty()) publish(now, "task", reply->goal);
                 if (reply->cancel_task) publish(now, "task", "Cancelled task " + std::to_string(reply->cancel_task));
             }
+            if (auto note = std::get_if<ConversationNote>(&d); note && !note->note.empty())
+                publish(now, "thought", note->note);
             if (auto task = std::get_if<TaskProgress>(&d); task && task->status != "open") {
                 const bool question = e.body.at("kind") == "article_question";
                 publish(now, task->status == "blocked" ? "blocked" : question ? "answer" : "completed",

@@ -181,7 +181,7 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available, DeskState
             entry.erase("evidence_id");
         }
         const auto& kind = evidence.at("kind");
-        if (kind != "python_result" && kind != "transcript")
+        if (kind != "python_result" && !entry.contains("text"))
             continue;
         if (kind == "python_result")
             entry.erase("code");

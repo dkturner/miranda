@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 
-from .caramel import phrases
+from .caramel import CaramelVoice, phrases
 from .playback import Playback
 
 RATE = 16000
@@ -104,6 +104,8 @@ class Audio:
         self.service = service
         self.recognizer = recognizer
         self.voice = voice
+        if isinstance(voice, CaramelVoice):
+            voice.on_cpu_fallback = service.device_status
         self.lip_sync = lip_sync
         self.mic_source = mic_source
         self.capture_status = None
@@ -114,7 +116,7 @@ class Audio:
         self.hearing = self.decoding = False
         self.quiet_until = 0
         self.segments = deque()
-        self.words = None
+        self.words = deque()
         self.input = self.output = None
         self.threads = []
 
@@ -131,7 +133,10 @@ class Audio:
             self.start(self.transcribe)
         if self.voice:
             self.start(self.play)
-            self.service.device_status(f"Speaker on ({self.voice.name}). Press M to mute or interrupt.")
+            label = self.voice.name
+            if isinstance(self.voice, CaramelVoice):
+                label += f" on {self.voice.device.type.upper()}"
+            self.service.device_status(f"Speaker on ({label}). Press M to mute or interrupt.")
         return self
 
     def start(self, target):
@@ -268,9 +273,9 @@ class Audio:
         self.service.device_status(f"Reply skipped: {reason}.")
 
     def discard_pending(self, reason):
-        if self.words:
-            self.skipped(self.words[0], reason)
-            self.words = None
+        while self.words:
+            caption_id, _, _ = self.words.popleft()
+            self.skipped(caption_id, reason)
 
     def say(self, caption_id, words, at=None):
         with self.cv:
@@ -282,8 +287,10 @@ class Audio:
             elif remaining <= 0:
                 self.skipped(caption_id, "caption expired before playback")
             else:
-                self.discard_pending("a newer reply arrived")
-                self.words = (caption_id, words, time.monotonic()+remaining)
+                # A follow-up may arrive while the first response is still being synthesized.
+                # Confirmed user speech and mute clear every queued caption for the old turn.
+                expiry = None if self.output or self.words else time.monotonic()+remaining
+                self.words.append((caption_id, words, expiry))
                 self.cv.notify_all()
 
     def toggle_mute(self):
@@ -306,13 +313,12 @@ class Audio:
     def play(self):
         while True:
             with self.cv:
-                self.cv.wait_for(lambda: self.done or (self.words is not None and not self.hearing
+                self.cv.wait_for(lambda: self.done or (self.words and not self.hearing
                                                        and not self.decoding and not self.segments))
                 if self.done:
                     return
-                caption_id, words, expiry = self.words
-                self.words = None
-                if time.monotonic() >= expiry:
+                caption_id, words, expiry = self.words.popleft()
+                if expiry is not None and time.monotonic() >= expiry:
                     self.skipped(caption_id, "caption expired while waiting to speak")
                     continue
                 playback = self.output = Playback(self.device, self.voice.rate)

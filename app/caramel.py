@@ -1,13 +1,14 @@
 """Offline Caramel-2 synthesis using the pinned PyTorch port of the original weights."""
+import gc
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
 import re
 
 import numpy as np
 
+from . import BUILD
 
-DIRECTORY = Path(__file__).resolve().parents[1] / "build" / "caramel-2"
+DIRECTORY = BUILD / "caramel-2"
 FEMALE = "caramel-2-female"
 MALE = "caramel-2-male"
 RUNTIME_SHA256 = "9ce2dec0b8529d119fb0bf414ddcd2e22b714fff3e4948871a248c25f8b9566b"
@@ -48,9 +49,44 @@ class CaramelVoice:
         self.name = preset
         torch = runtime.torch
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.on_cpu_fallback = None
+        self.engine = None
+        try:
+            self._load_engine()
+        except torch.cuda.OutOfMemoryError:
+            if self.device.type != "cuda":
+                raise
+        else:
+            return
+        # Leave the exception handler before freeing the engine. Its traceback
+        # can still own weights or intermediate tensors from the failed call.
+        self._switch_to_cpu()
+        self._load_engine()
+
+    def _load_engine(self):
         if self.device.type == "cpu":
+            torch = self.runtime.torch
             torch.set_num_threads(min(6, torch.get_num_threads()))
-        self.engine = runtime.CaramelEngine(DIRECTORY, self.device)
+        self.engine = self.runtime.CaramelEngine(DIRECTORY, self.device)
+
+    def _switch_to_cpu(self):
+        self.engine = None
+        self.device = self.runtime.torch.device("cpu")
+        gc.collect()
+        self.runtime.torch.cuda.empty_cache()
+        if self.on_cpu_fallback:
+            self.on_cpu_fallback("GPU memory is full. Retrying speech on CPU.")
+
+    def _render(self, phrase, check):
+        if self.engine is None:
+            self._load_engine()
+        with self.runtime.torch.inference_mode(), self.engine.model.stop_head.register_forward_hook(check):
+            candidates = self.engine.generate_patches(
+                phrase, self.name, seed=697, steps=16, style="normal",
+                schedule="cosine125_180", best_of=1,
+            )
+            check()
+            return self.engine.vocoder.decode(candidates[0][0])
 
     def samples(self, words, cancelled=lambda: False):
         class Cancelled(Exception):
@@ -61,16 +97,17 @@ class CaramelVoice:
                 raise Cancelled
 
         for phrase in phrases(words):
-            if cancelled():
-                return
             try:
-                with self.runtime.torch.inference_mode(), self.engine.model.stop_head.register_forward_hook(check):
-                    candidates = self.engine.generate_patches(
-                        phrase, self.name, seed=697, steps=16, style="normal",
-                        schedule="cosine125_180", best_of=1,
-                    )
-                    check()
-                    waveform = self.engine.vocoder.decode(candidates[0][0])
+                while not cancelled():
+                    try:
+                        waveform = self._render(phrase, check)
+                        break
+                    except self.runtime.torch.cuda.OutOfMemoryError:
+                        if self.device.type != "cuda":
+                            raise
+                    self._switch_to_cpu()
+                else:
+                    return
             except Cancelled:
                 return
             if cancelled():

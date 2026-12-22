@@ -1,9 +1,10 @@
-cmake_minimum_required(VERSION 3.20)
-project(miranda VERSION 0.1.0 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.24)
+project(miranda VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(SQLite3 3.25 REQUIRED)
-find_package(nlohmann_json 3.9 REQUIRED)
+include(cmake/Externals.cmake)
+find_package(Threads REQUIRED)
+miranda_native_externals()
 
 set(migration "${CMAKE_CURRENT_SOURCE_DIR}/migrations/001_initial.sql")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${migration}")
@@ -16,10 +17,6 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${migration}")
 file(READ "${migration}" TASK_SCHEMA)
 configure_file(cmake/schema.hpp.in generated/schema.hpp @ONLY)
 
-find_package(Threads REQUIRED)
-find_package(CURL 7.62 REQUIRED)
-find_package(LibXml2 REQUIRED)
-find_package(PNG REQUIRED)
 add_library(miranda_core SHARED src/store.cpp src/executive.cpp src/replay.cpp src/service.cpp src/notebook.cpp src/web.cpp src/inference.cpp)
 set_target_properties(miranda_core PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_link_libraries(miranda_core PRIVATE Threads::Threads CURL::libcurl PNG::PNG LibXml2::LibXml2)
@@ -33,8 +30,13 @@ add_executable(miranda tools/replay.cpp)
 target_link_libraries(miranda PRIVATE miranda_core)
 
 include(CTest)
-if(BUILD_TESTING)
+option(MIRANDA_BUILD_VIEWER "Build the native module for the Python application" ON)
+if(MIRANDA_BUILD_VIEWER)
+    find_package(Python3 3.14 REQUIRED COMPONENTS Interpreter Development.Module)
+elseif(BUILD_TESTING)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+endif()
+if(BUILD_TESTING)
     add_executable(miranda_web_tests tests/web.cpp)
     target_link_libraries(miranda_web_tests PRIVATE miranda_core)
     add_test(NAME web_reader COMMAND miranda_web_tests)
@@ -42,15 +44,25 @@ if(BUILD_TESTING)
         "$<TARGET_FILE:miranda>" "${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 endif()
 
-option(MIRANDA_BUILD_VIEWER "Build the native module for the Python application" ON)
 if(MIRANDA_BUILD_VIEWER)
-    find_package(Python3 3.14 REQUIRED COMPONENTS Interpreter Development.Module)
-    execute_process(COMMAND "${Python3_EXECUTABLE}" -m pybind11 --cmakedir
-        OUTPUT_VARIABLE pybind11_cmake OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-    set(PYBIND11_FINDPYTHON ON)
-    find_package(pybind11 CONFIG REQUIRED HINTS "${pybind11_cmake}")
+    miranda_pybind11()
     pybind11_add_module(_miranda src/bindings.cpp)
     target_link_libraries(_miranda PRIVATE miranda_core)
+    miranda_llama_server()
+
+    add_custom_target(miranda-models
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tools/prepare_models.py" --dest "${PROJECT_BINARY_DIR}"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(miranda-python-packages
+        COMMAND "${Python3_EXECUTABLE}" -m pip install "hotfish>=1.3.2" numpy Pillow
+                -r "${PROJECT_SOURCE_DIR}/requirements-audio.txt"
+        USES_TERMINAL VERBATIM)
+    add_custom_target(miranda-sandbox-wheels
+        COMMAND "${Python3_EXECUTABLE}" -m pip download --only-binary=:all:
+                --dest "${PROJECT_BINARY_DIR}/sandbox-wheels" numpy more-itertools uncertainties
+        USES_TERMINAL VERBATIM)
+    add_custom_target(miranda-live-deps DEPENDS miranda-models miranda-python-packages miranda-sandbox-wheels)
+
     if(BUILD_TESTING)
         add_test(NAME sandbox COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/sandbox.py")
         add_test(NAME live_adapters COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/live.py"

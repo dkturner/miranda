@@ -159,8 +159,15 @@ def run(service, device, frame_limit, audio, files_dir):
                             files_pressed = False
                 for event in window.input_events():
                     key = event.data
-                    if isinstance(key, direct.KeyEvent) and key.key == direct.Key.M and key.action == direct.KeyAction.PRESS:
-                        audio.toggle_mute()
+                    if isinstance(key, direct.KeyEvent) and key.action == direct.KeyAction.PRESS:
+                        if key.key == direct.Key.M:
+                            audio.toggle_mute()
+                        elif key.key == direct.Key.PAGE_UP:
+                            overlay.scroll_activity(-1)
+                        elif key.key == direct.Key.PAGE_DOWN:
+                            overlay.scroll_activity(1)
+                        elif key.key == direct.Key.END:
+                            overlay.scroll_activity(None)
                 packet = service.poll(overlay.event_id, overlay.frame_id)
                 for caption_id, at, text in packet["playback"]:
                     audio.say(caption_id, text, at)

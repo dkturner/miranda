@@ -6,6 +6,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .caramel import phrases
+
 INK = "#edf2ec"
 MUTED = "#9cafa9"
 MINT = "#a6d8c1"
@@ -22,6 +24,7 @@ def font(size, bold=False):
         return ImageFont.load_default(size=size)
 
 
+@lru_cache(maxsize=256)
 def wrap(text, face, width):
     lines = []
     line = ""
@@ -58,6 +61,8 @@ class Overlay:
         self.camera_label = camera_label
         self.entries = deque(maxlen=32)
         self.active_tasks = []
+        self.log_position = None
+        self.log_end = self.log_page = 0
         self.captions = deque()
         self.event_id = self.frame_id = 0
         self.image = None
@@ -76,6 +81,12 @@ class Overlay:
         right, bottom = width-side-16, height-16
         return right-48, bottom-48, right, bottom
 
+    def scroll_activity(self, pages):
+        position = self.log_end if self.log_position is None else self.log_position
+        position = self.log_end if pages is None else max(0, position + pages * self.log_page)
+        self.log_position = None if position >= self.log_end else position
+        self.version += 1
+
     def update(self, packet, camera_error):
         if packet["error"]:
             raise RuntimeError(packet["error"])
@@ -88,8 +99,12 @@ class Overlay:
         for seq, stamp, kind, text in packet["events"]:
             self.event_id = seq
             self.entries.append((datetime.fromtimestamp(stamp).strftime("%H:%M:%S"), kind, text))
-            if kind in ("speech","caption"):
-                self.captions.append(text)
+            if kind == "heard":
+                self.captions.clear()
+                self.caption = ""
+                self.caption_until = 0
+            elif kind in ("speech","caption"):
+                self.captions.extend(phrases(text))
             self.version += 1
         if packet["frame"]:
             self.frame_id, stamp, pixels = packet["frame"]
@@ -99,7 +114,7 @@ class Overlay:
         now = time.monotonic()
         if now >= self.caption_until and (self.captions or self.caption):
             self.caption = self.captions.popleft() if self.captions else ""
-            self.caption_until = now + max(6, len(self.caption)/14)
+            self.caption_until = now + max(2.5, len(self.caption)/14)
             self.version += 1
 
     def paint(self, width, height):
@@ -155,25 +170,29 @@ class Overlay:
             y += row_gap
 
         face = font(15)
-        blocks = []
-        space = tasks_top-log_top
-        for stamp, kind, text in reversed(self.entries):
-            lines = wrap(text, face, preview_w-3)
-            block_h = 22+20*len(lines)+15
-            if block_h > space:
-                if not blocks and space >= 42:
-                    lines = fit_lines(text, face, preview_w-3, (space-22)//20)
-                    blocks.append((stamp, kind, lines, space))
+        space = max(1, tasks_top-log_top)
+        blocks = [(stamp, kind, wrap(text, face, preview_w-3)) for stamp, kind, text in self.entries]
+        self.log_end = max(0, sum(37+20*len(lines) for _, _, lines in blocks)-space)
+        self.log_page = max(20, space-20)
+        if self.log_end:
+            d.text((right, 16 if compact else 31), "PgUp / PgDn", anchor="rt", font=font(11), fill=MUTED)
+        position = self.log_end if self.log_position is None else min(self.log_position, self.log_end)
+        log = Image.new("RGBA", (preview_w, space), PANEL)
+        ink = ImageDraw.Draw(log)
+        y = -position
+        for stamp, kind, lines in blocks:
+            block_h = 37+20*len(lines)
+            if y >= space:
                 break
-            blocks.append((stamp, kind, lines, block_h))
-            space -= block_h
-        y = log_top
-        for stamp, kind, lines, block_h in reversed(blocks):
-            d.text((left, y), kind.upper(), font=font(11, True), fill=COLORS.get(kind, MINT))
-            d.text((right, y), stamp, anchor="rt", font=font(11), fill=MUTED)
-            for i, line in enumerate(lines):
-                d.text((left, y+19+i*20), line, font=face, fill=INK)
+            if y+block_h > 0:
+                ink.text((0, y), kind.upper(), font=font(11, True), fill=COLORS.get(kind, MINT))
+                ink.text((preview_w, y), stamp, anchor="rt", font=font(11), fill=MUTED)
+                for i, line in enumerate(lines):
+                    top = y+19+i*20
+                    if -20 < top < space:
+                        ink.text((0, top), line, font=face, fill=INK)
             y += block_h
+        img.paste(log, (left, log_top))
         if self.caption:
             face = font(32 if split >= 630 else 25, True)
             button_left = self.files_bounds(width, height)[0]

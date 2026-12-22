@@ -438,8 +438,6 @@ Json research(int port, const std::string& alias, Time now, const std::string& r
                 throw std::invalid_argument("The proposed URL was not supplied by the speaker");
             read(web_url(target));
         } else if (action == "search") {
-            if (target.size() > 320)
-                throw std::invalid_argument("Search query is too long");
             CurlText query(curl_easy_escape(nullptr, target.c_str(), target.size()), curl_free);
             if (!query)
                 throw std::runtime_error("Cannot encode query");

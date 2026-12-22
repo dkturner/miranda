@@ -6,8 +6,7 @@ import signal
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
-BUILD = ROOT / "build"
+from . import BUILD
 
 
 def run_headless(service, audio, camera, simulated):
@@ -56,8 +55,8 @@ def main():
                         help="Caramel-2 preset (caramel-2-female or caramel-2-male), or a Piper .onnx path")
     parser.add_argument("--model", type=Path, help="Local vision-capable GGUF to launch")
     parser.add_argument("--mmproj", type=Path, help="Matching vision projector")
-    parser.add_argument("--llama-server", default=os.environ.get("LLAMA_SERVER",
-                        str(BUILD/"llama-server") if (BUILD/"llama-server").exists() else "llama-server"))
+    parser.add_argument("--llama-server", default=os.environ.get("LLAMA_SERVER"),
+                        help="External llama.cpp server executable (default: selected by CMake)")
     parser.add_argument("--model-port", type=int, help="Use an existing llama.cpp server on 127.0.0.1")
     parser.add_argument("--alias", default="robot", help="Local model alias")
     parser.add_argument("--db", type=Path, help="SQLite service memory (default: per-camera user state directory)")
@@ -81,9 +80,9 @@ def main():
     source = str(Path(camera).resolve()) if camera else ("headless" if args.headless and args.camera is None else "calibration")
     sys.path.extend([str(BUILD),str(BUILD/"audio-packages")])
     try:
-        from _miranda import ThinkingService
+        from _miranda import ThinkingService, __file__ as module_file
         from .audio import Audio, Voice, Recognizer
-        from .runtime import model_server
+        from .runtime import configured_server, model_server
         with ExitStack() as stack:
             if args.headless:
                 def terminate(signum, frame):
@@ -91,6 +90,7 @@ def main():
                 old_handler = signal.signal(signal.SIGTERM, terminate)
                 stack.callback(signal.signal, signal.SIGTERM, old_handler)
             voice = None
+            gpu_voice = False
             if args.speaker or args.live or args.probe:
                 if args.voice.endswith(".onnx"):
                     voice = Voice(Path(args.voice))
@@ -98,11 +98,13 @@ def main():
                     from .caramel import CaramelVoice
                     # Let llama.cpp fit its layers to the VRAM available after loading the voice.
                     voice = CaramelVoice(args.voice)
+                    gpu_voice = voice.device.type == "cuda"
             port = args.model_port or 0
             if not port and (use_model or internet or args.probe):
                 directory = BUILD/"qwen3.8-27b"
-                port = stack.enter_context(model_server(args.llama_server, args.model or directory/"Qwen3.8-27B-UD-Q4_K_M.gguf",
-                                                        args.mmproj or directory/"mmproj-F16.gguf",args.alias))
+                binary = args.llama_server or configured_server(Path(module_file))
+                port = stack.enter_context(model_server(binary, args.model or directory/"Qwen3.8-27B-UD-Q4_K_M.gguf",
+                                                        args.mmproj or directory/"mmproj-F16.gguf", args.alias, gpu_voice=gpu_voice))
             recognizer = Recognizer(args.whisper) if args.mic or args.mic_source or args.live or args.probe else None
             if args.probe:
                 from .probe import run
