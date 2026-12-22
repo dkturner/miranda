@@ -17,6 +17,10 @@ CMake looks for SQLite, nlohmann/json, libxml2, libpng, libcurl and pybind11. It
 
 For the viewer, CMake reuses a local `llama-server` from the build directory or PATH. To select a specific installation, configure with `-DMIRANDA_LLAMA_SERVER=/path/to/llama-server`. If none is found, the viewer build compiles a pinned llama.cpp server with multimodal support. CUDA is selected when a CUDA compiler is detected. Use `-DGGML_CUDA=OFF` for a CPU build. The app reads the configured executable location alongside its Python module. `--llama-server` and `LLAMA_SERVER` override it at launch. For an alternate build directory, set `MIRANDA_BUILD_DIR` before launching the app.
 
+## Skeletal controller training
+
+Run `python -m training` in the 3.14 environment to train Miranda to stand and watch the current champion. [Training and checkpoint options](training/README.md)
+
 ## Shared files
 
 Click the folder icon at the bottom right of Miranda’s 3D view to open her shared folder in the desktop file manager. Drag files between this window and your desktop in either direction. The folder defaults to `~/.local/share/miranda/files` and honors `XDG_DATA_HOME`. Pass `--files-dir PATH` to use another folder in the viewer or headless service.

@@ -26,9 +26,10 @@ FRAGMENT = """#version 450
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 color;
 layout(std430,set=0,binding=0) readonly buffer Surface { uint pixels[]; };
-layout(push_constant) uniform Layout { ivec2 size; } layoutData;
+layout(push_constant) uniform Layout { ivec2 size; ivec2 canvas; } layoutData;
 void main() {
-    ivec2 xy = clamp(ivec2(uv*layoutData.size), ivec2(0), layoutData.size-1);
+    ivec2 xy = ivec2(uv * layoutData.canvas);
+    if (any(greaterThanEqual(xy, layoutData.size))) discard;
     vec4 rgba = unpackUnorm4x8(pixels[xy.y*layoutData.size.x + xy.x]);
     if (rgba.a == 0) discard;
     vec3 linear = mix(rgba.rgb/12.92, pow((rgba.rgb+0.055)/1.055, vec3(2.4)),
@@ -39,9 +40,11 @@ void main() {
 
 
 class Surface:
-    def __init__(self, window, subpass, fixed_size=None):
-        self.fixed_size = fixed_size
-        w, h = fixed_size or (1600, 1000)
+    def __init__(self, window, subpass, fixed_size=None, *, overlay_size=None):
+        self.fixed_size = overlay_size or fixed_size
+        self.native_overlay = overlay_size is not None
+        self.canvas_extent = None
+        w, h = self.fixed_size or (1600, 1000)
         descriptors = window.add_descriptor_set()
         self.binding = descriptors.add_per_frame_data(w*h*4)
         self.descriptors = descriptors.create()
@@ -49,7 +52,7 @@ class Surface:
         builder.vertex_shader(VERTEX)
         builder.fragment_shader(FRAGMENT)
         builder.add_descriptor_set(self.descriptors)
-        builder.add_push_constants(8)
+        builder.add_push_constants(16)
         builder.depth_test(False)
         builder.depth_write(False)
         builder.backface_cull(False)
@@ -73,6 +76,11 @@ class Surface:
         if not size.width or not size.height:
             return
         width, height = self.fixed_size or self.canvas_size(size)
+        self.canvas_extent = (width, height)
+        if self.native_overlay:
+            # One HUD texel per framebuffer pixel. Shrink only if the controls cannot fit.
+            scale = max(1., width/size.width, height/size.height)
+            self.canvas_extent = round(size.width*scale), round(size.height*scale)
         key = (width, height, content.version)
         if key != self.cache_key:
             self.data = content.paint(width, height)
@@ -83,7 +91,7 @@ class Surface:
             self.uploaded[slot] = key
         frame.pipeline(self.pipeline)
         frame.descriptor_set(0, self.descriptors)
-        frame.push_constants(struct.pack("=ii", width, height))
+        frame.push_constants(struct.pack("=4i", width, height, *self.canvas_extent))
         frame.draw_vertices(3)
 
 

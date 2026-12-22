@@ -1,0 +1,68 @@
+"""Bind-space landmarks and skinning for Miranda's articulated physics proxy."""
+from pathlib import Path
+
+import numpy as np
+from hotfish import pyscene
+from scipy.spatial.transform import Rotation
+
+ASSET = Path(__file__).resolve().parents[1] / "app/assets/miranda.blend"
+
+
+class Skeleton:
+    def __init__(self, rig):
+        self.bind = {}
+        self.basis = {}
+        self.local = {}
+        self.translation = {}
+        self.to_parent_frame = {}
+        matrices = []
+        for i, (name, parent, fixed) in enumerate(zip(rig.joint_names, rig.joint_parents,
+                                                      rig.joint_parent_transforms)):
+            pose = rig.joint_pose(i)
+            local = Rotation.from_quat(pose.rotation)
+            joint = np.eye(4)
+            joint[:3, :3] = local.as_matrix() @ np.diag(pose.scale)
+            joint[:3, 3] = pose.translation
+            world = np.asarray(fixed).T @ joint
+            if parent >= 0:
+                world = matrices[parent] @ world
+            matrices.append(world)
+            self.bind[name] = world[:3, 3].copy()
+            self.basis[name] = Rotation.from_matrix(world[:3, :3])
+            self.local[name] = local
+            self.translation[name] = np.asarray(pose.translation)
+            self.to_parent_frame[name] = joint[:3,:3] @ np.linalg.inv(world[:3,:3])
+
+    def drive(self, body, poses, rigs):
+        # The root drawable carries the floating pelvis. Intermediate twist bones
+        # retain their bind pose and inherit the nearest driven bone's rotation.
+        deltas = Rotation.from_quat(poses[:, 3:]) * body.rest_rotation.inv()
+        for bone, parent, child in body.joints:
+            basis = self.basis[bone]
+            relative = deltas[parent].inv() * deltas[child]
+            rotation = (self.local[bone] * basis.inv() * relative * basis).as_quat()
+            # Compliant joints shorten under load. Place each skin joint at the
+            # simulated child anchor so the soles stay with their contact bodies.
+            anchor = self.bind[bone]
+            predicted = poses[parent,:3] + deltas[parent].apply(anchor-body.centers[parent])
+            actual = poses[child,:3] + deltas[child].apply(anchor-body.centers[child])
+            offset = deltas[parent].inv().apply(actual-predicted)
+            translation = self.translation[bone] + self.to_parent_frame[bone] @ offset
+            for rig in rigs:
+                pose = rig.joint_pose(bone)
+                pose.rotation = rotation
+                pose.translation = translation
+                rig.set_joint_pose(bone, pose)
+        matrix = np.eye(4)
+        matrix[:3, :3] = deltas[0].as_matrix()
+        matrix[:3, 3] = poses[0, :3] - matrix[:3, :3] @ body.centers[0]
+        return matrix.T.tolist()
+
+
+def load_landmarks(device):
+    scene = pyscene.Scene()
+    avatar = scene.load_blender(ASSET)
+    target = device.allocate_image(32, 32)
+    render_pass = device.add_render_pass(target)
+    graph, _ = scene.create_drawables(device, [avatar], render_pass)
+    return Skeleton(graph.rig(0, 0)).bind
