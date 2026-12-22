@@ -1,0 +1,3 @@
+#pragma once
+inline constexpr char initial_schema[] = R"SCHEMA(@INITIAL_SCHEMA@)SCHEMA";
+inline constexpr char notebook_schema[] = R"SCHEMA(@NOTEBOOK_SCHEMA@)SCHEMA";

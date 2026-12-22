@@ -1,0 +1,133 @@
+# Thinkbot
+
+Thinkbot pairs a persistent C++20 thinking service with a Python 3.14 desktop app. Hotfish renders the supplied Miranda Blender mesh. A live activity feed follows her observations, hypotheses, commitments and results. Her chosen words appear as large captions below the avatar. The lower-right inset shows the last RGB frame processed by the service and its capture time.
+
+## Build and launch Miranda
+
+The viewer uses Hotfish, pybind11, NumPy and Pillow from the `3.14` Conda environment. The native build needs CMake 3.20+, a C++20 compiler, development files for SQLite 3.25+, libcurl, libxml2 and libpng, and nlohmann/json 3.9+. From this checkout:
+
+```sh
+conda activate 3.14
+cmake -S . -B build -DPython3_EXECUTABLE="$(command -v python)" -DCMAKE_PREFIX_PATH="$(conda info --base)"
+cmake --build build --parallel
+python -m app
+```
+
+## Live webcam, conversation and voice
+
+This workspace has the models, speech packages and CUDA llama.cpp binary configured. Start the desktop app in live mode:
+
+```sh
+conda run --no-capture-output -n 3.14 python -m app --live
+```
+
+Miranda opens `/dev/video0`, listens to the desktop’s default microphone and speaks through the default ALSA output. GStreamer normalizes webcam frames to 320×180 RGB at 5 fps and microphone input to 16 kHz mono PCM. The camera reconnects after a disconnect and keeps the last complete frame visible. Pass `--camera /dev/video2` to select another device or `--camera simulated` to use calibration bars. With no flags, the original simulated camera and brightness policy run offline with audio disabled.
+
+A native C++ worker sends selected frames and final transcripts to one llama.cpp slot on loopback. The model can summarize a scene, schedule a follow-up, compare a new frame or choose a spoken reply. Requests include recent conversation or investigation evidence as appropriate. Output is constrained to JSON and validated before committing a decision. Speech onset interrupts background inference. If the model goes offline, the service keeps the input pending and backs off between attempts.
+
+In live mode the first scene can prompt a self-directed review, even in a completely still room. The service gives the model its most recent observation, recent dialogue and four recent investigations. It can wait, offer a timely comment, or choose a hypothesis, a camera check and a delay of 2–900 seconds. The SQLite intention survives a restart. The service keeps the chosen baseline frame in RAM for comparison with the fresh frame. After restart it supplies the surviving measurements and descriptions. Camera reviews normally run a minute apart and back off to 15 minutes after repeated waits. The notebook keeps working between camera reviews.
+
+Silero detects speech before the executive pauses background work. Once Whisper delivers a transcript, a tentative microphone onset can defer playback while the reply finishes. A new finalized transcript interrupts obsolete inference.
+
+Whisper transcribes English on CPU. Miranda speaks locally at 48 kHz using Cloudy’s Caramel-2 and its built-in female voice. Use `--voice caramel-2-male` to select the other preset. For speech without a window, run `python -m app --headless --speaker`. The app loads the voice before starting llama.cpp so the thinking model can fit itself to the available GPU memory. [Caramel-2 weights](https://huggingface.co/naklecha/caramel-2) · [PyTorch runtime](https://huggingface.co/axiomofmind/Caramel-2-Pytorch)
+
+Audio is half-duplex. The microphone discards input during synthesis, playback and a short echo tail. Press **M** to interrupt and mute playback, then speak. Press **M** again to unmute. Closing the viewer stops capture, playback, the C++ service and any model server the app launched.
+
+Raw audio and images stay in memory. SQLite stores finalized transcripts, model summaries, evidence, captions and playback outcomes under `$XDG_STATE_HOME/thinkbot` (default `~/.local/state/thinkbot`). Use `--db :memory:` for a session with no saved history, or `--db PATH` for a particular database. A caption recovered after a restart is displayed without automatic physical playback.
+
+### Awake work, sleep and internet reading
+
+With a local model enabled, the C++ service uses quiet time to read and reflect. Speech, changed frames and scheduled camera checks take priority. The activity feed shows the title and the model’s reading note, its public reflections, and when it enters and leaves sleep. Reading notes do not go to the speaker.
+
+Public web research is on by default with a local model. In quiet time Miranda chooses her own interest, writes a query, selects sources, reads their pages and records a note. She can leave a follow-up question and pursue it in a later session. Her recent research interests, public reading notes and links inform the next choice. The first round can start within a few seconds of startup. Subsequent autonomous rounds are spaced at least 90 seconds apart. Conversation and camera activity can interrupt them.
+
+For a spoken request such as “Look up Project Gutenberg” or “Read https://example.org/”, Miranda can do the lookup before replying. The activity feed shows the search terms and opened sources. The local model chooses results from Mwmbl’s key-free web search API, with Bing’s RSS search as a fallback. Limits, coverage and site availability vary. [Mwmbl search API](https://developer.mwmbl.org/)
+
+The reader uses anonymous HTTP(S) GETs, checks the destination address at each connection, and follows up to four redirects. It extracts text from public HTML, plain text, Markdown and JSON, retaining the final URL and an excerpt of up to 10,000 bytes. Each download has a 3 MiB size limit and a 12-second deadline. Sites that require login, browser JavaScript or unsupported file formats can be unreadable. The autonomous search planner receives only public research history. For spoken requests it receives the current utterance locally to formulate public search terms. The Python experiment sandbox remains offline.
+
+By default, six new reading notes, finalized transcripts or camera summaries trigger a sleep phase. The local model organizes that batch into a long-term note. SQLite retains each original and its evidence links, including the public source URL for a reading. Interrupting sleep leaves the batch available for another attempt. Later conversation retrieves up to four stored memories ranked by matching words and recency. Each saved reading, follow-up question and consolidated memory survives a restart.
+
+To run continuously without a desktop window or capture devices, use the headless launcher. Add `--live` for the usual camera and audio devices. The worker runs for the lifetime of the process. Ctrl+C stops it. Use the same mode and database on restart to resume its notebook.
+
+```sh
+conda run --no-capture-output -n 3.14 python -m app --headless
+```
+
+Use `--no-internet` to work with cached reading and local experience, or `--sleep-batch 2` to observe a short sleep cycle. The offline calibration demo and probe keep public network access off. To inspect stored notes, source URLs and their links, run `./build/thinkbot inspect PATH_TO_DB`.
+
+### Miranda’s Python sandbox
+
+During a quiet reflection Miranda can choose to write a short Python 3.14 program, request packages by name, and inspect its output. Her activity feed shows the purpose and result. SQLite keeps the program, requested packages, exit status and bounded output under `python_result`. Subsequent reflections, conversation and sleep can use the result. Speech or higher-priority camera work interrupts an experiment. There is a 45-second cooldown between attempts.
+
+Model-backed desktop and headless sessions probe the sandbox at startup. Use `--python-sandbox` to require a successful probe or `--no-python-sandbox` to switch it off. The runner uses the Linux system’s Python 3.14, Bubblewrap with unprivileged namespaces, and libseccomp. A fresh filesystem and network namespace, a syscall allowlist, and read-only runtime mounts isolate each experiment. The process receives the program and package choices. The repository, home directory, database and capture devices stay outside. Each run has 15 seconds of wall time, 10 seconds of CPU time, a 768 MiB address-space limit and 192 MiB of temporary storage. [Bubblewrap](https://github.com/containers/bubblewrap)
+
+Miranda can install up to four requested packages per run. Pip resolves their dependencies offline from compatible wheels in `build/sandbox-wheels`. Installed packages and scratch files last for that run. This checkout has NumPy, more-itertools and uncertainties ready. Populate or extend the collection from the 3.14 environment before launching the app, or point `--wheelhouse PATH` at an existing collection. [pip download](https://pip.pypa.io/en/stable/cli/pip_download/)
+
+```sh
+python -m pip download --only-binary=:all: --dest build/sandbox-wheels numpy more-itertools uncertainties
+python -m app --headless --python-sandbox
+```
+
+### Set up another machine
+
+Install a CUDA build of llama.cpp with multimodal support, the GStreamer tools and plugins for V4L2, audio capture and video decoding, and ALSA’s `aplay`. Put `llama-server` on PATH or set `LLAMA_SERVER` to its full path. In this workspace `build/llama-server` points to the working CUDA build. With the 3.14 environment active, run:
+
+```sh
+python -m pip install -r requirements-audio.txt
+python tools/prepare_models.py
+python -m app --probe
+python -m app --live
+```
+
+The preparation script downloads and verifies pinned model files under the ignored `build/` directory. Allow about 20 GB for the 27B GGUF, matching F16 projector, English Whisper model and Caramel-2 voice files. In this checkout the optional speech packages are installed in `build/audio-packages`. Runtime inference uses local files. The managed llama.cpp process binds to an ephemeral loopback port, uses a 16,384-token context and Q8 KV cache. [Model files](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/4af51b3542f775b0a8e4b310bfb3f17e01c306c9) · [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+
+To use an existing local vision server, run `python -m app --live --model-port 8080 --alias robot`. To launch another GGUF, provide both `--model PATH` and `--mmproj PATH`. For a webcam and model without audio, use `--camera /dev/video0 --model-port 8080`. The `--mic`, `--speaker`, `--whisper` and `--voice` flags select individual audio capabilities and local model files. Existing Piper `.onnx` voice paths also work when the optional `piper-tts` package is installed.
+
+## Tests and offline replay
+
+```sh
+ctest --test-dir build --output-on-failure
+python -m app --frames 8 --db /tmp/thinkbot-viewer-smoke.sqlite
+./build/thinkbot replay fixtures/shadow.json
+```
+
+The standalone C++ replay utility exercises the original [implementation brief](devnotes/Persistent-Robot-Devnote.md) with a scripted model and virtual clock. To build just the library and diagnostics without the Python viewer bindings, configure with `-DTHINKBOT_BUILD_VIEWER=OFF`.
+
+Replay uses a temporary SQLite database by default and writes a JSON trace to stdout. To reproduce a restart, begin with a new database path and run these as separate processes. The cutoff is inclusive and measured in seconds from the fixture start.
+
+```sh
+./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite --until 300
+./build/thinkbot inspect shadow.sqlite
+./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite --until 605
+./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite
+```
+
+| Virtual second | Shadow replay trace |
+| ---: | --- |
+| 0 | The replay sensor measures the shadow edge at 22 px. |
+| 5 | A second reading of 28 px prompts a sunlight hypothesis and a comparison due in 600 seconds. |
+| 180 | A dinner question receives a simulated spoken reply. |
+| 300 | At the restart checkpoint the investigation is still open. |
+| 605 | One camera request is pending. Its result field is empty. |
+| 606 | A fresh frame measures 46 px. The executive links it to the 28 px baseline, revises the hypothesis and completes the intention. The cause remains uncertain. |
+
+The supplied frame at second 605 is deliberately stale for this request. To exercise camera loss, copy the fixture, set its `camera` array to `[]` and run it with a new database. At second 610 the request times out and records missing evidence. A second supplied scene, `./build/thinkbot replay fixtures/lamp.json`, checks an unchanged light level without human input.
+
+## How the replay works
+
+- The [executive](src/executive.cpp) schedules virtual time, processes transcripts before other pending events at the same tick, and dispatches committed actions. Camera results and simulated speech re-enter the event stream with their own source and ID.
+- The [SQLite store](src/store.cpp) rebuilds each model context from its trigger and relevant stored evidence. A camera follow-up includes its task, current hypothesis and baseline. Decisions commit the cycle, input IDs, edits, outbox entries and event acknowledgement in one transaction. Each item revision retains its evidence links. Persistent databases use WAL and foreign keys.
+- The [model and camera interfaces](include/thinkbot/robot.hpp) separate decisions from evidence acquisition. The [replay adapters](src/replay.cpp) implement both with ordinary fixture data. A model receives the current context. Only the replay driver and camera adapter have access to the sensor timeline.
+- The [initial migration](migrations/001_initial.sql) is embedded at build time. One replay process owns the timeline. Read-only inspection also works from a separate process. Resuming the same fixture from the same database preserves the virtual clock and deduplicates inputs, timer activations and action results.
+
+## Verification and scope
+
+The replay, service and live adapter suites exercise restart recovery, fresh-frame selection, stale results, invalid model output, outages, microphone segmentation and camera disconnects. The adapter tests start an HTTP fixture on loopback and work without model weights or devices.
+
+In an unscripted initiative trial the 27B model received a synthetic dial image with no transcript and no suggested question. It proposed testing whether the hand moved and chose a 60-second delay. It requested a fresh frame and correctly reported a small clockwise movement after comparing the two images. An earlier trial using only a written baseline missed the same movement. In the audio check, the detector accepted synthesized speech, rejected all 100 test windows of seeded noise, and the model answered “Say hello” with “Hello!”
+
+The real-model probe synthesized “What color is the image?”, recovered the question with Whisper, passed two different RGB images into the C++ inference path, checked that the answers matched red and blue, and synthesized both replies. Both Qwen3.5-4B and Qwen3.8-27B passed. On this host, the 27B model ran with llama.cpp build 13137 (commit `9fb86cce2`) on an RTX 4090. In one run, llama.cpp reported 0.52 s and 0.39 s for the two image-question requests, excluding audio and viewer overhead.
+
+With Caramel-2 and the 27B model loaded together, the probe recovered “What color is the image?” through Whisper and synthesized the red and blue replies.
+
+In an earlier test with Piper, the live Hotfish viewer completed a 180-frame smoke run with the physical webcam, microphone and speaker enabled. Sampled peak memory for the llama-server GPU process was 17,274 MiB. A separate device test received three webcam frames and 1,760 microphone samples and completed one Piper utterance through the default audio output. The eight-hour endurance trial remains outstanding.

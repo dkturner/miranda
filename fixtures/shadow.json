@@ -1,0 +1,20 @@
+{
+  "name": "shadow",
+  "start_utc": 1780315200,
+  "duration_s": 615,
+  "script": {
+    "hypothesis": "Changing sunlight may explain the displacement of the shadow.",
+    "task": "Compare the shadow edge with its last measured position.",
+    "after_s": 600,
+    "reply": "Yes, I can help you plan dinner."
+  },
+  "inputs": [
+    {"at_s": 0, "kind": "observation", "feature": "shadow edge", "value": 22, "unit": "px"},
+    {"at_s": 5, "kind": "observation", "feature": "shadow edge", "value": 28, "unit": "px"},
+    {"at_s": 180, "kind": "transcript", "text": "Can you help me plan dinner?"}
+  ],
+  "camera": [
+    {"at_s": 605, "feature": "shadow edge", "value": 44, "unit": "px"},
+    {"at_s": 606, "feature": "shadow edge", "value": 46, "unit": "px"}
+  ]
+}

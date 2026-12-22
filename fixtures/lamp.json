@@ -1,0 +1,18 @@
+{
+  "name": "lamp",
+  "start_utc": 1780315200,
+  "duration_s": 100,
+  "script": {
+    "hypothesis": "The desk lamp may be dimming.",
+    "task": "Check the light level at the desk again.",
+    "after_s": 45,
+    "reply": "I heard you."
+  },
+  "inputs": [
+    {"at_s": 0, "kind": "observation", "feature": "desk illuminance", "value": 145, "unit": "lux"},
+    {"at_s": 3, "kind": "observation", "feature": "desk illuminance", "value": 130, "unit": "lux"}
+  ],
+  "camera": [
+    {"at_s": 50, "feature": "desk illuminance", "value": 130, "unit": "lux"}
+  ]
+}
