@@ -483,6 +483,28 @@ class StandingTests(unittest.TestCase):
                 self.assertEqual(old.read_bytes(), b"original")
                 old.unlink()
 
+    def test_cohort_balances_task_quality_with_survival(self):
+        from .cohort import rank
+        from .learn import series_assessment
+        def assess(standing, crouch):
+            return series_assessment({"standing": standing, "crouch": crouch}, .5, 1., 30)
+        shallow = assess((2., 2., 0.), (2.01, 1., 0.))
+        deeper = assess((2., 2., 0.), (2., 3., 0.))
+        self.assertGreater(rank(deeper), rank(shallow))
+        self.assertGreater(rank(shallow), rank(assess((6., 6., 0.), (0., 0., 0.))))
+        self.assertGreater(rank(deeper), rank(assess((2., 2., 400.), (2., 3., 400.))))
+
+    def test_recruitment_offsets_are_matched_across_mirrored_limbs(self):
+        from .cohort import recruitment_offsets
+        joints = ["spine_roll", "lowerleg01.L", "lowerleg01.R", "spine05"]
+        offsets = recruitment_offsets(joints, torch.Generator().manual_seed(42), "cpu")
+        self.assertEqual(tuple(offsets.shape), (17, 8))
+        torch.testing.assert_close(offsets[0], torch.zeros(8))
+        torch.testing.assert_close(offsets[1:9], -offsets[9:])
+        torch.testing.assert_close(offsets[:, 2:4], offsets[:, 4:6])
+        torch.testing.assert_close(offsets[:, ::2], -offsets[:, 1::2])
+        self.assertEqual(offsets[:, :2].count_nonzero(), 0)
+
     def test_selection_preserves_elite_and_specialist(self):
         from .cohort import evolve, member, SELECTION_INTERVAL
         body = SimpleNamespace(actions=2, joints=[])

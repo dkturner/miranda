@@ -13,7 +13,7 @@ def member(model_id, policy, generation, parent=None):
 
 
 def rank(result):
-    return result["seconds"], result["score"]
+    return result.get("selection_value", result["seconds"]), result["seconds"], result["score"]
 
 
 def champion_fields(members, results, incumbent):
@@ -33,7 +33,23 @@ def next_member(state):
     raise ValueError("Cohort has no trainable members")
 
 
-def evolve(state, policy, generator):
+def recruitment_offsets(joints, generator, device, pairs=8):
+    """Coherent logit offsets held for a whole trial, in paired positive/negative directions."""
+    # L/R limb axes have mirrored conventions in Body. Midline roll and twist
+    # cannot receive equal bilateral drive without biasing the body to one side.
+    names = [joint.split(".")[0] for joint in joints]
+    groups = list(dict.fromkeys(n for n in names if n not in ("spine_roll", "spine_twist")))
+    basis = torch.zeros(len(groups), 2*len(joints), device=device)
+    for j, name in enumerate(names):
+        if name in groups:
+            row = groups.index(name)
+            basis[row, 2*j] = 1.
+            basis[row, 2*j+1] = -1.
+    steps = .25 * torch.randn((pairs, len(groups)), generator=generator, device=device) @ basis
+    return torch.cat((steps.new_zeros(1, steps.shape[1]), steps, -steps))
+
+
+def evolve(state, policy, generator, propose=None):
     """Replace at most one mature member after a full selection interval."""
     if state["pool_updates"] % SELECTION_INTERVAL:
         return
@@ -46,15 +62,20 @@ def evolve(state, policy, generator):
         return
     loser = min(eligible, key=lambda i: rank(results[i]))
     best, worst = state["champion_eval"], results[loser]
-    if (best["seconds"] - worst["seconds"] < .05 and
-            best["score"] - worst["score"] < .01 * best["duration_seconds"]):
+    if propose is None and rank(best)[0] - rank(worst)[0] < .05:
         return
     policy.load_state_dict(parent["policy"])
     policy.actor.load_state_dict(parent["best"])
     with torch.no_grad():
-        for parameter in policy.actor.parameters():
-            noise = torch.randn(parameter.shape, device=parameter.device, generator=generator)
-            parameter.add_(noise, alpha=.015)
+        if propose is None:
+            for parameter in policy.actor.parameters():
+                noise = torch.randn(parameter.shape, device=parameter.device, generator=generator)
+                parameter.add_(noise, alpha=.015)
+        else:
+            offset = propose(policy, worst)
+            if offset is None:
+                return
+            policy.actor[-1].bias.add_(offset)
     members[loser] = member(state["next_id"], policy, state["generation"], parent["id"])
     state["next_id"] += 1
     results[loser] = None  # Assess the new actor before the next comparison.

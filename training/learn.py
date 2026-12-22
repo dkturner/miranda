@@ -16,7 +16,7 @@ from filelock import FileLock, Timeout
 from hotfish import direct
 
 from .body import Body, TARGETS, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
-from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, rank
+from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, rank, recruitment_offsets
 from .collection import Collector
 from .settings import PPOSettings
 from .ppo import Policy, rollout, update
@@ -205,6 +205,13 @@ def series_assessment(rows, weight, noise, duration):
     if len(rows) > 1:
         combined["score"] = sum(item["score"]/TARGETS[key].max_reward_per_second
                                 for key, item in details.items()) / len(rows)
+    # Task reward and effort must count even when lifetimes differ by a tick.
+    # Bound the effort deduction so an immediate fall cannot earn a better
+    # value than completing the same movement economically.
+    values = [v["seconds"] + max(-.5*v["seconds"], v["score"]/TARGETS[k].max_reward_per_second)
+              for k, v in details.items()]
+    # The harmonic mean keeps a strong action from hiding failure on another.
+    combined["selection_value"] = len(values)/sum(1/v for v in values) if min(values) > 0 else 0.
     combined["by_action"] = details
     return combined
 
@@ -344,7 +351,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
             if state.get("selection_leans") == starts and all(item and item.get("by_action", {}).keys() == worlds.keys()
                    and (item["noise_percent"], item["duration_seconds"]) == (noise, duration)
                    for item in previous):
-                if all(item["energy_weight"] == weight for item in previous):
+                if all(item["energy_weight"] == weight and "selection_value" in item for item in previous):
                     return
                 means = [{key: (v["seconds"], v["reward"], v["energy_j"]) for key, v in item["by_action"].items()}
                          for item in previous]
@@ -378,6 +385,49 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
             print(f"Pool generation {state['generation']} | {task} champion #{state['champion_id']} | "
                   f"{state['seconds']:.2f}/{duration} s | {state['score']:.3f} pts", flush=True)
             return
+
+    search_worlds = {}
+    search_rng = torch.Generator(device=place)
+
+    def propose(incumbent, outgoing):
+        # Screen offspring on independent starts. The usual full assessment
+        # against the cohort still runs before the new member can be champion.
+        offsets = recruitment_offsets(incumbent.layout["joints"], generator, place)
+        groups = len(offsets)
+        tilts = rng.uniform(-.035, .035, (2, 2)).tolist()
+        if not search_worlds:
+            search_worlds.update({key: TARGETS[key](device, body, groups*len(tilts), place) for key in actions})
+        bias = offsets.repeat_interleave(len(tilts), dim=0)
+        weight, noise, duration = settings(force=True)
+
+        def keep_trial():
+            return (not stop.is_set() and (pause is None or not pause.requested.is_set())
+                    and settings() == (weight, noise, duration))
+
+        rows = evaluate_series(search_worlds, None, tilts*groups, weight, keep_trial,
+                               lambda obs: incumbent.actor(obs) + bias, search_rng, noise, duration,
+                               groups=groups, interval=config.interval)
+        if rows is None:
+            return None
+        results = [series_assessment(row, weight, noise, duration) for row in rows]
+        winner = max(range(groups), key=lambda i: rank(results[i]))
+        if not winner or rank(results[winner])[0] - rank(results[0])[0] < .05:
+            return None
+        # Check the proposed child again on the longer, rotating selection suite
+        # before discarding the outgoing member. Include the incumbent so the
+        # trial uses the same paired noise as other champion comparisons.
+        starts = state["selection_leans"]
+        def compare(obs):
+            parent, child = incumbent.actor(obs).chunk(2)
+            return torch.cat((parent, child + offsets[winner]))
+        validation = evaluate_series(assess, None, starts*2, weight, keep_trial, compare,
+                                     search_rng, noise, duration, groups=2, interval=config.interval)
+        if validation is None or settings(force=True) != (weight, noise, duration):
+            return None
+        if (outgoing["energy_weight"], outgoing["noise_percent"], outgoing["duration_seconds"]) != (weight, noise, duration):
+            return None
+        child = series_assessment(validation[1], weight, noise, duration)
+        return offsets[winner] if rank(child)[0] > rank(outgoing)[0] + .05 else None
 
     def ready():
         refresh_champion()
@@ -486,7 +536,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
                      loss_history=(state["loss_history"] + [loss])[-LOSS_WINDOW:],
                      loss_weights=(state["loss_weights"] + [weight])[-LOSS_WINDOW:])
         if count > 1 and all(results):
-            evolve(state, policy, generator)
+            evolve(state, policy, generator, propose)
             live_ids = {entry["id"] for entry in state["members"]}
             for identity in [k for k in collectors if k[0] not in live_ids]:
                 reusable_worlds[identity[1]] = collectors.pop(identity).env
