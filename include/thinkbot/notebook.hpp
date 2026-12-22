@@ -1,6 +1,7 @@
 #pragma once
-#include "thinkbot/web.hpp"
 #include "thinkbot/python.hpp"
+#include "thinkbot/desk.hpp"
+#include "thinkbot/web.hpp"
 #include <future>
 #include <stop_token>
 
@@ -18,7 +19,9 @@ class Notebook {
     std::atomic<Id>& generation_;
     Id expected_ = 0;
     ResearchProgress progress_;
-    Time next_work_, next_fetch_ = 0;
+    SearchPreview preview_;
+    Time next_work_, next_fetch_ = 0, next_sleep_ = 0;
+    int sleep_retry_seconds_ = 4;
     int failures_ = 0;
     std::string phase_;
     Json inputs_;
@@ -26,9 +29,10 @@ class Notebook {
 
   public:
     Notebook(Store&, int port, std::string alias, bool internet, int batch_size, std::atomic<Id>& generation,
-             Time start, const PythonTool& python, ResearchProgress progress);
+             Time start, const PythonTool& python, ResearchProgress progress, SearchPreview preview = {});
     ~Notebook();
+    bool sleeping() const { return job_.valid() && phase_ == "sleep"; }
     using Update = std::pair<std::string, std::string>;
-    std::vector<Update> tick(Time now, bool available);
+    std::vector<Update> tick(Time now, bool available, DeskState& desk);
 };
 } // namespace thinkbot

@@ -7,9 +7,9 @@ namespace py = pybind11;
 using namespace thinkbot;
 PYBIND11_MODULE(_thinkbot, m) {
     py::class_<ThinkingService>(m, "ThinkingService", py::release_gil_before_calling_cpp_dtor())
-        .def(py::init<const std::string&, std::string, int, std::string, std::optional<bool>, int, PythonTool::Runner, std::vector<std::string>>(), py::arg("database"), py::arg("source"),
+        .def(py::init<const std::string&, std::string, int, std::string, std::optional<bool>, int, PythonTool::Runner, std::vector<std::string>, bool>(), py::arg("database"), py::arg("source"),
              py::arg("model_port") = 0, py::arg("model_alias") = "robot", py::arg("internet") = py::none(), py::arg("sleep_batch") = 6,
-             py::arg("python_runner") = nullptr, py::arg("python_packages") = std::vector<std::string>{})
+             py::arg("python_runner") = nullptr, py::arg("python_packages") = std::vector<std::string>{}, py::arg("avatar") = false)
         .def("submit_transcript", &ThinkingService::submit_transcript)
         .def("listening", &ThinkingService::listening)
         .def("device_status", &ThinkingService::device_status)
@@ -31,6 +31,8 @@ PYBIND11_MODULE(_thinkbot, m) {
                 result["playback"] = playback;
                 result["events"] = events;
                 result["error"] = state.error;
+                result["posture"] = state.desk.posture;
+                result["display"] = py::make_tuple(state.desk.kind, state.desk.title, state.desk.sections);
                 result["frame"] = py::none();
                 if (state.frame)
                     result["frame"] =

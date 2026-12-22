@@ -1,10 +1,10 @@
 # Thinkbot
 
-Thinkbot pairs a persistent C++20 thinking service with a Python 3.14 desktop app. Hotfish renders the supplied Miranda Blender mesh. A live activity feed follows her observations, hypotheses, commitments and results. Her chosen words appear as large captions below the avatar. The lower-right inset shows the last RGB frame processed by the service and its capture time.
+Thinkbot pairs a persistent C++20 thinking service with a Python 3.14 desktop app. Hotfish renders Miranda and the angled workstation from `app/assets/desktop.blend`. In the desktop viewer, the local model can choose to pull the chair out and sit, stay where she is, or stand and push it back in. You can also ask her to take a seat or stand up. The curved monitor shows search results while she selects a source, excerpts while she reads, and source code and output when she runs a Python experiment. On startup the monitor reopens the most recently saved page or Python run. With no saved work it shows a notebook entry or desk status. Longer programs cycle across the display. A live activity feed follows her observations, hypotheses, commitments and results. Her chosen words appear as large captions below the avatar. The lower-right inset shows the last RGB frame processed by the service and its capture time.
 
 ## Build and launch Miranda
 
-The viewer uses Hotfish, pybind11, NumPy and Pillow from the `3.14` Conda environment. The native build needs CMake 3.20+, a C++20 compiler, development files for SQLite 3.25+, libcurl, libxml2 and libpng, and nlohmann/json 3.9+. From this checkout:
+The viewer uses Hotfish, pybind11, NumPy, SciPy and Pillow from the `3.14` Conda environment. The native build needs CMake 3.20+, a C++20 compiler, development files for SQLite 3.25+, libcurl, libxml2 and libpng, and nlohmann/json 3.9+. From this checkout:
 
 ```sh
 conda activate 3.14
@@ -23,6 +23,8 @@ conda run --no-capture-output -n 3.14 python -m app --live
 
 Miranda opens `/dev/video0`, listens to the desktop’s default microphone and speaks through the default ALSA output. GStreamer normalizes webcam frames to 320×180 RGB at 5 fps and microphone input to 16 kHz mono PCM. The camera reconnects after a disconnect and keeps the last complete frame visible. Pass `--camera /dev/video2` to select another device or `--camera simulated` to use calibration bars. With no flags, the original simulated camera and brightness policy run offline with audio disabled.
 
+In live mode, small uniform exposure shifts are ignored. Miranda can leave a camera observation empty when the scene is unchanged. Only new descriptions appear in Activity and enter her notebook.
+
 A native C++ worker sends selected frames and final transcripts to one llama.cpp slot on loopback. The model can summarize a scene, schedule a follow-up, compare a new frame or choose a spoken reply. Requests include recent conversation or investigation evidence as appropriate. Output is constrained to JSON and validated before committing a decision. Speech onset interrupts background inference. If the model goes offline, the service keeps the input pending and backs off between attempts.
 
 In live mode the first scene can prompt a self-directed review, even in a completely still room. The service gives the model its most recent observation, recent dialogue and four recent investigations. It can wait, offer a timely comment, or choose a hypothesis, a camera check and a delay of 2–900 seconds. The SQLite intention survives a restart. The service keeps the chosen baseline frame in RAM for comparison with the fresh frame. After restart it supplies the surviving measurements and descriptions. Camera reviews normally run a minute apart and back off to 15 minutes after repeated waits. The notebook keeps working between camera reviews.
@@ -31,21 +33,23 @@ Silero detects speech before the executive pauses background work. Once Whisper 
 
 Whisper transcribes English on CPU. Miranda speaks locally at 48 kHz using Cloudy’s Caramel-2 and its built-in female voice. Use `--voice caramel-2-male` to select the other preset. For speech without a window, run `python -m app --headless --speaker`. The app loads the voice before starting llama.cpp so the thinking model can fit itself to the available GPU memory. [Caramel-2 weights](https://huggingface.co/naklecha/caramel-2) · [PyTorch runtime](https://huggingface.co/axiomofmind/Caramel-2-Pytorch)
 
-Audio is half-duplex. The microphone discards input during synthesis, playback and a short echo tail. Press **M** to interrupt and mute playback, then speak. Press **M** again to unmute. Closing the viewer stops capture, playback, the C++ service and any model server the app launched.
+With speaker output enabled, the viewer blends Miranda’s 15 mouth shapes against the audio device’s playback clock. PocketSphinx aligns each synthesized English phrase locally, using acoustic phone recognition for words outside its dictionary. Caramel-2 and Piper share this path.
+
+Miranda listens while preparing a reply and while Whisper transcribes the previous utterance. She suppresses microphone input during audible playback and for 400 ms afterward to avoid hearing her own voice. Press **M** to interrupt and mute the speaker, and **M** again to unmute. The activity feed reports when microphone samples arrive, when the stream stalls or disconnects, and when capture reconnects. To select a particular microphone, use `--mic-source NAME` with a source name from `pactl list short sources`. Closing the viewer stops capture, playback, the C++ service and any model server the app launched.
 
 Raw audio and images stay in memory. SQLite stores finalized transcripts, model summaries, evidence, captions and playback outcomes under `$XDG_STATE_HOME/thinkbot` (default `~/.local/state/thinkbot`). Use `--db :memory:` for a session with no saved history, or `--db PATH` for a particular database. A caption recovered after a restart is displayed without automatic physical playback.
 
 ### Awake work, sleep and internet reading
 
-With a local model enabled, the C++ service uses quiet time to read and reflect. Speech, changed frames and scheduled camera checks take priority. The activity feed shows the title and the model’s reading note, its public reflections, and when it enters and leaves sleep. Reading notes do not go to the speaker.
+With a local model enabled, the C++ service uses quiet time to read and reflect. Speech and scheduled camera checks can interrupt sleep. Routine camera changes are captured during sleep and reviewed after waking. The activity feed shows the title and the model’s reading note, its public reflections, and when it enters and leaves sleep. Reading notes do not go to the speaker.
 
 Public web research is on by default with a local model. In quiet time Miranda chooses her own interest, writes a query, selects sources, reads their pages and records a note. She can leave a follow-up question and pursue it in a later session. Her recent research interests, public reading notes and links inform the next choice. The first round can start within a few seconds of startup. Subsequent autonomous rounds are spaced at least 90 seconds apart. Conversation and camera activity can interrupt them.
 
 For a spoken request such as “Look up Project Gutenberg” or “Read https://example.org/”, Miranda can do the lookup before replying. The activity feed shows the search terms and opened sources. The local model chooses results from Mwmbl’s key-free web search API, with Bing’s RSS search as a fallback. Limits, coverage and site availability vary. [Mwmbl search API](https://developer.mwmbl.org/)
 
-The reader uses anonymous HTTP(S) GETs, checks the destination address at each connection, and follows up to four redirects. It extracts text from public HTML, plain text, Markdown and JSON, retaining the final URL and an excerpt of up to 10,000 bytes. Each download has a 3 MiB size limit and a 12-second deadline. Sites that require login, browser JavaScript or unsupported file formats can be unreadable. The autonomous search planner receives only public research history. For spoken requests it receives the current utterance locally to formulate public search terms. The Python experiment sandbox remains offline.
+The reader uses anonymous HTTP(S) GETs, checks the destination address at each connection, and follows up to four redirects. It extracts text from public HTML, plain text, Markdown and JSON, retaining the final URL and an excerpt of up to 10,000 bytes. Each download has a 3 MiB size limit and a 12-second deadline. Sites that require login, browser JavaScript or unsupported file formats can be unreadable. The autonomous search planner receives only public research history. For spoken requests the planner can also use the current utterance to formulate public search terms. Miranda can discuss her saved interests and follow-up questions from the local notebook. The Python experiment sandbox remains offline.
 
-By default, six new reading notes, finalized transcripts or camera summaries trigger a sleep phase. The local model organizes that batch into a long-term note. SQLite retains each original and its evidence links, including the public source URL for a reading. Interrupting sleep leaves the batch available for another attempt. Later conversation retrieves up to four stored memories ranked by matching words and recency. Each saved reading, follow-up question and consolidated memory survives a restart.
+By default, six new experiences make a batch eligible for sleep. After each completed batch Miranda spends at least a minute awake before reviewing another. The local model can keep a durable memory or finish the review without a note. SQLite retains the original evidence and records which inputs were reviewed. Interrupted batches remain eligible, with a retry delay that starts at four seconds and grows to a minute after repeated interruptions. Later conversation retrieves up to four stored memories ranked by matching words and recency. Each saved reading, follow-up question and consolidated memory survives a restart.
 
 To run continuously without a desktop window or capture devices, use the headless launcher. Add `--live` for the usual camera and audio devices. The worker runs for the lifetime of the process. Ctrl+C stops it. Use the same mode and database on restart to resume its notebook.
 
@@ -70,7 +74,7 @@ python -m app --headless --python-sandbox
 
 ### Set up another machine
 
-Install a CUDA build of llama.cpp with multimodal support, the GStreamer tools and plugins for V4L2, audio capture and video decoding, and ALSA’s `aplay`. Put `llama-server` on PATH or set `LLAMA_SERVER` to its full path. In this workspace `build/llama-server` points to the working CUDA build. With the 3.14 environment active, run:
+Install a CUDA build of llama.cpp with multimodal support, the GStreamer tools and plugins for V4L2, audio capture and video decoding, and PortAudio’s shared library (`libportaudio2` on Debian and Ubuntu). Put `llama-server` on PATH or set `LLAMA_SERVER` to its full path. In this workspace `build/llama-server` points to the working CUDA build. With the 3.14 environment active, run:
 
 ```sh
 python -m pip install -r requirements-audio.txt

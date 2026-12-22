@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--camera", nargs="?", const="/dev/video0", metavar="DEVICE",
                         help="Linux webcam (default for --live: /dev/video0). Use 'simulated' for calibration")
     parser.add_argument("--mic", action="store_true", help="Enable microphone transcription and model replies")
+    parser.add_argument("--mic-source", metavar="NAME", help="Enable a specific PulseAudio or PipeWire microphone source")
     parser.add_argument("--speaker", action="store_true", help="Play captions using the local Caramel-2 voice")
     parser.add_argument("--whisper", type=Path, default=BUILD/"whisper-tiny.en", help="Local faster-whisper model directory")
     parser.add_argument("--voice", default="caramel-2-female",
@@ -69,7 +70,7 @@ def main():
         parser.error("--model-port takes a port between 1 and 65535 and uses an already-loaded model")
     if bool(args.model) != bool(args.mmproj):
         parser.error("--model and --mmproj must be supplied together")
-    use_model = bool(args.live or args.headless or args.model or args.model_port or args.mic or args.python_sandbox)
+    use_model = bool(args.live or args.headless or args.model or args.model_port or args.mic or args.mic_source or args.python_sandbox)
     internet = use_model if args.internet is None else args.internet
     if args.headless and args.frames:
         parser.error("--frames applies to the desktop viewer")
@@ -100,7 +101,7 @@ def main():
                 directory = BUILD/"qwen3.8-27b"
                 port = stack.enter_context(model_server(args.llama_server, args.model or directory/"Qwen3.8-27B-UD-Q4_K_M.gguf",
                                                         args.mmproj or directory/"mmproj-F16.gguf",args.alias))
-            recognizer = Recognizer(args.whisper) if args.mic or args.live or args.probe else None
+            recognizer = Recognizer(args.whisper) if args.mic or args.mic_source or args.live or args.probe else None
             if args.probe:
                 from .probe import run
                 run(ThinkingService,port,args.alias,recognizer,voice)
@@ -123,9 +124,10 @@ def main():
                     print(f"Python sandbox unavailable: {error}", file=sys.stderr)
                     sandbox = None
             service = ThinkingService(str(args.db), source, port, args.alias, internet, args.sleep_batch,
-                                      sandbox.run if sandbox else None, sandbox.packages if sandbox else [])
+                                      sandbox.run if sandbox else None, sandbox.packages if sandbox else [],
+                                      avatar=not args.headless)
             stack.callback(service.stop)
-            audio = Audio(service, recognizer, voice)
+            audio = Audio(service, recognizer, voice, lip_sync=not args.headless, mic_source=args.mic_source)
             if args.headless:
                 run_headless(service, audio, camera, args.camera == "simulated")
             else:

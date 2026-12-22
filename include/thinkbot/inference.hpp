@@ -9,6 +9,7 @@ struct ModelResult {
     std::string code;
     std::vector<std::string> packages;
     std::string question;
+    std::string posture;
 };
 
 // Local-only planning. The caller selects which public context can shape an outbound request.
@@ -18,5 +19,5 @@ Json web_decision(int port, const std::string& alias, const std::string& instruc
 // llama.cpp's loopback chat endpoint. The generation changes on interruption.
 ModelResult infer(int port, const std::string& alias, const Context&, bool investigating, const Json& dialogue,
                   const std::string* rgb, const std::string* baseline_rgb, const std::atomic<Id>& generation,
-                  Id expected);
+                  Id expected, const std::string& posture = {});
 } // namespace thinkbot

@@ -92,6 +92,7 @@ public:
     void save_note(Time at, const std::string& kind, const std::string& note, const Json& sources,
                    const std::optional<std::string>& question = {});
     void save_experiment(Time at, const Json& experiment);
+    std::optional<Event> last_desk_document() const;
     Json last_experiment() const;
     void save_reflection(const std::string& text);
 };

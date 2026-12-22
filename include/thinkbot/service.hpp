@@ -1,5 +1,5 @@
 #pragma once
-#include "thinkbot/robot.hpp"
+#include "thinkbot/desk.hpp"
 #include "thinkbot/python.hpp"
 #include <atomic>
 #include <condition_variable>
@@ -25,6 +25,7 @@ struct ViewState {
     std::vector<PublicEvent> events;
     std::shared_ptr<const Pixels> frame;
     std::string error;
+    DeskState desk;
 };
 
 // One owner of the database and decision loop. Capture and presentation can
@@ -34,7 +35,7 @@ class ThinkingService {
     static constexpr int width = 320, height = 180;
     ThinkingService(const std::string& database, std::string source, int model_port = 0,
                     std::string model_alias = "robot", std::optional<bool> internet = std::nullopt, int sleep_batch = 6,
-                    PythonTool::Runner python_runner = {}, std::vector<std::string> python_packages = {});
+                    PythonTool::Runner python_runner = {}, std::vector<std::string> python_packages = {}, bool avatar = false);
     ~ThinkingService();
     void submit_frame(std::string rgb);
     void submit_transcript(std::string text);
@@ -62,6 +63,7 @@ class ThinkingService {
     Id frame_sequence_ = 0, event_sequence_ = 0;
     std::shared_ptr<const Pixels> incoming_, seen_;
     std::deque<PublicEvent> history_;
+    DeskState desk_;
     std::string error_;
     std::jthread worker_;
 

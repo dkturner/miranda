@@ -12,12 +12,35 @@ Time utc() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
         .count();
 }
+bool routine_camera_work(const Event& e) {
+    return e.kind == "observation" || e.kind == "idle_review";
+}
 int brightness(const std::string& rgb) {
     std::int64_t sum = 0;
     const auto* p = reinterpret_cast<const unsigned char*>(rgb.data());
     for (std::size_t i = 0; i < rgb.size(); i += 3)
         sum += 54 * p[i] + 183 * p[i + 1] + 19 * p[i + 2];
     return static_cast<int>(sum / (256 * (rgb.size() / 3)));
+}
+bool scene_changed(const Pixels& previous, const Pixels& current) {
+    const int exposure = current.brightness - previous.brightness;
+    if (std::abs(exposure) >= 48)
+        return true;  // A light switching off can matter even in a uniform view.
+
+    int samples = 0, changed = 0;
+    for (size_t i = 0; i < current.rgb.size(); i += 17 * 3) {
+        int difference = 0;
+        for (size_t channel = 0; channel < 3; ++channel) {
+            int delta = static_cast<unsigned char>(current.rgb[i + channel]) -
+                        static_cast<unsigned char>(previous.rgb[i + channel]);
+            difference += std::abs(delta - exposure);
+        }
+        if (difference >= 3 * 28)
+            ++changed;
+        ++samples;
+    }
+    // Look for local motion or colour changes after compensating for auto-exposure.
+    return changed * 20 >= samples;
 }
 Json measurement(int level) {
     return {{"feature", "mean image brightness"}, {"value", level}, {"unit", "levels (0–255)"}};
@@ -50,7 +73,7 @@ Decision scene_decision(const Context& c, bool investigating) {
 } // namespace
 ThinkingService::ThinkingService(const std::string& database, std::string source, int model_port,
                                  std::string model_alias, std::optional<bool> internet, int sleep_batch,
-                                 PythonTool::Runner python_runner, std::vector<std::string> python_packages)
+                                 PythonTool::Runner python_runner, std::vector<std::string> python_packages, bool avatar)
     : store_(database), source_(std::move(source)), model_port_(model_port), model_alias_(std::move(model_alias)),
       internet_(internet.value_or(model_port != 0)), sleep_batch_(sleep_batch), python_{std::move(python_runner), std::move(python_packages)} {
     if (sleep_batch < 2 || sleep_batch > 12 || (internet_ && !model_port))
@@ -58,6 +81,18 @@ ThinkingService::ThinkingService(const std::string& database, std::string source
     if (model_port < 0 || model_port > 65535 || model_alias_.empty())
         throw std::invalid_argument("invalid model configuration");
     store_.initialize("vision-service/v1/" + source_, utc());
+    if (avatar) {
+        desk_.posture = "stand";
+        if (auto document = store_.last_desk_document()) {
+            if (document->kind == "web_page") desk_.read(document->body);
+            else desk_.python(document->body);
+        } else {
+            auto reflection = store_.notebook_state().at("reflection").get<std::string>();
+            if (!reflection.empty()) desk_.notebook("Notebook", reflection);
+            else if (model_port_) desk_.notebook("Desk ready", "No web page or Python experiment open yet.");
+            else desk_.notebook("Offline desk", "Run the live viewer to see web pages and Python here.");
+        }
+    }
     worker_ = std::jthread([this] {
         try {
             run();
@@ -141,14 +176,14 @@ void ThinkingService::publish(Time at, std::string kind, std::string text, Id ca
 }
 ViewState ThinkingService::poll(Id after_event, Id after_frame) const {
     std::lock_guard lock(mutex_);
-    ViewState v{{}, seen_ && seen_->id > after_frame ? seen_ : nullptr, error_};
+    ViewState v{{}, seen_ && seen_->id > after_frame ? seen_ : nullptr, error_, desk_};
     for (const auto& e : history_)
         if (e.id > after_event)
             v.events.push_back(e);
     return v;
 }
 void ThinkingService::run() {
-    std::optional<int> baseline;
+    std::optional<Event> last_reported_scene;
     Time last_observation = 0, last_review = utc();
     Time next_review = utc() + 60;
     bool first_look = true;
@@ -185,16 +220,25 @@ void ThinkingService::run() {
     Time retry_at = 0;
     int retry_delay = 2;
     std::shared_ptr<const Pixels> last_sample;
-    const ResearchProgress progress = [this](const std::string& text) { publish(utc(),"network",text); };
-    Notebook notebook(store_,model_port_,model_alias_,internet_,sleep_batch_,background_generation_,clock,python_,progress);
-    Id lookup_trigger = 0;
+    const ResearchProgress progress = [this](const std::string& text) { publish(utc(), "network", text); };
+    const SearchPreview preview = [this](const std::string& query, const Json& hits, const std::atomic<Id>& token, Id expected) {
+        std::lock_guard lock(mutex_);
+        if (!desk_.posture.empty() && token.load() == expected)
+            desk_.search(query, hits);
+    };
+    Notebook notebook(store_, model_port_, model_alias_, internet_, sleep_batch_, background_generation_, clock,
+                      python_, progress, preview);
+    Id lookup_trigger = 0, lookup_generation = 0;
     std::vector<Id> lookup_sources;
     Json lookup;
     publish(clock, "attention",
-            model_port_ ? (internet_ ? "Awake. Local model and public web research enabled." : "Awake. Local model enabled. Internet off.") : "Waiting for a camera frame.");
+            model_port_ ? (internet_ ? "Awake. Local model and public web research enabled."
+                                     : "Awake. Local model enabled. Internet off.")
+                        : "Waiting for a camera frame.");
     if (python_.run)
-        publish(clock, "python", "Python sandbox ready. " + std::to_string(python_.packages.size()) +
-                " packages available for experiments.");
+        publish(clock, "python",
+                "Python sandbox ready. " + std::to_string(python_.packages.size()) +
+                    " packages available for experiments.");
     for (;;) {
         std::shared_ptr<const Pixels> incoming;
         std::deque<std::string> transcripts;
@@ -229,24 +273,12 @@ void ThinkingService::run() {
             return;
         if (incoming) {
             latest = std::move(incoming);
-            int level = latest->brightness;
-            bool changed = !baseline || std::abs(level - *baseline) >= 8;
-            if (model_port_ && last_sample && now >= last_observation + 2) {
-                int sum = 0, samples = 0;
-                for (size_t i = 0; i < latest->rgb.size(); i += 51) {
-                    for (size_t channel = 0; channel < 3; ++channel) {
-                        sum += std::abs(int(static_cast<unsigned char>(latest->rgb[i + channel])) -
-                                        int(static_cast<unsigned char>(last_sample->rgb[i + channel])));
-                    }
-                    samples += 3;
-                }
-                changed |= sum / samples >= 12;
-            }
-            if (!baseline || (now >= last_observation + 2 && changed && now >= retry_at)) {
+            const bool eligible = now >= last_observation + 2 && now >= retry_at;
+            if (!last_sample || (eligible && (model_port_ ? scene_changed(*last_sample, *latest)
+                                                          : std::abs(latest->brightness - last_sample->brightness) >= 8))) {
                 auto body = reading(latest);
-                store_.ingest("vision/" + body.at("frame_key").get<std::string>(), now, "observation", source_,
+                store_.ingest("vision/" + body.at("frame_key").get<std::string>(), latest->at, "observation", source_,
                               body);
-                baseline = level;
                 last_observation = now;
                 last_sample = latest;
                 quiet_reviews = 0;
@@ -266,13 +298,15 @@ void ThinkingService::run() {
         }
         if (model_port_) {
             auto due = store_.next_due();
-            bool available = !store_.context() && store_.pending_actions().empty() && (!due || *due > now+2);
+            auto pending = store_.context();
+            bool available = (!pending || (notebook.sleeping() && routine_camera_work(pending->trigger))) &&
+                             store_.pending_actions().empty() && (!due || *due > now+2);
             std::vector<Notebook::Update> updates;
             {
                 std::lock_guard lock(mutex_);
                 if (stopping_) return;
                 const auto before = background_generation_.load();
-                updates = notebook.tick(now, available && !listening_ && transcripts_.empty());
+                updates = notebook.tick(now, available && !listening_ && transcripts_.empty(), desk_);
                 if (background_generation == before) background_generation = background_generation_.load();
             }
             for (auto& [kind,text] : updates) publish(now,std::move(kind),std::move(text));
@@ -296,14 +330,33 @@ void ThinkingService::run() {
             if (!c)
                 break;
             const auto& e = c->trigger;
-            bool use_model = model_port_ && (e.kind == "observation" || e.kind == "camera_frame" ||
-                                             e.kind == "transcript" || e.kind == "idle_review");
+            if (notebook.sleeping() && routine_camera_work(e))
+                break;
+            if (e.kind == "transcript" && e.id == lookup_trigger && generation != lookup_generation) {
+                // A newer confirmed turn interrupted this lookup. Keep the transcript in dialogue
+                // history without issuing its web requests or speaking its obsolete answer again.
+                store_.commit(*c, Decision{});
+                continue;
+            }
+            const auto& image_event = e.kind == "idle_review" && c->previous ? *c->previous : e;
+            auto image = photo_for(image_event);
+            // SQLite retains measurements across restarts, but frame pixels live only in RAM.
+            // Drain superseded observations without describing them as the current view.
+            if (model_port_ && e.kind == "observation" && (!image || image != last_sample)) {
+                store_.commit(*c, Decision{});
+                continue;
+            }
+            const bool archived_followup = model_port_ && e.kind == "camera_frame" && !image;
+            const bool use_model = model_port_ && !archived_followup &&
+                                   (e.kind == "observation" || e.kind == "camera_frame" ||
+                                    e.kind == "transcript" || e.kind == "idle_review");
             const bool background = use_model && e.kind != "transcript";
             if (background && listening)
                 break;
             const auto& token = background ? background_generation_ : generation_;
             const Id expected = background ? background_generation : generation;
             Decision d;
+            std::string posture;
             std::string summary;
             if (use_model) {
                 if (now < retry_at)
@@ -311,38 +364,68 @@ void ThinkingService::run() {
                 const std::string* rgb = nullptr;
                 if (e.kind == "transcript" && latest && now - latest->at <= 5)
                     rgb = &latest->rgb;
-                const auto& image_event = e.kind == "idle_review" && c->previous ? *c->previous : e;
-                auto image = photo_for(image_event);
                 if (image)
                     rgb = &image->rgb;
                 auto anchor = c->work ? photo_for(c->work->anchor) : nullptr;
                 if (c->work)
                     c->work->anchor.body["model_summary"] = store_.summary(c->work->anchor.id);
-                if (c->previous)
+                if (e.kind == "observation" && last_reported_scene)
+                    c->previous = last_reported_scene;
+                else if (c->previous && e.kind != "observation")
                     c->previous->body["model_summary"] = store_.summary(c->previous->id);
                 try {
                     Json memory = Json::array();
                     if (e.kind == "transcript") {
                         memory = {{"dialogue", store_.dialogue(e.id)},
                                   {"long_term_memory", store_.memories(e.body.at("text").get<std::string>())}};
+                        auto public_history = store_.public_research_history();
+                        memory["research_notebook"] = public_history;
                         if (internet_) {
-                            if (lookup_trigger!=e.id) {
-                                lookup = research(model_port_,model_alias_,now,e.body.at("text").get<std::string>(),
-                                                  Json::array(),token,expected,progress);
-                                if (token.load()!=expected) break;
-                                lookup_trigger=e.id;
+                            if (lookup_trigger != e.id) {
+                                lookup_trigger = e.id;
+                                lookup_generation = expected;
                                 lookup_sources.clear();
+                                try {
+                                    lookup = research(model_port_, model_alias_, now,
+                                                      e.body.at("text").get<std::string>(), public_history,
+                                                      token, expected, progress, preview);
+                                } catch (const std::exception& error) {
+                                    if (token.load() != expected)
+                                        break;
+                                    lookup = {{"pages", Json::array()},
+                                              {"error", std::string("Lookup unavailable. ") + error.what()}};
+                                }
+                                if (token.load() != expected)
+                                    break;
                                 if (!lookup.is_null()) {
-                                    const auto& pages=lookup.at("pages");
-                                    lookup_sources=store_.cache_research(utc(),lookup,false);
+                                    const auto& pages = lookup.at("pages");
+                                    lookup_sources = store_.cache_research(utc(), lookup, false);
+                                    {
+                                        std::lock_guard lock(mutex_);
+                                        if (!desk_.posture.empty() && token.load() == expected) desk_.research(lookup);
+                                    }
                                     for (const auto& page : pages)
-                                        publish(utc(),"source",page.at("title").get<std::string>()+" — "+page.at("url").get<std::string>());
-                                    if (lookup.contains("error")) publish(utc(),"network",lookup.at("error").get<std::string>());
+                                        publish(utc(), "source",
+                                                page.at("title").get<std::string>() + " — " +
+                                                    page.at("url").get<std::string>());
+                                    if (lookup.contains("error"))
+                                        publish(utc(), "network", lookup.at("error").get<std::string>());
                                 }
                             }
                             if (!lookup.is_null()) {
-                                memory["web_research"]=lookup;
-                                c->web_sources=lookup_sources;
+                                auto cited = lookup;
+                                for (auto& page : cited.at("pages")) {
+                                    page.erase("links");
+                                    auto& excerpt = page.at("excerpt").get_ref<std::string&>();
+                                    size_t limit = 4000;
+                                    if (excerpt.size() > limit) {
+                                        while ((static_cast<unsigned char>(excerpt[limit]) & 0xc0) == 0x80)
+                                            --limit;
+                                        excerpt.resize(limit);
+                                    }
+                                }
+                                memory["web_research"] = std::move(cited);
+                                c->web_sources = lookup_sources;
                             }
                         }
                         auto experiment = store_.last_experiment();
@@ -355,7 +438,8 @@ void ThinkingService::run() {
                         memory = {{"dialogue", store_.dialogue(e.id)},
                                   {"investigations", store_.recent_investigations()}, {"long_term_memory",store_.memories()}};
                     auto result = infer(model_port_, model_alias_, *c, store_.investigating(), memory, rgb,
-                                        anchor ? &anchor->rgb : nullptr, token, expected);
+                                        anchor ? &anchor->rgb : nullptr, token, expected, desk_.posture);
+                    posture = std::move(result.posture);
                     d = std::move(result.decision);
                     summary = std::move(result.summary);
                 } catch (const std::exception& ex) {
@@ -368,6 +452,10 @@ void ThinkingService::run() {
                 }
                 retry_at = 0;
                 retry_delay = 2;
+            } else if (archived_followup) {
+                auto outcome = "Recorded follow-up brightness was " + e.body.at("value").dump() +
+                               " / 255. The follow-up image was not retained.";
+                d = Revise{c->work->belief + " The visual comparison is inconclusive.", outcome};
             } else {
                 d = scene_decision(*c, store_.investigating());
             }
@@ -381,7 +469,11 @@ void ThinkingService::run() {
                     store_.advance(now);
                     c->now = now;
                 }
+                if (e.kind == "observation" && last_reported_scene &&
+                    last_reported_scene->body.at("model_summary") == summary)
+                    summary.clear();
                 store_.commit(*c, d, summary);
+                desk_.command(posture);
                 if (std::holds_alternative<Speak>(d) || std::holds_alternative<Revise>(d))
                     speech_generation = generation;
             }
@@ -394,10 +486,11 @@ void ThinkingService::run() {
             }
             if (use_model && e.kind == "transcript" && std::holds_alternative<std::monostate>(d))
                 publish(now, "decision", "Chose not to reply to this transcript.");
-            if (e.kind == "observation")
-                publish(now, "observation",
-                        summary.empty() ? "Mean frame brightness is " + e.body.at("value").dump() + " / 255."
-                                        : summary);
+            if (e.kind == "observation" && !summary.empty()) {
+                last_reported_scene = e;
+                last_reported_scene->body["model_summary"] = summary;
+                publish(e.at, "observation", summary);
+            }
             if (auto investigation = std::get_if<Investigate>(&d)) {
                 const auto& anchor = e.kind == "idle_review" ? *c->previous : e;
                 baseline_photo = {anchor.body.value("frame_key", std::string{}), photo_for(anchor)};
@@ -423,10 +516,6 @@ void ThinkingService::run() {
         if (!model_port_ && now >= last_review + 12) {
             if (!latest || now - latest->at > 5)
                 publish(now, "attention", "Waiting for a current frame.");
-            else if (!store_.investigating())
-                publish(now, "review",
-                        "Monitoring the view. Current brightness is " + std::to_string(latest->brightness) +
-                            " / 255.");
             last_review = now;
         }
     }

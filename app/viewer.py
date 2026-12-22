@@ -5,12 +5,14 @@ from pathlib import Path
 from hotfish import direct, pyscene
 
 from .camera import Capture
+from .monitor import Monitor
 from .overlay import Overlay
+from .posture import ChairMotion, DESK
+from .visemes import Face
 
 MIRANDA = Path(__file__).resolve().parent / "assets" / "miranda.blend"
 
-# A transparent overlay rendered after Hotfish's scene color transform. One GPU
-# storage region per in-flight frame lets capture update without racing a draw.
+# Blit a PIL surface to a render pass. Each in-flight frame owns its upload region.
 VERTEX = """#version 450
 layout(location=0) out vec2 uv;
 void main() {
@@ -36,9 +38,11 @@ void main() {
 
 
 class Surface:
-    def __init__(self, window, subpass):
+    def __init__(self, window, subpass, fixed_size=None):
+        self.fixed_size = fixed_size
+        w, h = fixed_size or (1600, 1000)
         descriptors = window.add_descriptor_set()
-        self.binding = descriptors.add_per_frame_data(1600*1000*4)
+        self.binding = descriptors.add_per_frame_data(w*h*4)
         self.descriptors = descriptors.create()
         builder = window.add_pipeline()
         builder.vertex_shader(VERTEX)
@@ -53,19 +57,24 @@ class Surface:
         self.cache_key = None
         self.uploaded = {}
 
-    def draw(self, frame, overlay):
-        size = frame.framebuffer_size()
-        if not size.width or not size.height:
-            return
+    @staticmethod
+    def canvas_size(size):
         scale = min(1600/size.width, 1000/size.height, 1)
         width, height = max(1, round(scale*size.width)), max(1, round(scale*size.height))
         # Keep layout readable in a small window by scaling the logical canvas.
         if width < 720 or height < 420:
             scale = min(1600/width, 1000/height, max(720/width, 420/height))
             width, height = max(720, round(scale*width)), max(420, round(scale*height))
-        key = (width, height, overlay.version)
+        return width, height
+
+    def draw(self, frame, content):
+        size = frame.framebuffer_size()
+        if not size.width or not size.height:
+            return
+        width, height = self.fixed_size or self.canvas_size(size)
+        key = (width, height, content.version)
         if key != self.cache_key:
-            self.data = overlay.paint(width, height)
+            self.data = content.paint(width, height)
             self.cache_key = key
         slot = frame.frame_slot()
         if self.uploaded.get(slot) != key:
@@ -81,7 +90,17 @@ def run(service, device, frame_limit, audio):
     window = direct.Window(title="Thinkbot · Miranda", width=1180, height=720)
     try:
         scene = pyscene.Scene()
-        avatar = scene.load_blender(MIRANDA)
+        avatar = scene.load_blender(MIRANDA, morph_mode=pyscene.MorphMode.RETAIN)
+        station = scene.load_blender(MIRANDA.with_name("desktop.blend"))
+        monitor = Monitor()
+        image = window.allocate_image(*monitor.size)
+        screen_pass = window.add_render_pass(image)
+        screen = Surface(window, screen_pass.add_subpass(), monitor.size)
+        shader = pyscene.ShaderGraph()
+        shader.fragment(shader.texture("document"))
+        material = scene.add_technique(shader).create_material()
+        material.bind_texture("document", image)
+        station["Monitor_Screen"].set(material)
         lights = scene.add_parallel()
         lights.add(scene.add_light("Key", direction=(-0.45, 1, -0.55),
                                    color=(1, 0.91, 0.82), intensity=3.1))
@@ -90,13 +109,19 @@ def run(service, device, frame_limit, audio):
         builder = scene.add_renderer()
         light_id = builder.add_drawable(lights)
         avatar_id = builder.add_drawable(avatar)
+        desk_id = builder.add_drawable(station["Desk"])
+        chair_id = builder.add_drawable(station["Chair"])
         render_pass = window.add_render_pass()
         graph = builder.create(window, render_pass)
         render_pass.get_subpass(0).clear_color((0.035, 0.057, 0.062, 1))
         surface = Surface(window, render_pass.get_subpass(render_pass.subpass_count()-1))
         model, lighting = graph.drawable(avatar_id), graph.drawable(light_id)
         rigs = [graph.rig(avatar_id, i) for i in range(graph.rig_count(avatar_id))]
-        graph.camera((0.36, -2.10, 1.73), (0.36, 0, 1.58))
+        face = Face(graph, avatar_id)
+        motion = ChairMotion(rigs)
+        desk, chair = graph.drawable(desk_id), graph.drawable(chair_id)
+        graph.camera((.27, -3.16, 1.55), (.27, -.4, .82))
+        last_tick = time.monotonic()
         overlay = Overlay("Camera" if device else "Simulated camera")
         count = 0
         with Capture(service, device) as capture, audio:
@@ -112,11 +137,22 @@ def run(service, device, frame_limit, audio):
                     if time.time()-at < 10:
                         audio.say(caption_id,text)
                 overlay.update(packet, capture.error)
+                avatar_matrix, chair_matrix = motion.update(packet["posture"], started-last_tick)
+                last_tick = started
+                monitor.update(packet["display"], started)
                 with direct.DrawScope(window) as frame:
+                    # Miranda's skinned face applies retained morphs in rig.record.
+                    face.apply(audio.mouth_weights())
                     for rig in rigs:
                         rig.record(frame)
+                    screen.draw(frame, monitor)
+                    size = frame.framebuffer_size()
+                    panel = min(370, max(235, size.width*.32))
+                    graph.prepare_projection(frame, (-panel/max(size.width, 1), 0))
                     lighting.draw(frame)
-                    model.draw(frame)
+                    desk.draw(frame, DESK.T.tolist())
+                    chair.draw(frame, chair_matrix)
+                    model.draw(frame, avatar_matrix)
                     surface.draw(frame, overlay)
                 count += 1
                 time.sleep(max(0, 1/30-(time.monotonic()-started)))

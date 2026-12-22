@@ -12,12 +12,16 @@ import threading
 import time
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
 
 sys.path.insert(0,sys.argv.pop(1))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image
 from _thinkbot import ThinkingService
-from app.audio import Utterance, BLOCK, END_SILENCE
+from app.audio import Audio, Utterance, BLOCK, END_SILENCE
 
 
 @contextmanager
@@ -60,6 +64,83 @@ def wait_event(service,kind):
                 return event[3]
         time.sleep(.02)
     raise AssertionError(f"no {kind} event: {service.poll()['events']}")
+
+
+class LipSyncTest(unittest.TestCase):
+    def test_device_latency_gaps_and_mute(self):
+        from app.playback import Playback
+
+        player = Playback(None, 16000)
+        source = bytes([1, 2])*player.block
+        out = bytearray(len(source))
+        track = np.eye(15, dtype=np.float32)
+        player.queue.append((memoryview(source), track))
+        timing = SimpleNamespace(outputBufferDacTime=1.1, currentTime=1.0)
+        with patch("app.playback.time.monotonic") as clock:
+            clock.return_value = 100.
+            player.render(out, player.block, timing, None)
+            self.assertEqual(out, source)
+            self.assertIsNone(player.weights())  # The speaker has not reached this buffer.
+            clock.return_value = 100.02
+            player.render(out, player.block, timing, None)
+            self.assertFalse(any(out))
+            clock.return_value = 100.105
+            np.testing.assert_allclose(player.weights(), .5*(track[0]+track[1]), atol=1e-5)
+            clock.return_value = 100.13
+            self.assertIsNone(player.weights())
+            player.queue.append((memoryview(source), track))
+            player.render(out, player.block, timing, None)
+            clock.return_value = 100.235
+            self.assertIsNotNone(player.weights())
+            player.cancelled.set()
+            self.assertIsNone(player.weights())
+
+    def test_last_partial_buffer_drains_without_a_host_callback(self):
+        from app.playback import Playback
+
+        player = Playback(None, 48000)
+        stopped = []
+        player.stream = SimpleNamespace(active=True, stop=lambda **_: stopped.append(True))
+        player.finished_input = True
+        pcm = bytes([3, 4])*100
+        track = np.ones((1, 15), np.float32)
+        player.queue.append((memoryview(pcm), track))
+        timing = SimpleNamespace(outputBufferDacTime=0., currentTime=0.)
+        out = bytearray(player.block*2)
+        player.render(out, player.block, timing, None)
+        self.assertEqual(out[:len(pcm)], pcm)
+        self.assertFalse(any(out[len(pcm):]))
+        self.assertTrue(player.tail_written.is_set())
+        player.finish()
+        self.assertEqual(stopped, [True])
+        self.assertIsNone(player.weights())
+
+    def test_morph_blend_preserves_other_shapes_and_restores_rest(self):
+        from app.visemes import Face, NAMES, blend_track
+
+        class Morph:
+            names = ["Smile", "vis_PP", "vis_I"]
+            def __init__(self):
+                self._weights = [.4, .1, 0.]
+            @property
+            def weights(self):
+                return self._weights.copy()
+            @weights.setter
+            def weights(self, value):
+                self._weights = value
+
+        shapes = [Morph(), Morph()]
+        graph = SimpleNamespace(morph_count=lambda _: len(shapes), morph=lambda _, i: shapes[i])
+        face = Face(graph, 3)
+        track = blend_track([("P", 0, 8), ("IY", 8, 15)], 20)
+        np.testing.assert_allclose(track.sum(1), 1, atol=1e-6)
+        self.assertGreater(track[7, NAMES.index("vis_I")], 0)
+        face.apply(track[7])
+        for shape in shapes:
+            np.testing.assert_allclose(shape.weights, [.4, track[7, NAMES.index("vis_PP")],
+                                                      track[7, NAMES.index("vis_I")]])
+        face.apply(None)
+        self.assertTrue(all(shape.weights == [.4, .1, 0.] for shape in shapes))
 
 
 class LiveTest(unittest.TestCase):
@@ -108,8 +189,71 @@ class LiveTest(unittest.TestCase):
             try:
                 service.submit_transcript("Please read http://127.0.0.1/")
                 self.assertIn("could not open",wait_event(service,"speech"))
-                self.assertEqual(set(decisions[0]),{"date_unix","current_utterance"})
+                self.assertEqual(set(decisions[0]),{"date_unix","current_utterance","public_research_history"})
             finally:
+                service.stop()
+
+    def test_new_turn_supersedes_inflight_web_lookup(self):
+        started, release = threading.Event(), threading.Event()
+        planned=[]
+        def answer(request):
+            payload=request["messages"][1]["content"]
+            if isinstance(payload,str):
+                utterance=json.loads(payload).get("current_utterance")
+                planned.append(utterance)
+                if utterance=="Look up the tide.":
+                    started.set()
+                    release.wait(4)
+                return 200, {"action":"skip","target":""}
+            return 200, {"speech":"Hello."}
+        with endpoint(answer) as port:
+            service=ThinkingService("", "test", port)
+            try:
+                service.submit_transcript("Look up the tide.")
+                self.assertTrue(started.wait(3))
+                service.submit_transcript("Say hello instead.")
+                release.set()
+                self.assertEqual(wait_event(service,"speech"),"Hello.")
+                self.assertEqual(planned,["Look up the tide.","Say hello instead."])
+            finally:
+                release.set()
+                service.stop()
+
+    def test_avatar_commands_and_monitor_follow_model_work(self):
+        program = "for i in range(2):\n    print(i)"
+        running, finish = threading.Event(), threading.Event()
+
+        def answer(request):
+            state = json.loads(request["messages"][1]["content"][0]["text"])
+            event = state["event"]
+            if event["kind"] == "transcript":
+                self.assertEqual(state["avatar_posture_target"], "sit")
+                return 200, {"speech": "Coming back.", "posture": "stand"}
+            if "python_packages" in event["body"]:
+                self.assertEqual(state["avatar_posture_target"], "stand")
+                return 200, {"summary": "Count two steps.", "code": program, "packages": [], "posture": "sit"}
+            return 200, {"summary": "Two steps.", "posture": "keep"}
+
+        def runner(code, packages, cancel):
+            running.set()
+            finish.wait(5)
+            return 0, "0\n1"
+
+        with endpoint(answer) as port:
+            service = ThinkingService("", "test", port, internet=False, python_runner=runner, avatar=True)
+            try:
+                self.assertTrue(running.wait(5))
+                doc = service.poll()
+                self.assertEqual(doc["posture"], "sit")
+                self.assertEqual(doc["display"], ("python", "Count two steps.", [["Python", "", program]]))
+                finish.set()
+                wait_event(service, "python_result")
+                self.assertEqual(service.poll()["display"][2][-1], ["Output (exit 0)", "", "0\n1"])
+                service.submit_transcript("Stand up please.")
+                wait_event(service, "speech")
+                self.assertEqual(service.poll()["posture"], "stand")
+            finally:
+                finish.set()
                 service.stop()
 
     def test_optional_python_experiment(self):
@@ -172,7 +316,7 @@ class LiveTest(unittest.TestCase):
             received.append(state)
             if event["kind"] == "reading":
                 page = event["body"]["evidence"][0]["body"]
-                return 200, {"summary": f"Read {page['title']}."}
+                return 200, {"summary": f"Read {page['title']}.", "posture":"sit"}
             if event["kind"] == "sleep":
                 if not sleeping.is_set():
                     sleeping.set()
@@ -182,7 +326,7 @@ class LiveTest(unittest.TestCase):
                     return 200, {"summary": "The listener asked about attention and memory."}
                 return 200, {"summary": "Two sourced observations about ice."}
             if event["kind"] == "transcript":
-                return 200, {"speech": "I hear you."}
+                return 200, {"speech": "I hear you.", **({"posture":"keep"} if "avatar_posture_target" in state else {})}
             return 200, {"summary": "What would help resolve this question?"}
 
         with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
@@ -196,9 +340,12 @@ class LiveTest(unittest.TestCase):
                     conn.execute("INSERT INTO events(key,at,kind,source,body,handled) "
                                  "VALUES(?,0,'web_page','fixture',?,1)", (title,json.dumps(page)))
 
-            service = ThinkingService(db, "test", port, internet=False, sleep_batch=2)
+            service = ThinkingService(db, "test", port, internet=False, sleep_batch=2, avatar=True)
             try:
                 self.assertTrue(sleeping.wait(8))
+                kind, title, sections = service.poll()["display"]
+                self.assertEqual((kind, title), ("web", "Ice B"))
+                self.assertEqual(sections, [["Ice B", "https://example.org/B", page["excerpt"]]])
                 service.submit_transcript("Are you listening?")
                 release.set()
                 self.assertEqual(wait_event(service,"speech"), "I hear you.")
@@ -235,6 +382,94 @@ class LiveTest(unittest.TestCase):
             finally:
                 service.stop()
 
+    def test_camera_during_sleep_and_awake_work_with_a_memory_backlog(self):
+        sleeping, release = threading.Event(), threading.Event()
+        requests = []
+        def answer(request):
+            state = json.loads(request["messages"][1]["content"][0]["text"])
+            kind = state["event"]["kind"]
+            requests.append(state)
+            if kind == "sleep":
+                sleeping.set()
+                release.wait(6)
+                return 200, {"summary": ""}
+            if kind == "idle_review":
+                return 200, {"action":"wait", "text":"", "check":"", "after_s":0}
+            return 200, {"summary": "A desk." if kind == "observation" else "What is worth exploring?"}
+
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            db = str(Path(directory)/"backlog.sqlite")
+            ThinkingService(db, "test").stop()
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for i in range(6):
+                    conn.execute("INSERT INTO events(key,at,kind,source,body,handled) "
+                                 """VALUES(?,0,'model_summary','local.model','{"text":"A desk.","evidence_id":9}',1)""",
+                                 (f"summary/{i}",))
+            service = ThinkingService(db, "test", port, internet=False, sleep_batch=2)
+            try:
+                self.assertTrue(sleeping.wait(8))
+                service.submit_frame(bytes(320*180*3))
+                # Wait until the executive has ingested the frame while inference is pending.
+                with closing(sqlite3.connect(db)) as conn:
+                    deadline = time.monotonic()+3
+                    while not conn.execute("SELECT 1 FROM events WHERE kind='observation'").fetchone():
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+                release.set()
+                self.assertIn("Nothing new", wait_event(service, "wake"))
+                wait_event(service, "observation")
+                wait_event(service, "reflection")
+                sleeps = [s for s in requests if s["event"]["kind"] == "sleep"]
+                self.assertEqual(len(sleeps), 1)
+                self.assertNotIn("image_attached", sleeps[0])
+                self.assertNotIn("long_term_memory", sleeps[0]["event"]["body"])
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("SELECT count(*) FROM memory_links").fetchone()[0], 2)
+                    self.assertFalse(conn.execute("SELECT 1 FROM events WHERE kind='long_term_memory'").fetchone())
+            finally:
+                release.set()
+                service.stop()
+
+    def test_speech_during_synthesis_and_transcription(self):
+        synthesizing, decoding = threading.Event(), threading.Event()
+        release_voice, release_decoder = threading.Event(), threading.Event()
+        recognized = []
+        def samples(phrase, cancelled):
+            synthesizing.set()
+            release_voice.wait(5)
+            if not cancelled():
+                raise AssertionError("Obsolete reply reached playback")
+            return []
+        def recognize(pcm):
+            decoding.set()
+            release_decoder.wait(5)
+            return "heard"
+        speech = Audio(SimpleNamespace(listening=lambda _: None, device_status=lambda _: None,
+                                       submit_transcript=recognized.append, playback_result=lambda *_: None),
+                       SimpleNamespace(text=recognize), SimpleNamespace(rate=16000, samples=samples))
+        speech.detector = SimpleNamespace(voiced=lambda block, _: any(block), reset=lambda: None)
+        speech.device = SimpleNamespace(PortAudioError=OSError)
+        gate = Utterance()
+        def utterance():
+            for block in [bytes([1])*2*BLOCK]*6 + [bytes(2*BLOCK)]*END_SILENCE:
+                speech.feed_microphone(gate, block)
+        try:
+            speech.start(speech.play)
+            speech.start(speech.transcribe)
+            speech.say(1, "Hello.")
+            self.assertTrue(synthesizing.wait(2))
+            utterance()
+            self.assertTrue(decoding.wait(2))
+            utterance()
+            release_decoder.set()
+            with speech.cv:
+                self.assertTrue(speech.cv.wait_for(lambda: len(recognized) == 2, timeout=2))
+                self.assertTrue(speech.output.cancelled.is_set())
+        finally:
+            release_decoder.set()
+            release_voice.set()
+            speech.__exit__()
+
     def test_microphone_segments(self):
         gate=Utterance()
         silence=bytes(2*BLOCK)
@@ -246,6 +481,106 @@ class LiveTest(unittest.TestCase):
         for _ in range(END_SILENCE-1):
             self.assertEqual(gate.feed(silence,False),(False,None))
         self.assertEqual(gate.feed(silence,False),(False,silence+sound*13+silence*END_SILENCE))
+
+    def test_camera_exposure_silence_and_repeat_reports(self):
+        first, changed = "A cup is on the desk.", "A hand picks up the cup."
+        replies = iter((first, "", first, changed))
+        looks = []
+
+        def answer(request):
+            state = json.loads(request["messages"][1]["content"][0]["text"])
+            kind = state["event"]["kind"]
+            if kind == "idle_review":
+                return 200, {"action": "wait", "text": "", "check": "", "after_s": 0}
+            if kind != "observation":
+                return 200, {"summary": "Considering the desk."}
+            looks.append(state)
+            result = {"summary": next(replies)}
+            if "hypothesis" in request["response_format"]["json_schema"]["schema"]["required"]:
+                result.update(hypothesis="", task="", after_s=0)
+            return 200, result
+
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            db = str(Path(directory)/"exposure.sqlite")
+            service = ThinkingService(db, "camera", port, internet=False)
+            try:
+                frame = np.full((180, 320, 3), 80, dtype=np.uint8)
+                service.submit_frame(frame.tobytes())
+                self.assertEqual(wait_event(service, "observation"), first)
+                time.sleep(2.1)
+                frame += 16
+                service.submit_frame(frame.tobytes())
+                with closing(sqlite3.connect(db)) as conn:
+                    # Allow a full worker tick before applying local changes.
+                    time.sleep(.4)
+                    self.assertEqual(conn.execute("SELECT count(*) FROM events WHERE kind='observation'").fetchone(), (1,))
+                    for count, color in enumerate(((200, 0, 0), (0, 200, 0), (0, 0, 200)), 2):
+                        frame[:, :48] = color
+                        service.submit_frame(frame.tobytes())
+                        deadline = time.monotonic()+4
+                        while time.monotonic() < deadline:
+                            handled, = conn.execute("SELECT count(*) FROM events WHERE kind='observation' AND handled=1").fetchone()
+                            if handled == count:
+                                break
+                            time.sleep(.02)
+                        self.assertEqual(handled, count)
+                        if count < 4:
+                            time.sleep(2.1)
+                    notes = conn.execute("SELECT json_extract(body,'$.text') FROM events WHERE kind='model_summary' ORDER BY id").fetchall()
+                self.assertEqual(notes, [(first,), (changed,)])
+                self.assertEqual([e[3] for e in service.poll()["events"] if e[2] == "observation"], [first, changed])
+                self.assertEqual(len(looks), 4)
+                for state in looks:
+                    self.assertTrue(state["image_attached"])
+                    self.assertNotIn("value", state["event"]["body"])
+                self.assertEqual(looks[-1]["previous_measurement"]["body"], {"model_summary": first})
+            finally:
+                service.stop()
+
+    def test_restart_drains_measurements_without_replaying_them_as_live_images(self):
+        observations = []
+        def answer(request):
+            parts = request["messages"][1]["content"]
+            state = json.loads(parts[0]["text"])
+            if state["event"]["kind"] == "idle_review":
+                return 200, {"action": "wait", "text": "", "check": "", "after_s": 0}
+            if state["event"]["kind"] == "observation":
+                observations.append((state, parts[1:]))
+                return 200, {"summary": "A green frame.", "hypothesis": "", "task": "", "after_s": 0}
+            return 200, {"summary": "Waiting for a new observation."}
+
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            db = str(Path(directory)/"camera.sqlite")
+            service = ThinkingService(db, "/dev/video0", port, internet=False)
+            try:
+                service.listening(True)
+                service.submit_frame(bytes((255, 0, 0))*(320*180))
+                with closing(sqlite3.connect(db)) as conn:
+                    deadline = time.monotonic()+3
+                    while time.monotonic() < deadline:
+                        old = conn.execute("SELECT id FROM events WHERE kind='observation' AND handled=0").fetchone()
+                        if old:
+                            break
+                        time.sleep(.02)
+                    self.assertTrue(old)
+            finally:
+                service.stop()
+
+            service = ThinkingService(db, "/dev/video0", port, internet=False)
+            try:
+                service.submit_frame(bytes((0, 255, 0))*(320*180))
+                self.assertEqual(wait_event(service, "observation"), "A green frame.")
+                self.assertEqual(len(observations), 1)
+                state, images = observations[0]
+                self.assertNotEqual(old[0], state["event"]["id"])
+                self.assertTrue(state["image_attached"])
+                png = base64.b64decode(images[0]["image_url"]["url"].split(",")[1])
+                self.assertEqual(Image.open(io.BytesIO(png)).getpixel((0, 0)), (0, 255, 0))
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("SELECT handled FROM events WHERE id=?", old).fetchone(), (1,))
+                    self.assertIsNone(conn.execute("SELECT id FROM events WHERE key=?", (f"model/{old[0]}",)).fetchone())
+            finally:
+                service.stop()
 
     def test_visual_transcript_and_retry(self):
         requests=[]
@@ -270,6 +605,45 @@ class LiveTest(unittest.TestCase):
                 self.assertEqual(json.loads(parts[0]["text"])["event"]["body"]["text"],"What colour?")
                 png=base64.b64decode(parts[1]["image_url"]["url"].split(",")[1])
                 self.assertEqual(Image.open(io.BytesIO(png)).getpixel((0,0)),(255,0,0))
+            finally:
+                service.stop()
+
+    def test_recovered_camera_check_closes_with_its_recorded_measurement(self):
+        calls = []
+        def answer(request):
+            state = json.loads(request["messages"][1]["content"][0]["text"])
+            kind = state["event"]["kind"]
+            calls.append(kind)
+            if kind == "idle_review":
+                return 200, {"action": "investigate", "text": "The view may brighten.",
+                             "check": "Compare the light.", "after_s": 2}
+            return 200, {"summary": "A grey frame."}
+
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            db = str(Path(directory)/"check.sqlite")
+            service = ThinkingService(db, "camera", port, internet=False)
+            pixels = bytes([100])*(320*180*3)
+            try:
+                service.submit_frame(pixels)
+                wait_event(service, "plan")
+                service.listening(True)
+                with closing(sqlite3.connect(db)) as conn:
+                    deadline = time.monotonic()+8
+                    while time.monotonic() < deadline:
+                        service.submit_frame(pixels)
+                        if conn.execute("SELECT 1 FROM events WHERE kind='camera_frame' AND handled=0").fetchone():
+                            break
+                        time.sleep(.05)
+                    else:
+                        self.fail("No pending follow-up captured")
+            finally:
+                service.stop()
+
+            service = ThinkingService(db, "camera", port, internet=False)
+            try:
+                self.assertIn("100 / 255", wait_event(service, "result"))
+                self.assertNotIn("camera_frame", calls)
+                self.assertFalse(service.poll()["playback"])
             finally:
                 service.stop()
 

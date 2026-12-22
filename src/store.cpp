@@ -330,54 +330,71 @@ Json Store::memories(const std::string& cue) const {
             std::find(terms.begin(),terms.end(),word) == terms.end())
             terms[count++] = std::move(word);
     }
-    return Query(db_, "WITH terms(word) AS (VALUES (?),(?),(?),(?),(?),(?)) "
-                      "SELECT id,kind,body FROM events e WHERE kind='long_term_memory' ORDER BY "
-                      "(SELECT count(*) FROM terms WHERE word<>'' AND instr(lower(e.body),word)>0) DESC,id DESC LIMIT 4",
-                 terms[0],terms[1],terms[2],terms[3],terms[4],terms[5]).rows();
+    return Query(db_,
+                 "WITH terms(word) AS (VALUES (?),(?),(?),(?),(?),(?)) "
+                 "SELECT id,kind,body FROM events e WHERE kind='long_term_memory' ORDER BY "
+                 "(SELECT count(*) FROM terms WHERE word<>'' AND instr(lower(e.body),word)>0) DESC,id DESC "
+                 "LIMIT 4",
+                 terms[0], terms[1], terms[2], terms[3], terms[4], terms[5])
+        .rows();
 }
 Json Store::public_research_history() const {
-    auto rows=Query(db_, "SELECT e.body, n.body AS note FROM events e LEFT JOIN memory_links l "
-                         "ON l.input=e.id AND l.stage='reading_note' LEFT JOIN events n ON n.id=l.output "
-                         "WHERE e.kind='web_page' ORDER BY e.id DESC LIMIT 4").rows();
-    Json history=Json::array();
+    auto rows = Query(db_, "SELECT e.body, n.body AS note FROM events e LEFT JOIN memory_links l "
+                           "ON l.input=e.id AND l.stage='reading_note' LEFT JOIN events n ON n.id=l.output "
+                           "WHERE e.kind='web_page' ORDER BY e.id DESC LIMIT 4")
+                    .rows();
+    Json history = Json::array();
     for (auto& row : rows) {
-        auto& page=row.at("body");
+        auto& page = row.at("body");
         page.erase("excerpt");
         if (row.at("note").is_string()) {
-            auto note=Json::parse(row.at("note").get<std::string>());
+            auto note = Json::parse(row.at("note").get<std::string>());
             // Only new reading notes generated solely from public page material can shape searches.
             if (note.contains("question")) {
-                page["reading_note"]=note.at("text");
-                page["follow_up_question"]=note.at("question");
+                page["reading_note"] = note.at("text");
+                page["follow_up_question"] = note.at("question");
             }
         }
-        if (page.contains("links") && page["links"].size()>4)
-            page["links"].erase(page["links"].begin()+4,page["links"].end());
+        if (page.contains("links") && page["links"].size() > 4)
+            page["links"].erase(page["links"].begin() + 4, page["links"].end());
         history.push_back(std::move(page));
     }
-    return {{"sources",history},{"recent_interests",Query(db_, "SELECT body FROM events WHERE kind='research_interest' "
-                                                      "ORDER BY id DESC LIMIT 6").rows()}};
+    return {{"sources", history},
+            {"recent_interests", Query(db_, "SELECT body FROM events WHERE kind='research_interest' "
+                                            "ORDER BY id DESC LIMIT 6")
+                                     .rows()}};
 }
 std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonomous) {
-    const auto& pages=outcome.at("pages");
+    const auto& pages = outcome.at("pages");
     std::vector<Id> ids;
     Transaction tx(db_);
     for (const auto& page : pages) {
-        const auto url=page.at("url").get<std::string>();
-        Query old(db_, "SELECT body,id FROM events WHERE kind='web_page' AND (feature=? OR key=?) ORDER BY id DESC LIMIT 1",url,url);
-        if (old.next() && Json::parse(old.str(0)).at("excerpt")==page.at("excerpt")) {
+        const auto url = page.at("url").get<std::string>();
+        Query old(db_,
+                  "SELECT body,id FROM events WHERE kind='web_page' AND (feature=? OR key=?) ORDER BY id DESC "
+                  "LIMIT 1",
+                  url, url);
+        if (old.next() && Json::parse(old.str(0)).at("excerpt") == page.at("excerpt")) {
             ids.push_back(old.number(1));
             continue;
         }
-        Query(db_, "INSERT INTO events(key,at,kind,source,feature,body,handled) VALUES('web/'||hex(randomblob(16)),?,"
-                   "'web_page',?,?,?,1)",at,url,url,page.dump()).next();
+        Query(
+            db_,
+            "INSERT INTO events(key,at,kind,source,feature,body,handled) VALUES('web/'||hex(randomblob(16)),?,"
+            "'web_page',?,?,?,1)",
+            at, url, url, page.dump())
+            .next();
         ids.push_back(sqlite3_last_insert_rowid(db_));
     }
     if (autonomous) {
-        Json interest={{"action",outcome.at("action")},{"target",outcome.at("target")},{"sources",ids}};
-        if (outcome.contains("error")) interest["error"]=outcome.at("error");
-        Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES('interest/'||hex(randomblob(16)),?,"
-                   "'research_interest','local.model',?,1)",at,interest.dump()).next();
+        Json interest = {{"action", outcome.at("action")}, {"target", outcome.at("target")}, {"sources", ids}};
+        if (outcome.contains("error"))
+            interest["error"] = outcome.at("error");
+        Query(db_,
+              "INSERT INTO events(key,at,kind,source,body,handled) VALUES('interest/'||hex(randomblob(16)),?,"
+              "'research_interest','local.model',?,1)",
+              at, interest.dump())
+            .next();
         Query(db_, "UPDATE notebook_state SET fetched_at=?", at).next();
     }
     tx.commit();
@@ -385,18 +402,22 @@ std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonom
 }
 void Store::save_note(Time at, const std::string& kind, const std::string& note, const Json& sources,
                       const std::optional<std::string>& question) {
-    bounded(note);
+    const bool skipped = kind == "long_term_memory" && note.empty();
+    if (!skipped) bounded(note);
     require(!sources.empty(), "missing note evidence");
     Transaction tx(db_);
-    Json body = {{"text",note}};
+    Json body = {{"text", note}};
     if (kind == "reading_note") {
         const auto& page = sources.at(0).at("body");
         body["url"] = page.at("url");
         body["title"] = page.at("title");
-        if (question) body["question"]=*question;
+        if (question)
+            body["question"] = *question;
     }
     Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES(?,?,?,'local.model',?,1)",
-          kind + "/" + std::to_string(sources.at(0).at("id").get<Id>()), at, kind, body.dump()).next();
+          kind + "/" + std::to_string(sources.at(0).at("id").get<Id>()), at,
+          skipped ? "memory_review" : kind, body.dump())
+        .next();
     const Id output = sqlite3_last_insert_rowid(db_);
     for (const auto& input : sources)
         Query(db_, "INSERT INTO memory_links(input,stage,output) VALUES(?,?,?)",input.at("id").get<Id>(),kind,output).next();
@@ -405,6 +426,12 @@ void Store::save_note(Time at, const std::string& kind, const std::string& note,
 void Store::save_experiment(Time at, const Json& experiment) {
     Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES('python/'||hex(randomblob(16)),?,"
                "'python_result','python.sandbox',?,1)",at,experiment.dump()).next();
+}
+std::optional<Event> Store::last_desk_document() const {
+    Query q(db_, "SELECT id,at,kind,source,body,intention FROM events "
+                 "WHERE kind IN ('web_page','python_result') ORDER BY id DESC LIMIT 1");
+    if (q.next()) return q.event();
+    return {};
 }
 Json Store::last_experiment() const {
     Query query(db_, "SELECT body FROM events WHERE kind='python_result' ORDER BY id DESC LIMIT 1");

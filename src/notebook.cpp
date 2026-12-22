@@ -5,13 +5,14 @@
 
 namespace thinkbot {
 Notebook::Notebook(Store& store, int port, std::string alias, bool internet, int batch_size,
-                   std::atomic<Id>& generation, Time start, const PythonTool& python, ResearchProgress progress)
+                   std::atomic<Id>& generation, Time start, const PythonTool& python, ResearchProgress progress,
+                   SearchPreview preview)
     : store_(store), python_(python), port_(port), batch_size_(batch_size), alias_(std::move(alias)),
-      internet_(internet), generation_(generation), progress_(std::move(progress)), next_work_(start + 2) {}
+      internet_(internet), generation_(generation), progress_(std::move(progress)), preview_(std::move(preview)), next_work_(start + 2) {}
 
 Notebook::~Notebook() { cancel_python_.request_stop(); }
 
-std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
+std::vector<Notebook::Update> Notebook::tick(Time now, bool available, DeskState& desk) {
     if (!port_)
         return {};
     if (job_.valid()) {
@@ -27,6 +28,11 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
             result = job_.get();
         } catch (const std::exception& e) {
             if (!obsolete) {
+                if (phase_ == "sleep") {
+                    next_sleep_ = now + sleep_retry_seconds_;
+                    sleep_retry_seconds_ = std::min(60, 2 * sleep_retry_seconds_);
+                    return {{"wake", std::string("Memory consolidation deferred. ") + e.what()}};
+                }
                 if (phase_ == "fetch") {
                     next_fetch_ = now + 60;
                     return {{"network", std::string("Web research deferred for a minute. ") + e.what()}};
@@ -38,40 +44,57 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
             }
         }
         if (obsolete) {
-            if (phase_ == "sleep")
+            if (phase_ == "sleep") {
+                next_sleep_ = now + sleep_retry_seconds_;
+                sleep_retry_seconds_ = std::min(60, 2 * sleep_retry_seconds_);
                 return {{"wake", "Memory consolidation interrupted. Its evidence is queued."}};
-            if (phase_ == "python")
+            }
+            if (phase_ == "python") {
+                if (desk.kind == "python" && desk.sections.size() == 1)
+                    desk.sections.push_back({"Output", "", "Experiment interrupted."});
                 return {{"python_result", "Experiment interrupted."}};
+            }
             return {};
         }
         if (phase_ == "fetch") {
-            if (result.is_null()) return {};
-            const auto& pages=result.at("pages");
-            store_.cache_research(now,result,true);
-            if (pages.empty()) return {{"network",result.value("error",std::string("No readable source."))}};
+            if (result.is_null())
+                return {};
+            const auto& pages = result.at("pages");
+            store_.cache_research(now, result, true);
+            if (!desk.posture.empty()) desk.research(result);
+            if (pages.empty())
+                return {{"network", result.value("error", std::string("No readable source."))}};
             std::vector<Update> updates;
             for (const auto& page : pages)
-                updates.emplace_back("source",page.at("title").get<std::string>()+" — "+page.at("url").get<std::string>());
+                updates.emplace_back("source", page.at("title").get<std::string>() + " — " +
+                                                   page.at("url").get<std::string>());
             return updates;
         }
         failures_ = 0;
         if (phase_ == "python") {
             store_.save_experiment(now, result);
+            if (!desk.posture.empty()) desk.python(result);
             auto output = result.at("output").get<std::string>();
             auto status = result.at("exit_status").get<int>();
             std::string label = status == 0 ? "Completed" : "Failed (status " + std::to_string(status) + ")";
             return {{"python_result", label + (output.empty() ? " with no output." : " · " + output)}};
         }
-        if (phase_=="reading") {
-            auto note=result.at("summary").get<std::string>();
+        desk.command(result.value("posture", std::string{}));
+        if (phase_ == "reading") {
+            auto note = result.at("summary").get<std::string>();
             std::optional<std::string> question;
-            if (result.contains("question")) question=result.at("question").get<std::string>();
-            store_.save_note(now,"reading_note",note,inputs_,question);
-            std::vector<Update> entries={{"reading",inputs_.at(0).at("body").at("title").get<std::string>()+" — "+note}};
-            if (question && !question->empty()) entries.emplace_back("question",*question);
+            if (result.contains("question"))
+                question = result.at("question").get<std::string>();
+            store_.save_note(now, "reading_note", note, inputs_, question);
+            std::vector<Update> entries = {
+                {"reading", inputs_.at(0).at("body").at("title").get<std::string>() + " — " + note}};
+            if (question && !question->empty())
+                entries.emplace_back("question", *question);
             return entries;
         }
-        if (result.is_object()) {
+        if (result.contains("code")) {
+            result.erase("posture");
+            if (!desk.posture.empty()) desk.python(result);
             phase_ = "python";
             next_python_ = now + 45;
             cancel_python_ = std::stop_source{};
@@ -93,12 +116,17 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
             });
             return {{"python", std::move(purpose)}};
         }
-        auto note = result.get<std::string>();
+        auto note = result.at("summary").get<std::string>();
         if (phase_ == "sleep") {
             store_.save_note(now, "long_term_memory", note, inputs_);
+            next_sleep_ = now + 60;
+            sleep_retry_seconds_ = 4;
+            if (note.empty())
+                return {{"wake", "Review complete. Nothing new to remember."}};
             return {{"memory", note}, {"wake", "Memory saved. Returning to awake work."}};
         }
         store_.save_reflection(note);
+        desk.notebook("Notebook", note);
         next_work_ = now + 3;
         return {{"reflection", note}};
     }
@@ -108,7 +136,7 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
     inputs_ = store_.unconsolidated(batch_size_);
     expected_ = generation_.load();
     std::vector<Update> updates;
-    if (inputs_.size() == static_cast<size_t>(batch_size_)) {
+    if (now >= next_sleep_ && inputs_.size() == static_cast<size_t>(batch_size_)) {
         phase_ = "sleep";
         updates.emplace_back("sleep", "Organizing " + std::to_string(inputs_.size()) +
                                           " experiences into long-term memory.");
@@ -117,22 +145,28 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
         if (!page.empty()) {
             phase_ = "reading";
             inputs_ = std::move(page);
+            if (!desk.posture.empty()) desk.read(inputs_.at(0).at("body"));
         } else if (internet_ && now >= next_fetch_ && now >= state.at("fetched_at").get<Time>() + 90) {
             phase_ = "fetch";
             next_fetch_ = now + 90;
-            auto history=store_.public_research_history();
-            job_ = std::async(std::launch::async, [this,now,history=std::move(history)] {
-                return research(port_,alias_,now,"",history,generation_,expected_,progress_);
+            auto history = store_.public_research_history();
+            job_ = std::async(std::launch::async, [this, now, history = std::move(history)] {
+                return research(port_, alias_, now, "", history, generation_, expected_, progress_, preview_);
             });
-            return {{"network","Choosing a public research question."}};
+            return {{"network", "Choosing a public research question."}};
         } else {
             phase_ = "reflection";
         }
     }
-    Json body = {{"evidence", inputs_},
-                 {"long_term_memory", store_.memories()},
-                 {"last_reflection", state.at("reflection")}};
-    if (phase_=="reading") body={{"evidence",inputs_},{"public_reading",inputs_.at(0).at("body").contains("lookup")}};
+    Json body = {{"evidence", inputs_}};
+    if (phase_ == "reading") {
+        body["public_reading"] = inputs_.at(0).at("body").contains("lookup");
+    } else if (phase_ == "reflection") {
+        body["long_term_memory"] = store_.memories();
+        body["last_reflection"] = state.at("reflection");
+    }
+    if (phase_ == "reflection" && internet_)
+        body["public_research_history"] = store_.public_research_history();
     if (phase_ == "reflection" && python_.run) {
         body["last_experiment"] = store_.last_experiment();
         if (now >= next_python_)
@@ -141,6 +175,10 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
     // Retain complete originals in SQLite while bounding excerpts in model context.
     for (auto& evidence : body["evidence"]) {
         auto& entry = evidence["body"];
+        if (phase_ == "sleep") {
+            evidence.erase("id");
+            entry.erase("evidence_id");
+        }
         const auto& kind = evidence.at("kind");
         if (kind != "python_result" && kind != "transcript")
             continue;
@@ -156,17 +194,18 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available) {
         entry["excerpted"] = true;
     }
     Context context{now, 0, Event{0, now, phase_, "notebook", std::move(body), {}}, {}, {}};
-    job_ = std::async(std::launch::async, [this, context = std::move(context)] {
+    job_ = std::async(std::launch::async, [this, context = std::move(context), posture = desk.posture] {
         auto result =
-            infer(port_, alias_, context, false, Json::array(), nullptr, nullptr, generation_, expected_);
-        if (context.trigger.kind=="reading") {
-            Json note={{"summary",result.summary}};
-            if (context.trigger.body.value("public_reading",false)) note["question"]=result.question;
+            infer(port_, alias_, context, false, Json::array(), nullptr, nullptr, generation_, expected_, posture);
+        if (context.trigger.kind == "reading") {
+            Json note = {{"summary", result.summary}, {"posture", result.posture}};
+            if (context.trigger.body.value("public_reading", false))
+                note["question"] = result.question;
             return note;
         }
         if (!result.code.empty())
-            return Json{{"purpose", result.summary}, {"code", result.code}, {"packages", result.packages}};
-        return Json(result.summary);
+            return Json{{"purpose", result.summary}, {"posture", result.posture}, {"code", result.code}, {"packages", result.packages}};
+        return Json{{"summary", result.summary}, {"posture", result.posture}};
     });
     return updates;
 }

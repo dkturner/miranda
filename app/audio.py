@@ -1,11 +1,14 @@
 """Local, half-duplex speech with bounded PCM buffers."""
 from collections import deque
-import shutil
+import select
 import subprocess
 import threading
 import time
 
 import numpy as np
+
+from .caramel import phrases
+from .playback import Playback
 
 RATE = 16000
 BLOCK = 512  # One 32 ms Silero window at 16 kHz
@@ -29,12 +32,15 @@ class SpeechDetector:
         window = np.concatenate((self.context, samples))[None, :]
         score, self.h, self.c = self.session.run(None, {"input": window, "h": self.h, "c": self.c})
         self.context = samples[-64:]
-        return score.item() >= (0.35 if continuing else 0.60)
+        return score.item() >= (0.35 if continuing else 0.50)
 
 
 
 class Utterance:
     def __init__(self):
+        self.reset()
+
+    def reset(self):
         self.lead = deque(maxlen=8)
         self.blocks = []
         self.quiet = 0
@@ -54,7 +60,7 @@ class Utterance:
         if self.quiet < END_SILENCE and len(self.blocks) < 375:
             return started, None
         data = b"".join(self.blocks) if self.voiced >= 4 else b""
-        self.__init__()
+        self.reset()
         return started, data
 
 
@@ -67,7 +73,7 @@ class Recognizer:
     def text(self, pcm):
         samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)/32768
         segments, _ = self.model.transcribe(samples, language="en", beam_size=1,
-                                            condition_on_previous_text=False, vad_filter=True)
+                                            condition_on_previous_text=False, vad_filter=False)
         return " ".join(segment.text.strip() for segment in segments).strip()
 
 
@@ -86,31 +92,35 @@ class Voice:
 
 
 class Audio:
-    def __init__(self, service, recognizer=None, voice=None):
+    def __init__(self, service, recognizer=None, voice=None, *, lip_sync=False, mic_source=None):
         self.service = service
         self.recognizer = recognizer
         self.voice = voice
+        self.lip_sync = lip_sync
+        self.mic_source = mic_source
+        self.capture_status = None
+        self.aligner = None
         self.cv = threading.Condition()
         self.done = False
         self.muted = False
-        self.hearing = self.decoding = self.speaking = False
+        self.hearing = self.decoding = False
         self.quiet_until = 0
-        self.segment = self.words = None
+        self.segments = deque()
+        self.words = None
         self.input = self.output = None
         self.threads = []
 
     def __enter__(self):
-        if self.voice and not shutil.which("aplay"):
-            raise RuntimeError("Speaker output requires ALSA aplay")
+        if self.voice:
+            import sounddevice
+            self.device = sounddevice
+            if self.lip_sync:
+                from .visemes import Aligner
+                self.aligner = Aligner()
         if self.recognizer:
             self.detector = SpeechDetector()
-            self.input = subprocess.Popen([
-                "gst-launch-1.0", "-q", "autoaudiosrc", "!", "audioconvert", "!", "audioresample", "!",
-                "audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved", "!", "fdsink", "fd=1",
-            ], stdout=subprocess.PIPE)
             self.start(self.capture)
             self.start(self.transcribe)
-            self.service.device_status("Microphone on. Listening for speech.")
         if self.voice:
             self.start(self.play)
             self.service.device_status(f"Speaker on ({self.voice.name}). Press M to mute or interrupt.")
@@ -122,60 +132,124 @@ class Audio:
         thread.start()
 
     def capture(self):
-        gate = Utterance()
-        try:
-            while True:
-                block = self.input.stdout.read(BLOCK*2)
+        while True:
+            with self.cv:
+                if self.done:
+                    return
+            try:
+                self.capture_stream()
+                return  # Shutdown requested.
+            except Exception as exc:
+                # Device and ONNX backends raise their own exception types.
                 with self.cv:
+                    self.hearing = False
+                    if not self.decoding and not self.segments:
+                        self.service.listening(False)
+                    self.cv.notify_all()
                     if self.done:
                         return
-                    if len(block) != BLOCK*2:
-                        raise OSError("Microphone disconnected")
-                    if self.speaking or self.decoding or time.monotonic() < self.quiet_until:
-                        gate = Utterance()
-                        self.detector.reset()
-                        continue
-                    started, data = gate.feed(block, self.detector.voiced(block, self.hearing))
-                    if started:
-                        self.hearing = True
-                        self.service.listening(True)
-                    if data is not None:
-                        self.hearing = False
-                        if data:
-                            self.decoding = True
-                            self.segment = data
-                            self.cv.notify_all()
-                        else:
-                            self.service.listening(False)
-                            self.cv.notify_all()
-        except (OSError, RuntimeError) as exc:
-            self.service.device_status(str(exc))
+                    error = f"{exc}. Reconnecting microphone."
+                    if self.capture_status != error:
+                        self.service.device_status(error)
+                        self.capture_status = error
+                    self.cv.wait_for(lambda: self.done, timeout=2)
+
+    def capture_stream(self):
+        source_name = self.mic_source
+        if not source_name:
+            try:
+                default = subprocess.run(["pactl", "get-default-source"], capture_output=True,
+                                         text=True, timeout=2)
+                if default.returncode == 0:
+                    source_name = default.stdout.strip()
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # Systems without a PulseAudio server can use GStreamer's default input.
+        source = ["pulsesrc", f"device={source_name}"] if source_name else ["autoaudiosrc"]
+        command = ["gst-launch-1.0", "-q", *source, "!", "audioconvert", "!", "audioresample", "!",
+                   "audio/x-raw,format=S16LE,rate=16000,channels=1,layout=interleaved", "!", "fdsink", "fd=1"]
+        with self.cv:
+            if self.done:
+                return
+            process = self.input = subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0)
+
+        try:
+            gate = Utterance()
+            self.detector.reset()
+            pending = bytearray()
+            first_block = True
+            while True:
+                if not select.select([process.stdout], [], [], 4)[0]:
+                    raise OSError("No microphone samples for four seconds")
+                chunk = process.stdout.read(2*BLOCK - len(pending))
+                if not chunk:
+                    raise OSError("Microphone disconnected")
+                pending.extend(chunk)
+                if len(pending) < 2*BLOCK:
+                    continue
+                if first_block:
+                    source_label = f" ({source_name})" if source_name else ""
+                    self.capture_status = f"Microphone connected{source_label}. Listening for speech."
+                    self.service.device_status(self.capture_status)
+                    first_block = False
+                self.feed_microphone(gate, pending)
+                pending = bytearray()
         finally:
             with self.cv:
+                self.input = None
+            process.kill()
+            process.wait()
+            process.stdout.close()
+
+    def feed_microphone(self, gate, block):
+        with self.cv:
+            if self.output and self.output.audible_until:
+                self.quiet_until = max(self.quiet_until, self.output.audible_until + 0.4)
+            if time.monotonic() < self.quiet_until:
+                gate.reset()
+                self.detector.reset()
+                if self.hearing:
+                    self.hearing = False
+                    self.service.listening(self.decoding or bool(self.segments))
+                    self.cv.notify_all()
+                return
+            started, data = gate.feed(block, self.detector.voiced(block, self.hearing))
+            if started:
+                self.hearing = True
+                self.service.listening(True)
+            if data is not None:
                 self.hearing = False
-                if not self.decoding:
+                if data and len(self.segments) < 4:
+                    self.segments.append(data)
+                elif data:
+                    self.service.device_status("Transcription queue full. A speech segment was missed.")
+                if not self.decoding and not self.segments:
                     self.service.listening(False)
                 self.cv.notify_all()
 
     def transcribe(self):
         while True:
             with self.cv:
-                self.cv.wait_for(lambda: self.done or self.segment is not None)
+                self.cv.wait_for(lambda: self.done or self.segments)
                 if self.done:
                     return
-                segment, self.segment = self.segment, None
+                self.decoding = True
+                segment = self.segments.popleft()
             try:
                 text = self.recognizer.text(segment)
                 with self.cv:
                     if text and not self.done:
                         self.words = None  # A new confirmed turn supersedes queued playback.
+                        if self.output:
+                            self.output.cancelled.set()
                         self.service.submit_transcript(text)
+                    elif not self.done:
+                        self.service.device_status("Speech detected, but Whisper returned no words.")
             except (ValueError, OSError, RuntimeError) as exc:
                 self.service.device_status(f"Transcription failed: {exc}")
             finally:
                 with self.cv:
-                    self.service.listening(False)
                     self.decoding = False
+                    self.service.listening(self.hearing or bool(self.segments))
                     self.cv.notify_all()
 
     def say(self, caption_id, words):
@@ -191,76 +265,63 @@ class Audio:
             self.muted = not self.muted
             self.words = None
             if self.muted and self.output:
-                self.output.terminate()
+                self.output.cancelled.set()
+            self.cv.notify_all()
         self.service.device_status("Speaker muted." if self.muted else "Speaker on.")
+
+    def mouth_weights(self):
+        with self.cv:
+            playback = self.output
+        return playback.weights() if playback else None
 
     def play(self):
         while True:
             with self.cv:
-                self.cv.wait_for(lambda: self.done or (self.words is not None and not self.hearing and not self.decoding))
+                self.cv.wait_for(lambda: self.done or (self.words is not None and not self.hearing
+                                                       and not self.decoding and not self.segments))
                 if self.done:
                     return
                 caption_id, words, expiry = self.words
                 self.words = None
                 if self.muted or time.monotonic() >= expiry:
                     continue
-                self.speaking = True
-            proc = None
+                playback = self.output = Playback(self.device, self.voice.rate)
             try:
-                proc = subprocess.Popen(["aplay","-q","-t","raw","-f","S16_LE","-c","1","-r",str(self.voice.rate)],
-                                        stdin=subprocess.PIPE)
-                with self.cv:
-                    self.output = proc
-                    if self.done or self.muted:
-                        proc.terminate()
-
-                def cancelled():
-                    with self.cv:
-                        return self.done or self.muted or proc.poll() is not None
-
-                for samples in self.voice.samples(words, cancelled):
-                    if cancelled():
+                for phrase in phrases(words):
+                    if playback.cancelled.is_set():
                         break
-                    proc.stdin.write(samples)
-                interrupted = cancelled()
-                proc.stdin.close()
-                rc = proc.wait(timeout=15)
-                if rc and not (self.done or self.muted):
-                    raise OSError(f"Audio player exited with status {rc}")
-                outcome = "interrupted" if interrupted or rc else "delivered"
-                self.service.playback_result(caption_id,outcome)
-                self.service.device_status("Playback interrupted." if interrupted or rc else "Playback completed.")
-            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                self.service.playback_result(caption_id,"interrupted" if self.done or self.muted else "failed")
-                self.service.device_status("Playback interrupted." if self.done or self.muted else f"Playback failed: {exc}")
+                    pcm = b"".join(self.voice.samples(phrase, playback.cancelled.is_set))
+                    if not pcm or playback.cancelled.is_set():
+                        continue
+                    track = self.aligner.track(phrase, pcm, self.voice.rate) if self.aligner else None
+                    with self.cv:
+                        self.cv.wait_for(lambda: playback.cancelled.is_set() or
+                                         (not self.hearing and not self.decoding and not self.segments))
+                    playback.submit(pcm, track)
+                playback.finish()
+                interrupted = playback.cancelled.is_set()
+                self.service.playback_result(caption_id, "interrupted" if interrupted else "delivered")
+                self.service.device_status("Playback interrupted." if interrupted else "Playback completed.")
+            except (OSError, RuntimeError, ValueError, self.device.PortAudioError) as exc:
+                interrupted = playback.cancelled.is_set()
+                self.service.playback_result(caption_id, "interrupted" if interrupted else "failed")
+                self.service.device_status("Playback interrupted." if interrupted else f"Playback failed: {exc}")
             finally:
-                if proc and proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
-                if proc and not proc.stdin.closed:
-                    try:
-                        proc.stdin.close()
-                    except BrokenPipeError:
-                        pass
-                with self.cv:
-                    self.output = None
-                    self.speaking = False
-                    self.quiet_until = time.monotonic()+0.4
+                try:
+                    playback.close()
+                finally:
+                    with self.cv:
+                        if playback.audible_until:
+                            self.quiet_until = playback.audible_until + 0.4
+                        self.output = None
 
     def __exit__(self, *exc):
         with self.cv:
             self.done = True
             self.cv.notify_all()
             if self.output:
-                self.output.terminate()
-        if self.input:
-            self.input.terminate()
-            try:
-                self.input.wait(timeout=2)
-            except subprocess.TimeoutExpired:
+                self.output.cancelled.set()
+            if self.input:
                 self.input.kill()
-                self.input.wait()
         for thread in self.threads:
             thread.join()
-        if self.input:
-            self.input.stdout.close()
