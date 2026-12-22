@@ -1,12 +1,12 @@
 #pragma once
-#include "thinkbot/python.hpp"
-#include "thinkbot/files.hpp"
-#include "thinkbot/desk.hpp"
-#include "thinkbot/web.hpp"
+#include "miranda/python.hpp"
+#include "miranda/files.hpp"
+#include "miranda/desk.hpp"
+#include "miranda/web.hpp"
 #include <future>
 #include <stop_token>
 
-namespace thinkbot {
+namespace miranda {
 // The executive owns SQLite. Each disposable worker does I/O, inference or an
 // isolated experiment on a copied snapshot and returns its result for validation.
 class Notebook {
@@ -37,4 +37,4 @@ class Notebook {
     using Update = std::pair<std::string, std::string>;
     std::vector<Update> tick(Time now, bool available, DeskState& desk);
 };
-} // namespace thinkbot
+} // namespace miranda

@@ -1,10 +1,14 @@
-#include "thinkbot/robot.hpp"
+#include "miranda/robot.hpp"
 #include <algorithm>
 #include <stdexcept>
 
-namespace thinkbot {
+namespace miranda {
 std::vector<Id> Context::input_ids() const {
     std::vector<Id> ids{trigger.id};
+    if (trigger.kind == "task_step") {
+        ids.push_back(trigger.body.at("source_event").get<Id>());
+        if (trigger.body.contains("article_id")) ids.push_back(trigger.body.at("article_id").get<Id>());
+    }
     if (previous) ids.push_back(previous->id);
     if (work) ids.push_back(work->anchor.id);
     ids.insert(ids.end(),web_sources.begin(),web_sources.end());

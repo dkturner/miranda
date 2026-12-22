@@ -1,11 +1,11 @@
-#include "thinkbot/service.hpp"
+#include "miranda/service.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/functional.h>
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
-using namespace thinkbot;
-PYBIND11_MODULE(_thinkbot, m) {
+using namespace miranda;
+PYBIND11_MODULE(_miranda, m) {
     py::class_<ThinkingService>(m, "ThinkingService", py::release_gil_before_calling_cpp_dtor())
         .def(py::init<const std::string&, std::string, int, std::string, std::optional<bool>, int, PythonTool::Runner, std::vector<std::string>, bool, FileReader>(), py::arg("database"), py::arg("source"),
              py::arg("model_port") = 0, py::arg("model_alias") = "robot", py::arg("internet") = py::none(), py::arg("sleep_batch") = 6,
@@ -33,6 +33,7 @@ PYBIND11_MODULE(_thinkbot, m) {
                 result["error"] = state.error;
                 result["posture"] = state.desk.posture;
                 result["display"] = py::make_tuple(state.desk.kind, state.desk.title, state.desk.sections);
+                result["active_tasks"] = state.active_tasks;
                 result["frame"] = py::none();
                 if (state.frame)
                     result["frame"] =

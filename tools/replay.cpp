@@ -1,4 +1,4 @@
-#include "thinkbot/robot.hpp"
+#include "miranda/robot.hpp"
 #include <charconv>
 #include <iostream>
 #include <stdexcept>
@@ -6,10 +6,11 @@
 
 namespace {
 constexpr auto usage =
-    "thinkbot replay FIXTURE [--db PATH] [--until SECONDS]\n"
-    "thinkbot inspect DB\n";
-thinkbot::Time offset(std::string_view s) {
-    thinkbot::Time t;
+    "miranda replay FIXTURE [--db PATH] [--until SECONDS]\n"
+    "miranda inspect DB\n"
+    "miranda tasks DB\n";
+miranda::Time offset(std::string_view s) {
+    miranda::Time t;
     auto [end, ec] = std::from_chars(s.data(), s.data()+s.size(), t);
     if (ec != std::errc{} || end != s.data()+s.size() || t < 0 || t > 7*86400)
         throw std::runtime_error("invalid --until offset");
@@ -17,7 +18,7 @@ thinkbot::Time offset(std::string_view s) {
 }
 }
 int main(int argc, char** argv) {
-    using namespace thinkbot;
+    using namespace miranda;
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << usage;
@@ -27,6 +28,8 @@ int main(int argc, char** argv) {
         std::string command(argv[1]);
         if (command == "inspect" && argc == 3) {
             std::cout << Store(argv[2], true).inspect().dump(2) << '\n';
+        } else if (command == "tasks" && argc == 3) {
+            std::cout << Store(argv[2], true).tasks().dump(2) << '\n';
         } else if (command == "replay") {
             auto fixture = Fixture::load(argv[2]);
             std::string path;
@@ -44,7 +47,7 @@ int main(int argc, char** argv) {
             std::cout << store.inspect().dump(2) << '\n';
         } else throw std::runtime_error(usage);
     } catch (const std::exception& e) {
-        std::cerr << "thinkbot: " << e.what() << '\n';
+        std::cerr << "miranda: " << e.what() << '\n';
         return 1;
     }
 }

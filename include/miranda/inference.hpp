@@ -1,9 +1,9 @@
 #pragma once
-#include "thinkbot/robot.hpp"
-#include "thinkbot/files.hpp"
+#include "miranda/robot.hpp"
+#include "miranda/files.hpp"
 #include <atomic>
 
-namespace thinkbot {
+namespace miranda {
 struct ModelResult {
     Decision decision;
     std::string summary;
@@ -21,4 +21,4 @@ Json web_decision(int port, const std::string& alias, const std::string& instruc
 ModelResult infer(int port, const std::string& alias, const Context&, bool investigating, const Json& dialogue,
                   const std::string* rgb, const std::string* baseline_rgb, const std::atomic<Id>& generation,
                   Id expected, const std::string& posture = {}, const FileReader& files = {});
-} // namespace thinkbot
+} // namespace miranda

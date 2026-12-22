@@ -1,12 +1,12 @@
-#include "thinkbot/service.hpp"
-#include "thinkbot/inference.hpp"
-#include "thinkbot/notebook.hpp"
+#include "miranda/service.hpp"
+#include "miranda/inference.hpp"
+#include "miranda/notebook.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
 
-namespace thinkbot {
+namespace miranda {
 namespace {
 Time utc() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -81,6 +81,7 @@ ThinkingService::ThinkingService(const std::string& database, std::string source
     if (model_port < 0 || model_port > 65535 || model_alias_.empty())
         throw std::invalid_argument("invalid model configuration");
     store_.initialize("vision-service/v1/" + source_, utc());
+    active_tasks_ = store_.active_tasks();
     if (avatar) {
         desk_.posture = "stand";
         if (auto document = store_.last_desk_document()) {
@@ -176,7 +177,7 @@ void ThinkingService::publish(Time at, std::string kind, std::string text, Id ca
 }
 ViewState ThinkingService::poll(Id after_event, Id after_frame) const {
     std::lock_guard lock(mutex_);
-    ViewState v{{}, seen_ && seen_->id > after_frame ? seen_ : nullptr, error_, desk_};
+    ViewState v{{}, seen_ && seen_->id > after_frame ? seen_ : nullptr, error_, desk_, active_tasks_};
     for (const auto& e : history_)
         if (e.id > after_event)
             v.events.push_back(e);
@@ -297,6 +298,7 @@ void ThinkingService::run() {
             next_review = now + 60;
         }
         if (model_port_) {
+            if (!listening && now >= retry_at) store_.activate_task(now);
             auto due = store_.next_due();
             auto pending = store_.context();
             bool available = (!pending || (notebook.sleeping() && routine_camera_work(pending->trigger))) &&
@@ -307,6 +309,7 @@ void ThinkingService::run() {
                 if (stopping_) return;
                 const auto before = background_generation_.load();
                 updates = notebook.tick(now, available && !listening_ && transcripts_.empty(), desk_);
+                if (!updates.empty()) active_tasks_ = store_.active_tasks();
                 if (background_generation == before) background_generation = background_generation_.load();
             }
             for (auto& [kind,text] : updates) publish(now,std::move(kind),std::move(text));
@@ -326,7 +329,7 @@ void ThinkingService::run() {
                     store_.finish(action, now, "camera_missing", source_, {{"reason", "fresh frame timeout"}});
                 }
             }
-            auto c = store_.context();
+            auto c = store_.context(model_port_ != 0);
             if (!c)
                 break;
             const auto& e = c->trigger;
@@ -349,7 +352,7 @@ void ThinkingService::run() {
             const bool archived_followup = model_port_ && e.kind == "camera_frame" && !image;
             const bool use_model = model_port_ && !archived_followup &&
                                    (e.kind == "observation" || e.kind == "camera_frame" ||
-                                    e.kind == "transcript" || e.kind == "idle_review");
+                                    e.kind == "transcript" || e.kind == "task_step" || e.kind == "idle_review");
             const bool background = use_model && e.kind != "transcript";
             if (background && listening)
                 break;
@@ -376,7 +379,7 @@ void ThinkingService::run() {
                 try {
                     Json memory = Json::array();
                     if (e.kind == "transcript") {
-                        memory = {{"dialogue", store_.dialogue(e.id)},
+                        memory = {{"dialogue", store_.dialogue(e.id)}, {"tasks",store_.recent_tasks()},
                                   {"long_term_memory", store_.memories(e.body.at("text").get<std::string>())}};
                         auto public_history = store_.public_research_history();
                         memory["research_notebook"] = public_history;
@@ -402,6 +405,7 @@ void ThinkingService::run() {
                                     lookup_sources = store_.cache_research(utc(), lookup, false);
                                     {
                                         std::lock_guard lock(mutex_);
+                                        active_tasks_ = store_.active_tasks();
                                         if (!desk_.posture.empty() && token.load() == expected) desk_.research(lookup);
                                     }
                                     for (const auto& page : pages)
@@ -437,6 +441,24 @@ void ThinkingService::run() {
                     if (e.kind == "idle_review")
                         memory = {{"dialogue", store_.dialogue(e.id)},
                                   {"investigations", store_.recent_investigations()}, {"long_term_memory",store_.memories()}};
+                    if (e.kind == "task_step" && e.body.at("kind") == "article_question") {
+                        const bool requested = e.body.at("offset") != 0;
+                        memory = {{"can_search",internet_ && !requested}};
+                        auto result = requested ? store_.task_research(e.id, c->web_sources) : Json(nullptr);
+                        if (requested && internet_ && result.is_null()) {
+                            result = research(model_port_, model_alias_, now, e.body.at("goal"), Json::object(),
+                                              token, expected, progress, preview, true);
+                            if (token.load() != expected) break;
+                            for (auto& page : result.at("pages")) page["answering_task"] = e.body.at("task_id");
+                            c->web_sources = store_.cache_research(utc(), result, false, e.id);
+                            {
+                                std::lock_guard lock(mutex_);
+                                active_tasks_ = store_.active_tasks();
+                                if (!desk_.posture.empty() && token.load() == expected) desk_.research(result);
+                            }
+                        }
+                        if (!result.is_null()) memory["lookup"] = std::move(result);
+                    }
                     auto result = infer(model_port_, model_alias_, *c, store_.investigating(), memory, rgb,
                                         anchor ? &anchor->rgb : nullptr, token, expected, desk_.posture, files_);
                     posture = std::move(result.posture);
@@ -473,9 +495,23 @@ void ThinkingService::run() {
                     last_reported_scene->body.at("model_summary") == summary)
                     summary.clear();
                 store_.commit(*c, d, summary);
+                const auto* reply = std::get_if<Speak>(&d);
+                if ((reply && (!reply->goal.empty() || reply->cancel_task)) || std::holds_alternative<TaskProgress>(d))
+                    active_tasks_ = store_.active_tasks();
                 desk_.command(posture);
-                if (std::holds_alternative<Speak>(d) || std::holds_alternative<Revise>(d))
+                if (std::holds_alternative<Speak>(d) || std::holds_alternative<Revise>(d) ||
+                    (std::holds_alternative<TaskProgress>(d) && e.body.at("kind") == "commitment"))
                     speech_generation = generation;
+            }
+            if (auto reply = std::get_if<Speak>(&d)) {
+                if (!reply->goal.empty()) publish(now, "task", reply->goal);
+                if (reply->cancel_task) publish(now, "task", "Cancelled task " + std::to_string(reply->cancel_task));
+            }
+            if (auto task = std::get_if<TaskProgress>(&d); task && task->status != "open") {
+                const bool question = e.body.at("kind") == "article_question";
+                publish(now, task->status == "blocked" ? "blocked" : question ? "answer" : "completed",
+                        question ? e.body.at("goal").get<std::string>() + " " + task->notes :
+                                   e.body.at("goal").get<std::string>());
             }
             if (e.kind == "idle_review") {
                 const bool waiting = std::holds_alternative<std::monostate>(d);
@@ -520,4 +556,4 @@ void ThinkingService::run() {
         }
     }
 }
-} // namespace thinkbot
+} // namespace miranda

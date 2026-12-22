@@ -1,6 +1,6 @@
-# Thinkbot
+# Miranda
 
-Thinkbot pairs a persistent C++20 thinking service with a Python 3.14 desktop app. Hotfish renders Miranda and the angled workstation from `app/assets/desktop.blend`. In the desktop viewer, the local model can choose to pull the chair out and sit, stay where she is, or stand and push it back in. You can also ask her to take a seat or stand up. The curved monitor shows search results while she selects a source, excerpts while she reads, and source code and output when she runs a Python experiment. On startup the monitor reopens the most recently saved page or Python run. With no saved work it shows a notebook entry or desk status. Longer programs cycle across the display. A live activity feed follows her observations, hypotheses, commitments and results. Her chosen words appear as large captions below the avatar. The lower-right inset shows the last RGB frame processed by the service and its capture time.
+Miranda pairs a persistent C++20 thinking service with a Python 3.14 desktop app. Hotfish renders Miranda and the angled workstation from `app/assets/desktop.blend`. In the desktop viewer, the local model can choose to pull the chair out and sit, stay where she is, or stand and push it back in. You can also ask her to take a seat or stand up. The curved monitor shows search results while she selects a source, excerpts while she reads, and source code and output when she runs a Python experiment. On startup the monitor reopens the most recently saved page or Python run. With no saved work it shows a notebook entry or desk status. Longer programs cycle across the display. A live activity feed follows her observations, hypotheses, commitments and results. Her chosen words appear as large captions below the avatar. The lower-right inset shows the last RGB frame processed by the service and its capture time.
 
 ## Build and launch Miranda
 
@@ -12,6 +12,12 @@ cmake -S . -B build -DPython3_EXECUTABLE="$(command -v python)" -DCMAKE_PREFIX_P
 cmake --build build --parallel
 python -m app
 ```
+
+## Shared files
+
+Click the folder icon at the bottom right of Miranda’s 3D view to open her shared folder in the desktop file manager. Drag files between this window and your desktop in either direction. The folder defaults to `~/.local/share/miranda/files` and honors `XDG_DATA_HOME`. Pass `--files-dir PATH` to use another folder in the viewer or headless service.
+
+You can ask Miranda to list the folder, read a named file, or describe an image. She can inspect the same files during quiet reflection. Her local model can browse subfolders and request text or binary data by offset. Common images receive a visual preview. When Python experiments are enabled, `/shared` provides read-only access for format-specific analysis.
 
 ## Live webcam, conversation and voice
 
@@ -37,13 +43,19 @@ With speaker output enabled, the viewer blends Miranda’s 15 mouth shapes again
 
 Miranda listens while preparing a reply and while Whisper transcribes the previous utterance. She suppresses microphone input during audible playback and for 400 ms afterward to avoid hearing her own voice. Press **M** to interrupt and mute the speaker, and **M** again to unmute. The activity feed reports when microphone samples arrive, when the stream stalls or disconnects, and when capture reconnects. Live mode follows the input selected in Ubuntu **Settings → Sound → Input**. To pin a microphone for one launch, pass `--mic-source NAME` with a source name from `pactl list short sources`. Closing the viewer stops capture, playback, the C++ service and any model server the app launched.
 
-Raw audio and images stay in memory. SQLite stores finalized transcripts, model summaries, evidence, captions and playback outcomes under `$XDG_STATE_HOME/thinkbot` (default `~/.local/state/thinkbot`). Use `--db :memory:` for a session with no saved history, or `--db PATH` for a particular database. A caption recovered after a restart is displayed without automatic physical playback.
+Raw audio and images stay in memory. SQLite stores finalized transcripts, model summaries, evidence, captions and playback outcomes under `$XDG_STATE_HOME/miranda` (default `~/.local/state/miranda`). Use `--db :memory:` for a session with no saved history, or `--db PATH` for a particular database. A caption recovered after a restart is displayed without automatic physical playback.
+
+When upgrading an installation that used the previous project name, close the app and rename its directories under both `XDG_STATE_HOME` and `XDG_DATA_HOME` to `miranda` before the first launch. Installations using explicit `--db` and `--files-dir` paths can keep using those paths.
 
 ### Awake work, sleep and internet reading
 
+Miranda keeps a persistent task list. When she accepts a document review, the service saves the goal and shared filename with the spoken acknowledgment. It reads the file a page at a time, saves its place and working notes, and speaks the result. A missing or changed file produces a spoken explanation. Ask “What are you working on?” to hear about recent tasks, or ask her to cancel an open task. To see the full list, including saved findings, run `./build/miranda tasks PATH_TO_DATABASE`.
+
 With a local model enabled, the C++ service uses quiet time to read and reflect. Speech and scheduled camera checks can interrupt sleep. Routine camera changes are captured during sleep and reviewed after waking. The activity feed shows the title and the model’s reading note, its public reflections, and when it enters and leaves sleep. Reading notes do not go to the speaker.
 
-Public web research is on by default with a local model. In quiet time Miranda chooses her own interest, writes a query, selects sources, reads their pages and records a note. She can leave a follow-up question and pursue it in a later session. Her recent research interests, public reading notes and links inform the next choice. The first round can start within a few seconds of startup. Subsequent autonomous rounds are spaced at least 90 seconds apart. Conversation and camera activity can interrupt them.
+Public web research is on by default with a local model. Each newly retrieved article creates a reading task. Saving its reading note completes that task. When Miranda has a question about the article, she queues it alongside her other goals. She consults the original excerpt and can request a focused web search for more evidence. Activity shows the answer or the reason the question remains unresolved. Pages fetched to answer a question also get reading tasks. Each question gets one search round. The next independent round of browsing can generate new questions.
+
+Her recent research interests, public reading notes, findings and links inform the next choice of topic. The first independent browsing round can start within a few seconds of startup. Subsequent independent rounds are spaced at least 90 seconds apart. Conversation can interrupt research, and saved tasks resume across restarts.
 
 For a spoken request such as “Look up Project Gutenberg” or “Read https://example.org/”, Miranda can do the lookup before replying. The activity feed shows the search terms and opened sources. The local model chooses results from Mwmbl’s key-free web search API, with Bing’s RSS search as a fallback. Limits, coverage and site availability vary. [Mwmbl search API](https://developer.mwmbl.org/)
 
@@ -57,7 +69,7 @@ To run continuously without a desktop window or capture devices, use the headles
 conda run --no-capture-output -n 3.14 python -m app --headless
 ```
 
-Use `--no-internet` to work with cached reading and local experience, or `--sleep-batch 2` to observe a short sleep cycle. The offline calibration demo and probe keep public network access off. To inspect stored notes, source URLs and their links, run `./build/thinkbot inspect PATH_TO_DB`.
+Use `--no-internet` to work with cached reading and local experience, or `--sleep-batch 2` to observe a short sleep cycle. The offline calibration demo and probe keep public network access off. To inspect stored notes, source URLs and their links, run `./build/miranda inspect PATH_TO_DB`.
 
 ### Miranda’s Python sandbox
 
@@ -91,19 +103,19 @@ To use an existing local vision server, run `python -m app --live --model-port 8
 
 ```sh
 ctest --test-dir build --output-on-failure
-python -m app --frames 8 --db /tmp/thinkbot-viewer-smoke.sqlite
-./build/thinkbot replay fixtures/shadow.json
+python -m app --frames 8 --db /tmp/miranda-viewer-smoke.sqlite
+./build/miranda replay fixtures/shadow.json
 ```
 
-The standalone C++ replay utility exercises the original [implementation brief](devnotes/Persistent-Robot-Devnote.md) with a scripted model and virtual clock. To build just the library and diagnostics without the Python viewer bindings, configure with `-DTHINKBOT_BUILD_VIEWER=OFF`.
+The standalone C++ replay utility exercises the original [implementation brief](devnotes/Persistent-Robot-Devnote.md) with a scripted model and virtual clock. To build just the library and diagnostics without the Python viewer bindings, configure with `-DMIRANDA_BUILD_VIEWER=OFF`.
 
 Replay uses a temporary SQLite database by default and writes a JSON trace to stdout. To reproduce a restart, begin with a new database path and run these as separate processes. The cutoff is inclusive and measured in seconds from the fixture start.
 
 ```sh
-./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite --until 300
-./build/thinkbot inspect shadow.sqlite
-./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite --until 605
-./build/thinkbot replay fixtures/shadow.json --db shadow.sqlite
+./build/miranda replay fixtures/shadow.json --db shadow.sqlite --until 300
+./build/miranda inspect shadow.sqlite
+./build/miranda replay fixtures/shadow.json --db shadow.sqlite --until 605
+./build/miranda replay fixtures/shadow.json --db shadow.sqlite
 ```
 
 | Virtual second | Shadow replay trace |
@@ -115,13 +127,13 @@ Replay uses a temporary SQLite database by default and writes a JSON trace to st
 | 605 | One camera request is pending. Its result field is empty. |
 | 606 | A fresh frame measures 46 px. The executive links it to the 28 px baseline, revises the hypothesis and completes the intention. The cause remains uncertain. |
 
-The supplied frame at second 605 is deliberately stale for this request. To exercise camera loss, copy the fixture, set its `camera` array to `[]` and run it with a new database. At second 610 the request times out and records missing evidence. A second supplied scene, `./build/thinkbot replay fixtures/lamp.json`, checks an unchanged light level without human input.
+The supplied frame at second 605 is deliberately stale for this request. To exercise camera loss, copy the fixture, set its `camera` array to `[]` and run it with a new database. At second 610 the request times out and records missing evidence. A second supplied scene, `./build/miranda replay fixtures/lamp.json`, checks an unchanged light level without human input.
 
 ## How the replay works
 
 - The [executive](src/executive.cpp) schedules virtual time, processes transcripts before other pending events at the same tick, and dispatches committed actions. Camera results and simulated speech re-enter the event stream with their own source and ID.
 - The [SQLite store](src/store.cpp) rebuilds each model context from its trigger and relevant stored evidence. A camera follow-up includes its task, current hypothesis and baseline. Decisions commit the cycle, input IDs, edits, outbox entries and event acknowledgement in one transaction. Each item revision retains its evidence links. Persistent databases use WAL and foreign keys.
-- The [model and camera interfaces](include/thinkbot/robot.hpp) separate decisions from evidence acquisition. The [replay adapters](src/replay.cpp) implement both with ordinary fixture data. A model receives the current context. Only the replay driver and camera adapter have access to the sensor timeline.
+- The [model and camera interfaces](include/miranda/robot.hpp) separate decisions from evidence acquisition. The [replay adapters](src/replay.cpp) implement both with ordinary fixture data. A model receives the current context. Only the replay driver and camera adapter have access to the sensor timeline.
 - The [initial migration](migrations/001_initial.sql) is embedded at build time. One replay process owns the timeline. Read-only inspection also works from a separate process. Resuming the same fixture from the same database preserves the virtual clock and deduplicates inputs, timer activations and action results.
 
 ## Verification and scope

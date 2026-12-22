@@ -1,7 +1,7 @@
 #pragma once
-#include "thinkbot/desk.hpp"
-#include "thinkbot/files.hpp"
-#include "thinkbot/python.hpp"
+#include "miranda/desk.hpp"
+#include "miranda/files.hpp"
+#include "miranda/python.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -9,7 +9,7 @@
 #include <mutex>
 #include <thread>
 
-namespace thinkbot {
+namespace miranda {
 struct PublicEvent {
     Id id;
     Time at;
@@ -27,6 +27,7 @@ struct ViewState {
     std::shared_ptr<const Pixels> frame;
     std::string error;
     DeskState desk;
+    std::vector<std::pair<Id, std::string>> active_tasks;
 };
 
 // One owner of the database and decision loop. Capture and presentation can
@@ -66,10 +67,11 @@ class ThinkingService {
     std::shared_ptr<const Pixels> incoming_, seen_;
     std::deque<PublicEvent> history_;
     DeskState desk_;
+    std::vector<std::pair<Id, std::string>> active_tasks_;
     std::string error_;
     std::jthread worker_;
 
     void run();
     void publish(Time at, std::string kind, std::string text, Id caption = 0);
 };
-} // namespace thinkbot
+} // namespace miranda

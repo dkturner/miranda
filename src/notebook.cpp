@@ -1,9 +1,9 @@
-#include "thinkbot/notebook.hpp"
-#include "thinkbot/inference.hpp"
+#include "miranda/notebook.hpp"
+#include "miranda/inference.hpp"
 #include <algorithm>
 #include <chrono>
 
-namespace thinkbot {
+namespace miranda {
 Notebook::Notebook(Store& store, int port, std::string alias, bool internet, int batch_size,
                    std::atomic<Id>& generation, Time start, const PythonTool& python, ResearchProgress progress,
                    SearchPreview preview, FileReader files)
@@ -160,7 +160,8 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available, DeskState
     }
     Json body = {{"evidence", inputs_}};
     if (phase_ == "reading") {
-        body["public_reading"] = inputs_.at(0).at("body").contains("lookup");
+        const auto& page = inputs_.at(0).at("body");
+        body["public_reading"] = page.contains("lookup") && !page.contains("answering_task");
     } else if (phase_ == "reflection") {
         body["long_term_memory"] = store_.memories();
         body["last_reflection"] = state.at("reflection");
@@ -209,4 +210,4 @@ std::vector<Notebook::Update> Notebook::tick(Time now, bool available, DeskState
     });
     return updates;
 }
-} // namespace thinkbot
+} // namespace miranda

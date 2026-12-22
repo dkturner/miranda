@@ -4,11 +4,12 @@
 #include <optional>
 #include <string>
 #include <variant>
+#include <utility>
 #include <vector>
 #include <nlohmann/json.hpp>
 
 struct sqlite3;
-namespace thinkbot {
+namespace miranda {
 using Json = nlohmann::json;
 using Time = std::int64_t;
 using Id = std::int64_t;
@@ -38,8 +39,16 @@ struct Context {
 struct Investigate { std::string hypothesis, task; Time after; };
 struct Revise { std::string hypothesis, outcome; std::optional<std::string> speech = {}; };
 struct InspectCamera {};
-struct Speak { std::string words; };
-using Decision = std::variant<std::monostate, Investigate, Revise, InspectCamera, Speak>;
+struct Speak {
+    std::string words;
+    std::string goal{}, file{};
+    Id cancel_task = 0;
+};
+struct TaskProgress {
+    std::string status, notes, file_version;
+    Id next_offset = 0;
+};
+using Decision = std::variant<std::monostate, Investigate, Revise, InspectCamera, Speak, TaskProgress>;
 
 struct Model {
     virtual ~Model() = default;
@@ -70,6 +79,10 @@ public:
     bool investigating() const;
     Json dialogue(Id before) const;
     Json recent_investigations() const;
+    Json recent_tasks() const;
+    std::vector<std::pair<Id, std::string>> active_tasks() const;
+    Json tasks() const;
+    void activate_task(Time now);
     void request_review(Time at);
     std::string summary(Id trigger) const;
     void record_playback(Time at, Id caption, const std::string& status);
@@ -78,7 +91,7 @@ public:
     void ingest(std::string key, Time at, std::string kind, std::string source, const Json& body);
     std::optional<Time> next_due() const;
     void activate_due(Time now);
-    std::optional<Context> context() const;
+    std::optional<Context> context(bool allow_tasks = true) const;
     void commit(const Context&, const Decision&, const std::string& summary = {});
     std::vector<Action> pending_actions() const;
     void finish(const Action&, Time at, std::string kind, std::string source, const Json& body);
@@ -87,7 +100,8 @@ public:
     Json unread_page() const;
     Json unconsolidated(int limit) const;
     Json memories(const std::string& cue = {}) const;
-    std::vector<Id> cache_research(Time at, const Json& outcome, bool autonomous);
+    std::vector<Id> cache_research(Time at, const Json& outcome, bool autonomous, std::optional<Id> task_step = {});
+    Json task_research(Id step, std::vector<Id>& sources) const;
     Json public_research_history() const;
     void save_note(Time at, const std::string& kind, const std::string& note, const Json& sources,
                    const std::optional<std::string>& question = {});

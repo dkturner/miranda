@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from urllib.parse import unquote_to_bytes
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -19,8 +20,9 @@ class SharedFiles:
     def inspect(self, name, offset):
         """Return one directory page, image preview, or range from an ordinary file."""
         try:
-            parts = Path(name).parts
-            if Path(name).is_absolute() or ".." in parts or offset < 0:
+            path = Path(os.fsdecode(unquote_to_bytes(name)))
+            parts = path.parts
+            if path.is_absolute() or ".." in parts or offset < 0:
                 raise ValueError("Choose a relative path inside the shared folder and a nonnegative offset")
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             with ExitStack() as stack:
@@ -34,6 +36,7 @@ class SharedFiles:
                     result = self._directory(fd, offset)
                 elif stat.S_ISREG(info.st_mode):
                     result = self._file(fd, info.st_size, offset)
+                    result["version"] = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}"
                 else:
                     raise ValueError("Only directories and regular files can be inspected")
         except (OSError, ValueError, OverflowError) as exc:
@@ -43,13 +46,19 @@ class SharedFiles:
     @staticmethod
     def _directory(fd, offset):
         with os.scandir(fd) as entries:
-            listing = sorted((entry.name, "folder" if entry.is_dir(follow_symlinks=False) else "file")
+            listing = sorted((SharedFiles._entry_name(entry.name), "folder" if entry.is_dir(follow_symlinks=False) else "file")
                              for entry in entries
                              if entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False))
         page = listing[offset:offset+24]
         end = offset + len(page)
         return {"entries": [{"name": name, "kind": kind} for name, kind in page], "total": len(listing),
                 "next_offset": end if end < len(listing) else None}
+
+    @staticmethod
+    def _entry_name(name):
+        # POSIX names can include non-UTF-8 bytes. Give the JSON model a reversible spelling.
+        return "".join(f"%{ord(c)-0xdc00:02X}" if 0xdc80 <= ord(c) <= 0xdcff else c
+                       for c in name.replace("%", "%25"))
 
     @staticmethod
     def _file(fd, size, offset):

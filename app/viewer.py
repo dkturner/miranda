@@ -88,7 +88,7 @@ class Surface:
 
 
 def run(service, device, frame_limit, audio, files_dir):
-    window = direct.Window(title="Thinkbot · Miranda", width=1180, height=720)
+    window = direct.Window(title="Miranda", width=1180, height=720)
     try:
         scene = pyscene.Scene()
         avatar = scene.load_blender(MIRANDA, morph_mode=pyscene.MorphMode.RETAIN)

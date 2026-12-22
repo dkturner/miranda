@@ -1,4 +1,4 @@
-#include "thinkbot/robot.hpp"
+#include "miranda/robot.hpp"
 #include "schema.hpp"
 #include <sqlite3.h>
 #include <algorithm>
@@ -8,7 +8,7 @@
 #include <string_view>
 #include <stdexcept>
 
-namespace thinkbot {
+namespace miranda {
 namespace {
 void check(sqlite3* db, int code) {
     if (code != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
@@ -121,10 +121,11 @@ Store::Store(const std::string& path, bool inspect_only) {
             Transaction tx(db_);
             if (scalar(db_, "PRAGMA user_version") == 0) exec(db_, initial_schema);
             if (scalar(db_, "PRAGMA user_version") == 1) exec(db_, notebook_schema);
+            if (scalar(db_, "PRAGMA user_version") == 2) exec(db_, task_schema);
             tx.commit();
         }
         const Id version = scalar(db_, "PRAGMA user_version");
-        require(version == 2 || (inspect_only && version == 1), "unsupported database schema");
+        require(version == 3 || (inspect_only && (version == 1 || version == 2)), "unsupported database schema");
     } catch (...) {
         sqlite3_close(db_);
         throw;
@@ -151,6 +152,40 @@ Json Store::recent_investigations() const {
                       "JOIN revisions first ON first.item=i.id AND first.version=1 "
                       "JOIN revisions latest ON latest.item=i.id AND latest.version=i.version "
                       "WHERE i.kind='intention' ORDER BY i.id DESC LIMIT 4").rows();
+}
+Json Store::recent_tasks() const {
+    return Query(db_, "SELECT id,kind,goal,file,status,substr(notes,1,400) AS notes FROM tasks "
+                      "ORDER BY (status='open') DESC,(kind='commitment') DESC,id DESC LIMIT 16").rows();
+}
+Json Store::tasks() const {
+    if (scalar(db_, "PRAGMA user_version") < 3) return Json::array();
+    return Query(db_, "SELECT * FROM tasks ORDER BY id").rows();
+}
+std::vector<std::pair<Id, std::string>> Store::active_tasks() const {
+    // Match dispatch order: commitments, article questions, then notebook readings.
+    Query q(db_, "SELECT id,goal FROM tasks WHERE status='open' "
+                 "ORDER BY (kind='article_read'),(kind='commitment') DESC,id LIMIT 5");
+    std::vector<std::pair<Id, std::string>> tasks;
+    while (q.next()) tasks.emplace_back(q.number(0), q.str(1));
+    return tasks;
+}
+void Store::activate_task(Time now) {
+    Query task(db_, "SELECT t.id,t.offset,t.goal,t.file,t.notes,t.file_version,e.body,t.kind,t.source "
+                    "FROM tasks t JOIN events e ON e.id=t.source WHERE t.status='open' AND t.kind!='article_read' "
+                    "ORDER BY (t.kind='commitment') DESC,t.id LIMIT 1");
+    if (!task.next()) return;
+    const auto key = "task/" + std::to_string(task.number(0)) + "/" + std::to_string(task.number(1));
+    Json body = {{"task_id",task.number(0)}, {"offset",task.number(1)}, {"goal",task.str(2)}, {"file",task.str(3)},
+                 {"notes",task.str(4)}, {"file_version",task.str(5)}, {"kind",task.str(7)}, {"source_event",task.number(8)},
+                 {"request",Json::parse(task.str(6)).at("text")}};
+    if (task.str(7) == "article_question") {
+        Query page(db_, "SELECT p.id,p.body FROM memory_links l JOIN events p ON p.id=l.input "
+                        "WHERE l.output=? AND l.stage='reading_note'", task.number(8));
+        require(page.next(), "missing article for saved question");
+        body["article"] = Json::parse(page.str(1));
+        body["article_id"] = page.number(0);
+    }
+    insert_event(db_, key, now, "task_step", "executive", body, {});
 }
 void Store::request_review(Time at) {
     Query(db_, "INSERT INTO events(key,at,kind,source,body) SELECT 'review/'||hex(randomblob(16)),?,"
@@ -189,9 +224,10 @@ void Store::activate_due(Time at) {
                "WHERE kind='intention' AND status='open' AND due<=? ON CONFLICT(key) DO NOTHING", at, at).next();
 }
 
-std::optional<Context> Store::context() const {
+std::optional<Context> Store::context(bool allow_tasks) const {
     Query pending(db_, "SELECT id,at,kind,source,body,intention FROM events WHERE handled=0 AND at<=(SELECT now FROM state) "
-                       "ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'idle_review' THEN 2 WHEN 'observation' THEN 2 ELSE 1 END,at,id LIMIT 1");
+                       "AND (kind!='task_step' OR ?) ORDER BY CASE kind WHEN 'transcript' THEN 0 WHEN 'task_step' THEN 2 "
+                       "WHEN 'idle_review' THEN 3 WHEN 'observation' THEN 3 ELSE 1 END,at,id LIMIT 1", int(allow_tasks));
     if (!pending.next()) return {};
     Context c{now(), scalar(db_, "SELECT revision FROM state"), pending.event(), {}, {}};
     if (c.trigger.kind == "observation") {
@@ -257,9 +293,33 @@ void Store::commit(const Context& c, const Decision& decision, const std::string
     } else if (auto d = std::get_if<Speak>(&decision)) {
         require(c.trigger.kind == "transcript" || c.trigger.kind == "idle_review", "unexpected speech trigger");
         bounded(d->words);
+        if (!d->goal.empty()) {
+            require(c.trigger.kind == "transcript", "a conversational task needs a request");
+            bounded(d->goal);
+            Query(db_, "INSERT INTO tasks(source,goal,file) VALUES(?,?,?)", c.trigger.id, d->goal, d->file).next();
+        }
+        if (d->cancel_task) {
+            Query(db_, "UPDATE tasks SET status='cancelled' WHERE id=? AND status='open'", d->cancel_task).next();
+            require(sqlite3_changes(db_) == 1, "task is no longer open");
+            Query(db_, "UPDATE events SET handled=1 WHERE handled=0 AND kind='task_step' "
+                       "AND json_extract(body,'$.task_id')=?", d->cancel_task).next();
+        }
         Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) SELECT ?,'speak',?,? WHERE ? "
                    "OR NOT EXISTS (SELECT 1 FROM outbox WHERE kind='speak' AND requested>?)",
               cycle, Json{{"words", d->words}}.dump(), c.now, int(c.trigger.kind=="transcript"), c.now-120).next();
+    } else if (auto d = std::get_if<TaskProgress>(&decision)) {
+        require(c.trigger.kind == "task_step", "unexpected task result");
+        const auto offset = c.trigger.body.at("offset").get<Id>();
+        require(d->status == "completed" || d->status == "blocked" ||
+                (d->status == "open" && d->next_offset > offset), "invalid task progress");
+        bounded(d->notes);
+        Query(db_, "UPDATE tasks SET status=?,notes=?,offset=?,file_version=? WHERE id=? AND status='open' AND offset=?",
+              d->status, d->notes, d->status == "open" ? d->next_offset : offset,
+              d->file_version, c.trigger.body.at("task_id").get<Id>(), offset).next();
+        require(sqlite3_changes(db_) == 1, "obsolete task step");
+        if (d->status != "open" && c.trigger.body.at("kind") == "commitment")
+            Query(db_, "INSERT INTO outbox(cycle,kind,args,requested) VALUES(?,'speak',?,?)",
+                  cycle, Json{{"words",d->notes},{"task_id",c.trigger.body.at("task_id")}}.dump(), c.now).next();
     } else if (auto d = std::get_if<Revise>(&decision)) {
         require((c.trigger.kind == "camera_frame" || c.trigger.kind == "camera_missing") && c.work,
                 "revision needs a camera result");
@@ -303,8 +363,8 @@ Json Store::notebook_state() const {
     return Query(db_, "SELECT * FROM notebook_state").rows().at(0);
 }
 Json Store::unread_page() const {
-    return Query(db_, "SELECT id,kind,body FROM events e WHERE kind='web_page' AND NOT EXISTS "
-                      "(SELECT 1 FROM memory_links WHERE input=e.id AND stage='reading_note') ORDER BY id LIMIT 1").rows();
+    return Query(db_, "SELECT e.id,e.kind,e.body FROM tasks t JOIN events e ON e.id=t.source "
+                      "WHERE t.kind='article_read' AND t.status='open' ORDER BY t.id LIMIT 1").rows();
 }
 Json Store::unconsolidated(int limit) const {
     return Query(db_, "SELECT id,kind,source,body FROM events e WHERE handled=1 AND kind IN "
@@ -339,8 +399,9 @@ Json Store::memories(const std::string& cue) const {
         .rows();
 }
 Json Store::public_research_history() const {
-    auto rows = Query(db_, "SELECT e.body, n.body AS note FROM events e LEFT JOIN memory_links l "
+    auto rows = Query(db_, "SELECT e.body, n.body AS note,t.status,t.notes FROM events e LEFT JOIN memory_links l "
                            "ON l.input=e.id AND l.stage='reading_note' LEFT JOIN events n ON n.id=l.output "
+                           "LEFT JOIN tasks t ON t.source=n.id AND t.kind='article_question' "
                            "WHERE e.kind='web_page' ORDER BY e.id DESC LIMIT 4")
                     .rows();
     Json history = Json::array();
@@ -353,6 +414,11 @@ Json Store::public_research_history() const {
             if (note.contains("question")) {
                 page["reading_note"] = note.at("text");
                 page["follow_up_question"] = note.at("question");
+                if (!row.at("status").is_null()) {
+                    page["question_status"] = row.at("status");
+                    if (row.at("status") == "completed" || row.at("status") == "blocked")
+                        page["finding"] = row.at("notes");
+                }
             }
         }
         if (page.contains("links") && page["links"].size() > 4)
@@ -364,7 +430,20 @@ Json Store::public_research_history() const {
                                             "ORDER BY id DESC LIMIT 6")
                                      .rows()}};
 }
-std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonomous) {
+Json Store::task_research(Id step, std::vector<Id>& sources) const {
+    Query q(db_, "SELECT body FROM events WHERE key=?", "task-lookup/" + std::to_string(step));
+    if (!q.next()) return nullptr;
+    auto result = Json::parse(q.str(0));
+    sources = result.at("sources").get<std::vector<Id>>();
+    result["pages"] = Json::array();
+    for (Id id : sources) {
+        Query page(db_, "SELECT body FROM events WHERE id=?", id);
+        require(page.next(), "missing saved research source");
+        result["pages"].push_back(Json::parse(page.str(0)));
+    }
+    return result;
+}
+std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonomous, std::optional<Id> task_step) {
     const auto& pages = outcome.at("pages");
     std::vector<Id> ids;
     Transaction tx(db_);
@@ -385,6 +464,15 @@ std::vector<Id> Store::cache_research(Time at, const Json& outcome, bool autonom
             at, url, url, page.dump())
             .next();
         ids.push_back(sqlite3_last_insert_rowid(db_));
+        Query(db_, "INSERT INTO tasks(source,kind,goal) VALUES(?,'article_read',?)", ids.back(),
+              "Read " + page.at("title").get<std::string>()).next();
+    }
+    if (task_step) {
+        auto record = outcome;
+        record.erase("pages");
+        record["sources"] = ids;
+        Query(db_, "INSERT INTO events(key,at,kind,source,body,handled) VALUES(?,?,'task_lookup','web',?,1)",
+              "task-lookup/" + std::to_string(*task_step), at, record.dump()).next();
     }
     if (autonomous) {
         Json interest = {{"action", outcome.at("action")}, {"target", outcome.at("target")}, {"sources", ids}};
@@ -419,6 +507,13 @@ void Store::save_note(Time at, const std::string& kind, const std::string& note,
           skipped ? "memory_review" : kind, body.dump())
         .next();
     const Id output = sqlite3_last_insert_rowid(db_);
+    if (kind == "reading_note") {
+        Query(db_, "UPDATE tasks SET status='completed',notes=? WHERE source=? AND kind='article_read' AND status='open'",
+              note, sources.at(0).at("id").get<Id>()).next();
+        require(sqlite3_changes(db_) == 1, "article is no longer queued for reading");
+        if (question && !question->empty())
+            Query(db_, "INSERT INTO tasks(source,kind,goal) VALUES(?,'article_question',?)", output, *question).next();
+    }
     for (const auto& input : sources)
         Query(db_, "INSERT INTO memory_links(input,stage,output) VALUES(?,?,?)",input.at("id").get<Id>(),kind,output).next();
     tx.commit();
@@ -448,7 +543,8 @@ Json Store::inspect() const {
             {"evidence", Query(db_, "SELECT * FROM evidence ORDER BY item,version,event").rows()},
             {"cycles", Query(db_, "SELECT * FROM cycles ORDER BY id").rows()},
             {"actions", Query(db_, "SELECT * FROM outbox ORDER BY id").rows()}};
-    if (scalar(db_, "PRAGMA user_version") == 2) {
+    if (scalar(db_, "PRAGMA user_version") >= 3) report["tasks"] = tasks();
+    if (scalar(db_, "PRAGMA user_version") >= 2) {
         report["memory_links"] = Query(db_, "SELECT * FROM memory_links ORDER BY output,input").rows();
         report["notebook"] = notebook_state();
     }

@@ -62,7 +62,7 @@ def main():
     parser.add_argument("--alias", default="robot", help="Local model alias")
     parser.add_argument("--db", type=Path, help="SQLite service memory (default: per-camera user state directory)")
     data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home()/".local/share")
-    parser.add_argument("--files-dir", type=Path, default=data_home/"thinkbot"/"files",
+    parser.add_argument("--files-dir", type=Path, default=data_home/"miranda"/"files",
                         help="Folder shared with Miranda and opened by the Files button")
     parser.add_argument("--frames", type=int, help="Render a fixed number of frames for a smoke test")
     args = parser.parse_args()
@@ -81,7 +81,7 @@ def main():
     source = str(Path(camera).resolve()) if camera else ("headless" if args.headless and args.camera is None else "calibration")
     sys.path.extend([str(BUILD),str(BUILD/"audio-packages")])
     try:
-        from _thinkbot import ThinkingService
+        from _miranda import ThinkingService
         from .audio import Audio, Voice, Recognizer
         from .runtime import model_server
         with ExitStack() as stack:
@@ -110,7 +110,7 @@ def main():
                 return
             if args.db is None:
                 from hashlib import blake2s
-                state = Path(os.environ.get("XDG_STATE_HOME", Path.home()/".local/state")) / "thinkbot"
+                state = Path(os.environ.get("XDG_STATE_HOME", Path.home()/".local/state")) / "miranda"
                 key = blake2s(os.fsencode(source),digest_size=6).hexdigest() if camera else source
                 args.db = state/f"{key}.sqlite"
             args.db.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +138,7 @@ def main():
                 from .viewer import run
                 run(service, camera, args.frames, audio, files.path)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.exit(1, f"thinkbot: {error}\n")
+        parser.exit(1, f"miranda: {error}\n")
 
 
 if __name__ == "__main__":

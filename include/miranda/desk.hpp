@@ -1,9 +1,9 @@
 #pragma once
-#include "thinkbot/robot.hpp"
+#include "miranda/robot.hpp"
 #include <algorithm>
 #include <array>
 
-namespace thinkbot {
+namespace miranda {
 // The monitor carries the current document independently of the activity event cursor.
 struct DeskState {
     std::string posture;  // Empty when there is no avatar.
@@ -63,4 +63,4 @@ struct DeskState {
             sections.push_back({"Output (exit " + experiment.at("exit_status").dump() + ")", "", experiment.at("output")});
     }
 };
-} // namespace thinkbot
+} // namespace miranda

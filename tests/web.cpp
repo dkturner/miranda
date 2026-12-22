@@ -1,9 +1,9 @@
-#include "thinkbot/web.hpp"
-#include "thinkbot/desk.hpp"
+#include "miranda/web.hpp"
+#include "miranda/desk.hpp"
 #include <iostream>
 #include <stdexcept>
 
-using namespace thinkbot;
+using namespace miranda;
 namespace {
 void check(bool pass, const char* message) {
     if (!pass)
@@ -61,8 +61,29 @@ int main() {
               "follow-up survives");
         check(history.at("recent_interests").size() == 1 && !history.at("sources").at(0).contains("excerpt"),
               "research history");
+        auto tasks = store.tasks();
+        check(tasks.size() == 2 && tasks[0]["status"] == "completed" && tasks[1]["kind"] == "article_question",
+              "duplicate retrieval creates one reading task and one follow-up");
+        store.advance(3);
+        store.activate_task(3);
+        auto question = store.context().value();
+        check(question.trigger.body.at("article_id") == ids.front(), "question retains the originating page");
+        store.commit(question, TaskProgress{"open", "Look for a density measurement.", "", 1});
+        store.advance(4);
+        store.activate_task(4);
+        auto lookup = store.context().value();
         outcome["pages"][0]["excerpt"] = "A revised report.";
-        check(store.cache_research(4, outcome, false) != ids, "revised page keeps fresh evidence");
+        auto revised = store.cache_research(4, outcome, false, lookup.trigger.id);
+        check(revised != ids, "revised page keeps fresh evidence");
+        auto saved = store.task_research(lookup.trigger.id, lookup.web_sources);
+        check(saved.at("pages") == outcome.at("pages") && lookup.web_sources == revised,
+              "interrupted question can reuse the retrieved source without repeating the search");
+        store.commit(lookup, TaskProgress{"completed","The revised report supplies a measurement.",""});
+        auto report = store.inspect();
+        auto inputs = report.at("cycles").back().at("inputs");
+        check(inputs.back() == revised.front() && report.at("actions").empty(), "private answer cites lookup evidence");
+        check(store.public_research_history()["sources"][1]["question_status"] == "completed",
+              "future research can see the question has been answered");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

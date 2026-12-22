@@ -1,10 +1,10 @@
-#include "thinkbot/robot.hpp"
+#include "miranda/robot.hpp"
 #include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <stdexcept>
 
-namespace thinkbot {
+namespace miranda {
 namespace {
 Time seconds(const Json& value, Time maximum) {
     if (!value.is_number_integer() || value < 0 || value > maximum)

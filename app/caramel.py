@@ -39,7 +39,7 @@ class CaramelVoice:
         source = path.read_bytes()
         if sha256(source).hexdigest() != RUNTIME_SHA256:
             raise ValueError("Caramel-2 runtime checksum mismatch")
-        spec = spec_from_file_location("thinkbot_caramel_runtime", path)
+        spec = spec_from_file_location("miranda_caramel_runtime", path)
         runtime = module_from_spec(spec)
         exec(compile(source, str(path), "exec"), runtime.__dict__)
         # The upstream CLI prints every patch. Keep progress out of the activity stream.

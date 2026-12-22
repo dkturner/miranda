@@ -20,7 +20,7 @@ import numpy as np
 sys.path.insert(0,sys.argv.pop(1))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from PIL import Image
-from _thinkbot import ThinkingService
+from _miranda import ThinkingService
 from app.audio import Audio, Utterance, BLOCK, END_SILENCE, PREROLL_BLOCKS
 
 
@@ -176,6 +176,118 @@ class LipSyncTest(unittest.TestCase):
 
 
 class LiveTest(unittest.TestCase):
+    def test_spoken_commitment_resumes_and_reports_last_file_page(self):
+        from app.shared_files import SharedFiles
+        at_end, release = threading.Event(), threading.Event()
+        offsets = []
+        def answer(request):
+            state = json.loads(request["messages"][1]["content"][0]["text"])
+            event = state["event"]
+            if event["kind"] == "transcript":
+                return 200, {"speech":"I'll read the manuscript.", "goal":"Review the ending.", "file":"draft.txt"}
+            if event["kind"] != "task_step":
+                return 200, {"summary":"Waiting."}
+            page = state["file_page"]
+            offsets.append(page["offset"])
+            if page["next_offset"] is not None:
+                return 200, {"summary":"The parcel is sealed at the start."}
+            self.assertIn("brass compass",page["text"])
+            self.assertIn("sealed",event["body"]["notes"])
+            at_end.set()
+            release.wait(6)
+            return 200, {"summary":"The sealed parcel reveals a brass compass."}
+
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            db = str(Path(directory)/"memory.sqlite")
+            files = SharedFiles(Path(directory)/"shared")
+            (files.path/"draft.txt").write_text("A sealed parcel. " * 190 + "Inside is a brass compass.")
+            def start():
+                return ThinkingService(db, "test", port, internet=False, file_reader=files.inspect)
+            service = start()
+            try:
+                service.submit_transcript("Please read my manuscript and tell me what you think.")
+                self.assertEqual(wait_event(service,"speech"),"I'll read the manuscript.")
+                self.assertTrue(at_end.wait(5))
+                self.assertEqual(service.poll()["active_tasks"], [(1, "Review the ending.")])
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("SELECT status,offset FROM tasks").fetchone(),("open",3072))
+                service.listening(True)
+                release.set()
+                service.stop()
+                service = start()
+                self.assertEqual(wait_event(service,"speech"),"The sealed parcel reveals a brass compass.")
+                self.assertEqual(service.poll()["active_tasks"], [])
+                self.assertEqual(offsets,[0,3072,3072])
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("SELECT status FROM tasks").fetchall(),[("completed",)])
+                    self.assertEqual(conn.execute("SELECT count(*) FROM outbox WHERE json_extract(args,'$.task_id') IS NOT NULL").fetchone()[0],1)
+            finally:
+                release.set()
+                service.stop()
+
+    def test_missing_promised_file_reports_blocker(self):
+        from app.shared_files import SharedFiles
+        def answer(request):
+            return 200, {"speech":"I'll review the draft.", "goal":"Review the draft.", "file":"gone.txt"}
+        with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
+            service = ThinkingService("", "test", port, internet=False, file_reader=SharedFiles(directory).inspect)
+            try:
+                service.submit_transcript("Review the draft.")
+                wait_event(service,"blocked")
+                deadline = time.monotonic()+3
+                while len(service.poll()["playback"]) < 2 and time.monotonic()<deadline:
+                    time.sleep(.02)
+                self.assertIn("couldn't finish reading gone.txt",service.poll()["playback"][-1][2])
+            finally:
+                service.stop()
+
+    def test_article_read_creates_and_executes_its_own_question(self):
+        for needs_lookup in (False, True):
+            with self.subTest(needs_lookup=needs_lookup), tempfile.TemporaryDirectory() as directory:
+                db = str(Path(directory)/"memory.sqlite")
+                url = "https://example.org/field-notes"
+                page = {"url":url, "title":"Field notes", "lookup":"garden survey",
+                        "excerpt":"The field team used copper tags to mark the plots."}
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.executescript((Path(__file__).resolve().parents[1]/"migrations/001_initial.sql").read_text())
+                    conn.execute("INSERT INTO events(key,at,kind,source,body,handled) VALUES('fixture',0,'web_page',?,?,1)",
+                                 (url,json.dumps(page)))
+                question = "How many plots were marked?" if needs_lookup else "What marked the plots?"
+                plans = []
+                def answer(request):
+                    payload = request["messages"][1]["content"]
+                    if isinstance(payload, str):
+                        plans.append(json.loads(payload))
+                        # The real planner rejects a multiline target before sending a web request.
+                        return 200, {"action":"search","target":"invalid\nquery"}
+                    state = json.loads(payload[0]["text"])
+                    event = state["event"]
+                    if event["kind"] == "reading":
+                        return 200, {"summary":"The team marked plots.", "question":question}
+                    if event["kind"] != "task_step":
+                        return 200, {"summary":"Waiting."}
+                    self.assertEqual(event["body"]["article"]["url"],url)
+                    if needs_lookup:
+                        if state["research"]["can_search"]:
+                            return 200, {"finding":"search","summary":"Find the survey count."}
+                        self.assertIn("error",state["research"]["lookup"])
+                        return 200, {"finding":"unresolved","summary":"The survey excerpt gives no count."}
+                    return 200, {"finding":"answered","summary":"Field notes identifies copper tags."}
+                with endpoint(answer) as port:
+                    service = ThinkingService(db, "test", port, internet=needs_lookup)
+                    try:
+                        wait_event(service, "blocked" if needs_lookup else "answer")
+                        self.assertFalse(service.poll()["playback"])
+                        with closing(sqlite3.connect(db)) as conn:
+                            rows = conn.execute("SELECT kind,status,notes FROM tasks ORDER BY id").fetchall()
+                            self.assertEqual(rows[0],("article_read","completed","The team marked plots."))
+                            self.assertEqual(rows[1][0:2],("article_question","blocked" if needs_lookup else "completed"))
+                            self.assertEqual(len(rows),2)
+                        if needs_lookup:
+                            self.assertEqual([p["article_question"] for p in plans if "article_question" in p],[question])
+                    finally:
+                        service.stop()
+
     def test_model_opens_files_during_conversation_and_reflection(self):
         from app.shared_files import SharedFiles
         inspected = []
@@ -190,7 +302,7 @@ class LiveTest(unittest.TestCase):
             page = json.loads(parts[0]["text"])["shared_file"]
             inspected.append(page["path"])
             if human:
-                return 200, {"speech":page["text"]}
+                return 200, {"goal":"","file":"","speech":page["text"]}
             self.assertTrue(parts[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
             return 200, {"summary":"I inspected the shared image."}
 
@@ -246,7 +358,7 @@ class LiveTest(unittest.TestCase):
             state=json.loads(raw[0]["text"])
             self.assertEqual(state["web_research"]["pages"],[])
             self.assertIn("public internet",state["web_research"]["error"])
-            return 200, {"speech":"I could not open that address."}
+            return 200, {"goal":"","file":"","speech":"I could not open that address."}
         with endpoint(answer) as port:
             service=ThinkingService("", "test", port)
             try:
@@ -268,7 +380,7 @@ class LiveTest(unittest.TestCase):
                     started.set()
                     release.wait(4)
                 return 200, {"action":"skip","target":""}
-            return 200, {"speech":"Hello."}
+            return 200, {"goal":"","file":"","speech":"Hello."}
         with endpoint(answer) as port:
             service=ThinkingService("", "test", port)
             try:
@@ -291,7 +403,7 @@ class LiveTest(unittest.TestCase):
             event = state["event"]
             if event["kind"] == "transcript":
                 self.assertEqual(state["avatar_posture_target"], "sit")
-                return 200, {"speech": "Coming back.", "posture": "stand"}
+                return 200, {"goal":"","file":"","speech": "Coming back.", "posture": "stand"}
             if "python_packages" in event["body"]:
                 self.assertEqual(state["avatar_posture_target"], "stand")
                 return 200, {"summary": "Count two steps.", "code": program, "packages": [], "posture": "sit"}
@@ -350,7 +462,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             event = json.loads(request["messages"][1]["content"][0]["text"])["event"]
             if event["kind"] == "transcript":
-                return 200, {"speech":"Ready."}
+                return 200, {"goal":"","file":"","speech":"Ready."}
             return 200, {"summary":"Try an experiment.", "code":"print(3)", "packages":[]}
         def runner(code, packages, cancel):
             started.set()
@@ -389,7 +501,7 @@ class LiveTest(unittest.TestCase):
                     return 200, {"summary": "The listener asked about attention and memory."}
                 return 200, {"summary": "Two sourced observations about ice."}
             if event["kind"] == "transcript":
-                return 200, {"speech": "I hear you.", **({"posture":"keep"} if "avatar_posture_target" in state else {})}
+                return 200, {"goal":"","file":"","speech": "I hear you.", **({"posture":"keep"} if "avatar_posture_target" in state else {})}
             return 200, {"summary": "What would help resolve this question?"}
 
         with tempfile.TemporaryDirectory() as directory, endpoint(answer) as port:
@@ -419,7 +531,7 @@ class LiveTest(unittest.TestCase):
                 release.set()
                 service.stop()
             with closing(sqlite3.connect(db)) as conn:
-                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
                 self.assertEqual(conn.execute("SELECT count(*) FROM memory_links").fetchone()[0], 4)
                 self.assertFalse(conn.execute("SELECT 1 FROM events WHERE body LIKE '%Interrupted summary%'").fetchone())
                 links = conn.execute("SELECT e.kind FROM memory_links l JOIN events e ON e.id=l.input "
@@ -670,7 +782,7 @@ class LiveTest(unittest.TestCase):
             if "speech" not in fields:
                 return 200,{"summary":"A red view."}
             requests.append(request)
-            return 200,({"unknown":"wrong"} if len(requests)==1 else {"speech":"Red."})
+            return 200,({"unknown":"wrong"} if len(requests)==1 else {"goal":"","file":"","speech":"Red."})
 
         with endpoint(answer) as port:
             service=ThinkingService("","camera",port,internet=False)
@@ -788,7 +900,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             started.set()
             release.wait(5)
-            return 200, {"speech":"Hello!"}
+            return 200, {"goal":"","file":"","speech":"Hello!"}
 
         with endpoint(answer) as port:
             service = ThinkingService("", "test", port,internet=False)
@@ -809,7 +921,7 @@ class LiveTest(unittest.TestCase):
             if not failed.is_set():
                 failed.set()
                 return 503,{}
-            return 200,{"speech":"Recovered."}
+            return 200,{"goal":"","file":"","speech":"Recovered."}
         with endpoint(answer) as port:
             service=ThinkingService("","test",port,internet=False)
             try:
@@ -820,7 +932,7 @@ class LiveTest(unittest.TestCase):
                 service.stop()
 
     def test_recovered_caption_does_not_replay(self):
-        with tempfile.TemporaryDirectory() as directory, endpoint(lambda r: (200, {"speech":"Hello."})) as port:
+        with tempfile.TemporaryDirectory() as directory, endpoint(lambda r: (200, {"goal":"","file":"","speech":"Hello."})) as port:
             db = str(Path(directory)/"memory.sqlite")
             service = ThinkingService(db,"test",port,internet=False)
             try:
@@ -848,7 +960,7 @@ class LiveTest(unittest.TestCase):
         def answer(request):
             fields=request["response_format"]["json_schema"]["schema"]["required"]
             if "speech" in fields:
-                return 200,{"speech":"I heard you."}
+                return 200,{"goal":"","file":"","speech":"I heard you."}
             if not started.is_set():
                 started.set()
                 release.wait(5)

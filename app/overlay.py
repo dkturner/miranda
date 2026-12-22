@@ -37,10 +37,27 @@ def wrap(text, face, width):
     return lines
 
 
+def fit_lines(text, face, width, limit):
+    lines = wrap(text, face, width)
+    visible = lines[:limit]
+    for i, line in enumerate(visible):
+        if face.getlength(line) > width or (i == limit-1 and len(lines) > limit):
+            lo, hi = 0, len(line)
+            while lo < hi:
+                mid = (lo+hi+1)//2
+                if face.getlength(line[:mid] + "…") <= width:
+                    lo = mid
+                else:
+                    hi = mid-1
+            visible[i] = line[:lo].rstrip() + "…"
+    return visible
+
+
 class Overlay:
     def __init__(self, camera_label):
         self.camera_label = camera_label
         self.entries = deque(maxlen=32)
+        self.active_tasks = []
         self.captions = deque()
         self.event_id = self.frame_id = 0
         self.image = None
@@ -64,6 +81,9 @@ class Overlay:
             raise RuntimeError(packet["error"])
         if self.status != camera_error:
             self.status = camera_error
+            self.version += 1
+        if self.active_tasks != packet["active_tasks"]:
+            self.active_tasks = packet["active_tasks"]
             self.version += 1
         for seq, stamp, kind, text in packet["events"]:
             self.event_id = seq
@@ -92,34 +112,62 @@ class Overlay:
         d.rectangle((split, 0, width, height), fill=PANEL)
         d.line((split, 0, split, height), fill=LINE)
         d.text((pad, 20), "Miranda", font=font(24, True), fill=INK)
-        d.text((left, 22), "Activity", font=font(22, True), fill=INK)
-        d.line((left, 61, right, 61), fill=LINE)
+        compact = height < 500
+        d.text((left, 10 if compact else 22), "Activity", font=font(22, True), fill=INK)
+        header_line = 41 if compact else 61
+        d.line((left, header_line, right, header_line), fill=LINE)
         preview_w = right-left
-        preview_h = round(preview_w*9/16)
+        preview_h = min(round(preview_w*9/16), max(24, height//4))
         preview_y = height-pad-preview_h
         d.text((left, preview_y-30), self.camera_label, font=font(14, True), fill=MINT)
         d.text((right, preview_y-30), self.frame_time, anchor="rt", font=font(12), fill=MUTED)
+        d.rectangle((left, preview_y, right, height-pad), fill="#0c1619")
         if self.image is not None:
-            img.paste(self.image.resize((preview_w, preview_h), Image.Resampling.BILINEAR), (left, preview_y))
-        else:
-            d.rectangle((left, preview_y, right, height-pad), fill="#0c1619")
+            image_w = min(preview_w, round(preview_h*16/9))
+            img.paste(self.image.resize((image_w, preview_h), Image.Resampling.BILINEAR),
+                      (left+(preview_w-image_w)//2, preview_y))
         if self.status or self.image is None:
             d.rectangle((left, height-pad-28, right, height-pad), fill="#203035")
             d.text((left+8, height-pad-23), self.status or "Waiting for frame", font=font(14), fill=INK)
 
-        # Retain the newest complete entries, in reading order above the camera.
-        bottom = preview_y-50
+        # Anchor the task list above the camera and give unused rows back to Activity.
+        log_top = header_line + (8 if compact else 16)
+        tasks_bottom = preview_y - (35 if compact else 47)
+        row_face, id_face = font(13 if compact else 14), font(12)
+        column = max((id_face.getlength(f"#{task_id}") for task_id, _ in self.active_tasks), default=0)
+        goal_x = left + round(column) + 10
+        line_h = 15 if compact else 17
+        row_gap = 3 if compact else 5
+        limit = 2 if tasks_bottom-log_top >= 120 + len(self.active_tasks)*(2*line_h+row_gap) else 1
+        rows = [(task_id, fit_lines(goal, row_face, right-goal_x, limit)) for task_id, goal in self.active_tasks]
+        rows_height = sum(len(lines)*line_h+row_gap for _, lines in rows) or line_h
+        tasks_top = tasks_bottom - rows_height - 29
+        d.line((left, tasks_top, right, tasks_top), fill=LINE)
+        d.text((left, tasks_top+5), "Active tasks", font=font(15, True), fill=INK)
+        y = tasks_top + 29
+        if not rows:
+            d.text((left, y), "No active tasks", font=row_face, fill=MUTED)
+        for task_id, lines in rows:
+            d.text((left, y+1), f"#{task_id}", font=id_face, fill=MINT)
+            for line in lines:
+                d.text((goal_x, y), line, font=row_face, fill=INK)
+                y += line_h
+            y += row_gap
+
         face = font(15)
         blocks = []
-        space = bottom-80
+        space = tasks_top-log_top
         for stamp, kind, text in reversed(self.entries):
             lines = wrap(text, face, preview_w-3)
             block_h = 22+20*len(lines)+15
             if block_h > space:
+                if not blocks and space >= 42:
+                    lines = fit_lines(text, face, preview_w-3, (space-22)//20)
+                    blocks.append((stamp, kind, lines, space))
                 break
             blocks.append((stamp, kind, lines, block_h))
             space -= block_h
-        y = 80
+        y = log_top
         for stamp, kind, lines, block_h in reversed(blocks):
             d.text((left, y), kind.upper(), font=font(11, True), fill=COLORS.get(kind, MINT))
             d.text((right, y), stamp, anchor="rt", font=font(11), fill=MUTED)

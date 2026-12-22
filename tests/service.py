@@ -12,7 +12,7 @@ from contextlib import closing
 
 sys.path.insert(0, sys.argv.pop(1))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from _thinkbot import ThinkingService
+from _miranda import ThinkingService
 from app.camera import Capture
 from app.overlay import Overlay
 from app.monitor import Monitor
@@ -44,6 +44,12 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(bytes.fromhex(read("binary", 512)["hex"]), bytes(range(256))*2)
             for path in ("../outside", str(root/"outside"), "link/outside", "missing"):
                 self.assertIn("error", read(path))
+            special = files.path/"odd names"
+            special.mkdir()
+            (special/"100%2F\udcff").write_bytes(b"example")
+            name = read("odd names")["entries"][0]["name"]
+            self.assertEqual(read("odd names/"+name)["text"], "example")
+            self.assertIn("error", read("%2e%2e/outside"))
 
     def packet(self, service, predicate, timeout=4):
         end = time.monotonic()+timeout
@@ -85,6 +91,28 @@ class ServiceTest(unittest.TestCase):
             save("python_result", {"purpose": "Test a sum", "code": "print(1+2)", "exit_status": 0, "output": "3"})
             monitor.update(open_screen(), 2)
             self.assertEqual(monitor.pages[:2], [("Output (exit 0)", ["3"]), ("Python", ["print(1+2)"])])
+
+    def test_sidebar_restores_five_open_tasks_in_dispatch_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = str(Path(directory)/"tasks.sqlite")
+            ThinkingService(db, "test").stop()
+            with closing(sqlite3.connect(db)) as conn, conn:
+                for i, (kind, status) in enumerate([
+                    ("article_read","open"), ("commitment","completed"), ("article_question","open"),
+                    ("commitment","open"), ("article_read","open"), ("commitment","blocked"),
+                    ("article_question","cancelled"), ("article_read","open"), ("commitment","open"),
+                ], 1):
+                    event = conn.execute("INSERT INTO events(key,at,kind,source,body,handled) "
+                                         "VALUES(?,0,'transcript','test','{}',1)", (str(i),))
+                    conn.execute("INSERT INTO tasks(source,kind,status,goal) VALUES(?,?,?,?)",
+                                 (event.lastrowid, kind, status, f"Task {i}"))
+            service = ThinkingService(db, "test")
+            try:
+                overlay = Overlay("Camera")
+                overlay.update(service.poll(), "")
+                self.assertEqual(overlay.active_tasks, [(i, f"Task {i}") for i in (4,9,3,1,5)])
+            finally:
+                service.stop()
 
     def test_frame_identity_and_shutdown(self):
         service = ThinkingService("", "test")

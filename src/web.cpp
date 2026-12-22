@@ -1,5 +1,5 @@
-#include "thinkbot/web.hpp"
-#include "thinkbot/inference.hpp"
+#include "miranda/web.hpp"
+#include "miranda/inference.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -17,7 +17,7 @@
 #include <sys/socket.h>
 #endif
 
-namespace thinkbot {
+namespace miranda {
 namespace {
 using CurlText = std::unique_ptr<char, decltype(&curl_free)>;
 using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
@@ -99,7 +99,7 @@ Response download(std::string url, const std::atomic<Id>& token, Id expected) {
         Response result{url, {}, {}};
         Cancellation cancel{token, expected};
         curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(c, CURLOPT_USERAGENT, "Thinkbot/0.2 (public research reader)");
+        curl_easy_setopt(c, CURLOPT_USERAGENT, "Miranda/0.2 (public research reader)");
         curl_easy_setopt(c, CURLOPT_PROXY, "");
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L);
         curl_easy_setopt(c, CURLOPT_OPENSOCKETFUNCTION, public_socket);
@@ -373,14 +373,19 @@ std::vector<std::string> choose_sources(int port, const std::string& alias, cons
 }
 } // namespace
 Json research(int port, const std::string& alias, Time now, const std::string& request, const Json& history,
-              const std::atomic<Id>& token, Id expected, const ResearchProgress& progress, const SearchPreview& preview) {
+              const std::atomic<Id>& token, Id expected, const ResearchProgress& progress, const SearchPreview& preview,
+              bool article_question) {
     Json context = {{"date_unix", now}, {"public_research_history", history}};
     std::string instruction =
         "You are Miranda, selecting an anonymous, read-only public web lookup. "
         "Use search with a few distinctive public keywords. To find an organization, search its exact name; "
         "omit filler. Use open for an exact public HTTP(S) URL. "
         "Never send private details, local observations, credentials or conversation text as a query. ";
-    if (request.empty()) {
+    if (article_question) {
+        context["article_question"] = request;
+        instruction += "You are investigating your own saved question from a public article. Choose a focused "
+                       "public search for independent evidence that can answer this question.";
+    } else if (request.empty()) {
         instruction +=
             "You are awake with no human request. Pick an interest of your own. Consider pursuing one of your "
             "prior follow-up questions or exploring a new topic of your choice. Avoid repeating "
@@ -399,8 +404,11 @@ Json research(int port, const std::string& alias, Time now, const std::string& r
                        {"target", {{"type", "string"}, {"maxLength", 2048}}}};
     if (request.empty())
         properties["action"]["enum"] = {"search", "open"};
+    if (article_question)
+        properties["action"]["enum"] = {"search"};
     auto plan = web_decision(port, alias, instruction, context, properties, token, expected);
     auto action = plan.at("action").get<std::string>(), target = plan.at("target").get<std::string>();
+    if (article_question && action != "search") throw std::runtime_error("Expected a focused article search");
     if (action == "skip" && !request.empty() && target.empty())
         return nullptr;
     Json outcome = {{"action", action}, {"target", target}, {"pages", Json::array()}};
@@ -480,4 +488,4 @@ Json research(int port, const std::string& alias, Time now, const std::string& r
 
     return outcome;
 }
-} // namespace thinkbot
+} // namespace miranda
