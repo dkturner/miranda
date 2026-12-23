@@ -120,10 +120,52 @@ def load(path, policy, task="standing"):
     return validate_cohort(state, policy, path)
 
 
+def upgrade_shoulder_policy(state, policy):
+    """Extend only the known 32-action standing layout, including its Adam moments."""
+    from .control import SHOULDERS
+
+    layout = policy.layout
+    added = len(SHOULDERS)
+    impedance = dict(layout["impedance"])
+    del impedance["shoulder_joints"]
+    for key in ("action_blocks", "ranges", "time_constants_s", "max_rates"):
+        impedance[key] = impedance[key][:-1]
+    old = dict(layout, version=7, impedance=impedance, inputs=layout["inputs"]-added,
+               actions=layout["actions"][:-added], observations=layout["observations"][:-added])
+    if state["layout"] != old:
+        return
+
+    def extend(value, shape, fill):
+        if value.shape == shape:
+            return value
+        result = value.new_full(shape, fill)
+        result[tuple(slice(n) for n in value.shape)] = value
+        return result
+
+    def extend_network(saved, template):
+        for name, target in template.items():
+            fill = -2.5 if name == "log_std" else int(name.endswith((".variance", ".continuous")))
+            saved[name] = extend(saved[name], target.shape, fill)
+
+    for entry in state["members"]:
+        extend_network(entry["policy"], policy.state_dict())
+        extend_network(entry["best"], policy.actor.state_dict())
+        optimizer = entry["optimizer"]
+        if optimizer:
+            for index, parameter in zip(optimizer["param_groups"][0]["params"], policy.parameters(), strict=True):
+                for key, value in optimizer["state"].get(index, {}).items():
+                    if key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                        optimizer["state"][index][key] = extend(value, parameter.shape, 0)
+    state["best"] = next(entry["best"] for entry in state["members"] if entry["id"] == state["champion_id"])
+    state["layout"] = layout
+
+
 def validate_cohort(state, policy, path):
     layout = policy.layout
     saved_layout = state.get("layout", {})
-    if state.get("format") == "cohort-muscles-v1" and layout.get("version") != 7 and saved_layout != layout:
+    if state.get("format") == "cohort-muscles-v1" and saved_layout.get("version") == 7 and layout.get("version") == 8:
+        upgrade_shoulder_policy(state, policy)
+    if state.get("format") == "cohort-muscles-v1" and "impedance" not in layout and saved_layout != layout:
         # Allow only the known spine and reward revisions. Scores under the old
         # objective cannot be reconstructed from the saved episode totals.
         previous = dict(layout)

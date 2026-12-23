@@ -98,7 +98,7 @@ class Policy(nn.Module):
         hidden = (256, 256, 128) if config and config.architecture == "wide" else (24,)
         mask = None
         if config:
-            self.layout.update(version=7 if getattr(env,"stance",None) is not None else 6, hidden=list(hidden), policy_interval=config.interval,
+            self.layout.update(version=8 if getattr(env,"stance",None) is not None else 6, hidden=list(hidden), policy_interval=config.interval,
                                normalization="running-continuous-v1")
             selectors = {"stand", "crouch", "walk", "sit", "grasp"}
             mask = [name not in selectors for name in channels] if len(channels) == inputs else [True]*inputs
@@ -243,7 +243,7 @@ def update(policy, optimizer, batch, generator, ready):
                                      if variance.item() > 1e-12 else None,
                                      action_std=policy.log_std.clamp(-4, 1).exp().mean().item())
         policy.update_metrics["initial_ratio_max_error"] = ratio_error
-        if policy.layout.get("version") == 7:
+        if "impedance" in policy.layout:
             from .control import BLOCKS, SIZES
             policy.update_metrics["block_std"] = dict(zip(BLOCKS, [float(a.mean()) for a in policy.log_std.clamp(-4,1).exp().split(SIZES)]))
         if policy.config:

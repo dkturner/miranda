@@ -1,4 +1,4 @@
-"""Compare the frozen 16-lane seed-713 probe against a zero-action layout-7 run."""
+"""Compare the frozen 16-lane seed-713 probe against a zero-action standing run."""
 import argparse
 import json
 from pathlib import Path
@@ -23,7 +23,7 @@ def verify(checkpoint, output):
     for env in labs:
         env.reset(starts*2)
         port = env.stance is not None
-        zero = decision_target(env,torch.zeros(16,32)) if port else env.base.expand_as(env.activation)
+        zero = decision_target(env,torch.zeros(16,len(env.action_spec))) if port else env.base.expand_as(env.activation)
         rng = torch.Generator().manual_seed(713)
         tick = 0
         checks = [env.activation.clone(),env.tension.clone()]

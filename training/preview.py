@@ -47,6 +47,16 @@ class Readout:
         return (("resume", "Resume training", (28, 254, 183, 287)),
                 ("replay", "Replay", (193, 254, 324, 287))) + adjust
 
+    def allows_orbit(self, window, surface):
+        size = window.window_size()
+        if not surface.canvas_extent or not size.width or not size.height:
+            return False
+        mouse = window.mouse_position()
+        width, height = surface.canvas_extent
+        over_hud = (0 <= mouse.x * width / size.width < self.size[0]
+                    and 0 <= mouse.y * height / size.height < self.size[1])
+        return not over_hud and not window.mouse_buttons().left_pressed()
+
     def click(self, window, surface, mode):
         size = window.window_size()
         if not surface.canvas_extent or not size.width or not size.height:
@@ -215,6 +225,25 @@ def reset_reason(fell, ticks, elapsed, duration=DEFAULT_DURATION_SECONDS):
     return None
 
 
+class PreviewCamera:
+    def __init__(self, graph):
+        self.graph = graph
+        offset = (1.75, -4., .58)
+        graph.camera(offset, (0., 0., 0.))
+        self.orbit = pyscene.OrbitControl(graph, np.linalg.norm(offset))
+        self.orbit_view = graph.view()
+
+    def update(self, focus, allow_input):
+        # Orbit in Miranda's frame so replay tracking can move the pivot mid-drag.
+        self.graph.camera(self.orbit_view)
+        self.orbit.update(allow_input=allow_input)
+        self.orbit_view = self.graph.view()
+        view = np.array(self.orbit_view)
+        # Hotfish stores columns. Compose the view with a translation by -focus.
+        view[3, :3] -= focus @ view[:3, :3]
+        self.graph.camera(view)
+
+
 def posture_scene(device, subpass):
     scene = pyscene.Scene()
     avatar = scene.load_blender(ASSET)
@@ -238,7 +267,8 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
         subpass = window.add_render_pass().add_subpass()
         graph, lighting, stage, avatar_draw, rigs, skin = posture_scene(window, subpass)
         standing_focus = np.array([0., 0., 1.07])
-        camera_offset = np.array([1.75, -4., .58])
+        camera = PreviewCamera(graph)
+        focus = standing_focus.copy()
         surface, hud = Surface(window, subpass, overlay_size=Readout.size), Readout()
         place = training_device(window, backend)
         body = Body(skin.bind, braced=bool(config and config.stance))
@@ -373,7 +403,6 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                     poses = env.poses[0].cpu().numpy()
                     matrix = skin.drive(body, poses, rigs)
                 focus = standing_focus.copy()
-                graph.camera(focus + camera_offset, focus)
                 episode_start = time.monotonic()
                 displayed_time = 0.
                 restart = False
@@ -388,7 +417,6 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                     target_focus = (centers.min(axis=0) + centers.max(axis=0))/2
                     target_focus[2] = max(.55, target_focus[2])
                     focus += -np.expm1(-5.2 * (displayed_time-previous_time)) * (target_focus-focus)
-                    graph.camera(focus + camera_offset, focus)
                 if replay.playback.origin is None:
                     if replay.end_reason:
                         mode, reason = "paused", replay.end_reason
@@ -438,6 +466,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                            losses, weights_used, selected, work_j, noise_history, selected_noise, mean_stand,
                            hold_j, holding_since, score, duration, hud.duration_draft or duration, duration_history,
                            task, actions, head_z, tasks)
+            camera.update(focus, hud.allows_orbit(window, surface))
             with direct.DrawScope(window) as frame:
                 for rig in rigs:
                     rig.record(frame)

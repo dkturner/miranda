@@ -1,4 +1,4 @@
-"""Layout 7 standing controller. All joint torque goes through the paired muscles."""
+"""Standing balance controller. All joint torque goes through the paired muscles."""
 import math
 
 import numpy as np
@@ -7,16 +7,21 @@ import torch
 from .muscles import CURVES
 
 DYNAMICS = "impedance-v1"
-BLOCKS = ("equilibrium", "recruitment", "coactivation")
-SIZES = (10, 12, 10)
-RANGES = (.020, .040, .15)
-TIME_CONSTANTS = (.120, .040, .100)
-RATES = (.20, 1., .75)
+SHOULDERS = tuple(f"{hinge}.{side}" for side in ("L", "R") for hinge in ("shoulder01", "upperarm01"))
+BLOCKS = ("equilibrium", "recruitment", "coactivation", "shoulder")
+SIZES = (10, 12, 10, len(SHOULDERS))
+RANGES = (.020, .040, .15, .8)
+TIME_CONSTANTS = (.120, .040, .100, .120)
+RATES = (.20, 1., .75, 2.)
 JOINTS = ("spine05", "spine_roll", *(f"{name}.{side}" for side in ("L", "R")
           for name in ("hip_abduction", "upperleg01", "lowerleg01", "ankle_roll")))
 DRIVE_JOINTS = (*JOINTS, "foot.L", "foot.R")
-ACTION_NAMES = [f"{block}.{joint}" for block, joints in zip(BLOCKS, (JOINTS, DRIVE_JOINTS, JOINTS)) for joint in joints]
-FEATURE_NAMES = [f"filtered.{name}" for name in ACTION_NAMES] + ["reflex.vx", "reflex.vy", "reflex.x", "reflex.y"]
+ACTION_NAMES = [f"{block}.{joint}" for block, joints in zip(BLOCKS, (JOINTS, DRIVE_JOINTS, JOINTS, SHOULDERS), strict=True) for joint in joints]
+# Append new observations after the original policy inputs so old weights keep their meaning.
+LEGACY_ACTION_COUNT = len(ACTION_NAMES) - len(SHOULDERS)
+FEATURE_NAMES = ([f"filtered.{name}" for name in ACTION_NAMES[:LEGACY_ACTION_COUNT]]
+                 + ["reflex.vx", "reflex.vy", "reflex.x", "reflex.y"]
+                 + [f"filtered.{name}" for name in ACTION_NAMES[LEGACY_ACTION_COUNT:]])
 SPEED = {"foot": .12, "ankle_roll": .12, "toe1-1": .12, "hip_rotation": .35,
          "shoulder01": .25, "upperarm01": .25, "lowerarm01": .25}
 STRETCH = {"spine_twist": .4, "hip_rotation": .25, "foot": 0., "ankle_roll": .10,
@@ -55,6 +60,7 @@ class Impedance:
         def block_vector(values):
             return vector([v for v, count in zip(values, SIZES) for _ in range(count)])
         self.I, self.D = indices(JOINTS), indices(DRIVE_JOINTS)
+        self.shoulders = indices(SHOULDERS)
         self.range = block_vector(RANGES)
         self.alpha = block_vector([-math.expm1(-1/60/t) for t in TIME_CONSTANTS])
         self.limit = block_vector([r/60 for r in RATES])
@@ -74,7 +80,7 @@ class Impedance:
         if (self.lo+.02 > 0).any() or (self.hi-.02 < 0).any() or (self.d0.abs()+self.reserve > 1).any():
             raise ValueError("Bind pose or preload exceeds the impedance controller's stop/reflex margin")
         self.preload = .5 + .5 * torch.stack((self.d0,-self.d0),-1).flatten()
-        self.filtered = self.preload.new_zeros(env.batch,32)
+        self.filtered = self.preload.new_zeros(env.batch,len(ACTION_NAMES))
         self.velocity = self.preload.new_zeros(env.batch,2)
         self.q_ref = self.preload.new_zeros(env.batch,len(names))
         self.d = torch.empty_like(self.q_ref)
@@ -84,7 +90,7 @@ class Impedance:
         self.noise_clipping = self.projections.clone()
         self.pushes = PushSchedule(env.batch)
         self.pushes.enabled = False   # Evaluation and collection opt into challenges explicitly.
-        self.layout = dict(action_blocks=BLOCKS, joint_I=JOINTS, joint_D=DRIVE_JOINTS, ranges=RANGES,
+        self.layout = dict(action_blocks=BLOCKS, joint_I=JOINTS, joint_D=DRIVE_JOINTS, shoulder_joints=SHOULDERS, ranges=RANGES,
             time_constants_s=TIME_CONSTANTS, max_rates=RATES, stop_margin_rad=.02,
             speed_scale=self.speed.tolist(), stretch_gain=self.gain.tolist(), width=.02, feedback=GAINS,
             coordinate_system="fixed-station-double-support", velocity_lerp=.18, nominal_angles=[0.]*len(names),
@@ -104,12 +110,15 @@ class Impedance:
         self.projections[lanes] = self.noise_clipping[lanes] = 0.
 
     def features(self, env):
-        return self.filtered / self.range, self.velocity, env.previous_com[:,:2]-self.station
+        filtered = self.filtered / self.range
+        return (filtered[:, :LEGACY_ACTION_COUNT], self.velocity, env.previous_com[:,:2]-self.station,
+                filtered[:, LEGACY_ACTION_COUNT:])
 
     def tick(self, env, target):
         self.filtered.add_(((target-self.filtered)*self.alpha).clamp(-self.limit,self.limit))
-        dq, dd, dc = self.filtered.split(SIZES,dim=1)
+        dq, dd, dc, shoulders = self.filtered.split(SIZES,dim=1)
         self.q_ref[:,self.I] = dq
+        self.q_ref[:,self.shoulders] = shoulders
         self.d[:,self.D] = self.d0[self.D] + dd
         self.c[:,self.I] = .5 + dc
         lower = .5 * (self.d.clamp(-1+self.reserve,1-self.reserve).abs()+self.reserve)

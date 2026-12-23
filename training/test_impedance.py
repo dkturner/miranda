@@ -1,11 +1,11 @@
-"""Algebraic and simulator regression tests for layout 7."""
+"""Algebraic and simulator regression tests for standing impedance control."""
 import unittest
 
 import torch
 from hotfish import direct
 
 from .body import Body, Standing, DT, perturb_excitation
-from .control import BLOCKS, SIZES, decision_target, voluntary_command, improves_recovery
+from .control import ACTION_NAMES, LEGACY_ACTION_COUNT, decision_target, voluntary_command, improves_recovery
 from .ppo import Policy
 from .rig import load_landmarks
 from .settings import PPOSettings
@@ -16,7 +16,7 @@ class ImpedanceTests(unittest.TestCase):
     def setUpClass(cls):
         cls.device = direct.Device(graphics=True)
         cls.body = Body(load_landmarks(cls.device),braced=True)
-        cls.env = Standing(cls.device,cls.body,32)
+        cls.env = Standing(cls.device,cls.body,len(ACTION_NAMES))
         cls.config = PPOSettings(members=1,stance=True)
 
     def setUp(self):
@@ -24,19 +24,24 @@ class ImpedanceTests(unittest.TestCase):
 
     def test_single_channels_slew_placement_and_decay(self):
         e,s = self.env,self.env.stance
-        target = decision_target(e,torch.eye(32)*100)
+        target = decision_target(e,torch.eye(len(ACTION_NAMES))*100)
         initial = e.observe().clone()
         before = s.preload.reshape(-1,2)
-        for i in range(90):
+        for _ in range(120):
             previous = s.filtered.clone()
             u = voluntary_command(e,target)
             self.assertTrue(((s.filtered-previous).abs() <= s.limit+1e-7).all())
         torch.testing.assert_close(s.filtered,target,atol=2e-6,rtol=0)
-        changes = u.reshape(32,-1,2)-before
-        for channel in range(32):
+        changes = u.reshape(e.batch,-1,2)-before
+        for channel in range(len(ACTION_NAMES)):
             if channel<10:
                 self.assertEqual(s.q_ref[channel].count_nonzero(),1)
                 self.assertAlmostEqual(float(s.q_ref[channel,s.I[channel]]),.02,places=5)
+                torch.testing.assert_close(changes[channel],torch.zeros_like(before))
+            elif channel >= LEGACY_ACTION_COUNT:
+                joint = s.shoulders[channel-LEGACY_ACTION_COUNT]
+                self.assertEqual(s.q_ref[channel].count_nonzero(),1)
+                self.assertAlmostEqual(float(s.q_ref[channel,joint]), .8, places=5)
                 torch.testing.assert_close(changes[channel],torch.zeros_like(before))
             else:
                 joint = s.D[channel-10] if channel<22 else s.I[channel-22]
@@ -46,9 +51,9 @@ class ImpedanceTests(unittest.TestCase):
                 self.assertEqual(changes[channel].count_nonzero(),2)
         saved = s.filtered.clone()
         policy = Policy(e,self.config)
-        self.assertEqual(policy.layout["version"],7)
-        self.assertEqual(policy.actor(e.observe()).shape,(32,32))
-        self.assertEqual(e.observe().shape,(32,280))
+        self.assertEqual(policy.layout["version"],8)
+        self.assertEqual(policy.actor(e.observe()).shape,(e.batch,len(ACTION_NAMES)))
+        self.assertEqual(e.observe().shape,(e.batch,284))
         self.assertEqual(len(policy.layout["muscles"]),46)
         self.assertEqual(policy.actor(initial).abs().max(),0.)
         self.assertEqual(policy.log_std.max(),-2.5)
@@ -58,11 +63,27 @@ class ImpedanceTests(unittest.TestCase):
         self.assertTrue((s.filtered.diag()<saved.diag()).all())
         self.assertTrue((s.filtered.diag()>0).all())
 
+    def test_opposite_shoulder_commands_move_each_hinge(self):
+        env = self.env
+        # Two identically initialized lanes per shoulder axis, plus a neutral reference lane.
+        targets = torch.zeros(env.batch, len(ACTION_NAMES))
+        for i in range(len(env.stance.shoulders)):
+            targets[2*i, LEGACY_ACTION_COUNT+i] = -3.
+            targets[2*i+1, LEGACY_ACTION_COUNT+i] = 3.
+        target = decision_target(env, targets)
+        for _ in range(30):
+            _, fell = env.step(voluntary_command(env, target))
+            self.assertFalse(fell.any())
+        for i, joint in enumerate(env.stance.shoulders):
+            negative, neutral, positive = env.joint[[2*i, -1, 2*i+1], joint, 0]
+            self.assertLess(negative, neutral-.08)
+            self.assertGreater(positive, neutral+.08)
+
     def test_bounds_and_subset_reset(self):
         e,s = self.env,self.env.stance
         g = torch.Generator().manual_seed(1527)
         for _ in range(100):
-            target = decision_target(e,torch.randn(32,32,generator=g)*20)
+            target = decision_target(e,torch.randn(e.batch,len(ACTION_NAMES),generator=g)*20)
             u = voluntary_command(e,target).unflatten(1,(-1,2))
             for sign in (-.5,.5):
                 final = u + sign * s.reserve[:,None]*torch.tensor([1.,-1.])
@@ -117,7 +138,7 @@ class ImpedanceTests(unittest.TestCase):
             if tick==3:
                 e.reset((.02,-.02),instances=[0])
             for world in (e,control):
-                target=decision_target(world,torch.ones(2,32))
+                target=decision_target(world,torch.ones(2,len(ACTION_NAMES)))
                 world.step(voluntary_command(world,target))
             for a,b in ((e.joint,control.joint),(e.stance.filtered,control.stance.filtered),(e.tension,control.tension)):
                 torch.testing.assert_close(a[1],b[1],atol=1e-5,rtol=0)

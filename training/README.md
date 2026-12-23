@@ -6,7 +6,9 @@ From the Miranda checkout, launch the trainer in the 3.14 environment.
 conda run --no-capture-output -n 3.14 python -m training
 ```
 
-The default run trains one 15 Hz PPO actor on standing in `training/runs/impedance-v1`. The actor has 280 inputs and 32 outputs. Ten outputs shift the resting angle of a muscle pair, twelve change its directional recruitment, and ten adjust co-contraction. The 60 Hz controller filters these requests. The 180 Hz feedback loop supplies all joint torque through the 46 muscles. Zero modulation reproduces the fixed-heading, double-support brace.
+In the training preview, drag with the middle mouse button to orbit Miranda, scroll to zoom, or Shift–middle-drag to pan. These controls also work while paused and during replay.
+
+The default run trains one 15 Hz PPO actor on standing in `training/runs/impedance-v1`. The actor has 284 inputs and 36 outputs. Ten outputs shift the resting angle of a muscle pair, twelve change its directional recruitment, and ten adjust co-contraction. Four more outputs set independent shoulder angles for raising or lowering each arm sideways and swinging it forward or back. Each shoulder target can move up to 0.8 radians from the bind pose at up to 2 rad/s. Its filtered value feeds back into the policy. Existing 32-output standing checkpoints resume with neutral shoulder commands and retain the learner, champion and optimizer history. The 60 Hz controller filters these requests. The 180 Hz feedback loop supplies all joint torque through the 46 muscles. Zero modulation reproduces the fixed-heading, double-support brace.
 
 The standing target uses the original station and a calibrated pelvis height and torso orientation. Falls, tracking, loaded-foot slip and approach to joint stops affect the objective. Recovery training starts at zero effort weight. The **Energy penalty** buttons adjust it in steps of 0.05 points/kJ and rescore the incumbent using recorded movement and holding energy. Candidate promotion requires better recovery on paired independent pushes and maintenance of quiet stance. Run history is saved by generation in `history/`, including selection starts, actual optimized returns, clipping, failure causes and timing.
 
@@ -18,7 +20,7 @@ python -m training.assess_stance held-out.json --checkpoint training/runs/impeda
 python -m training.verify_impedance parity.json
 ```
 
-The zero-action and learner switches change only the preview. Paused replay uses the same start and noise seed in both modes. The assessment compares zero modulation, the latest learner and each of three ablations. Use `--actor elite` for the promoted policy. The diagnostic fixture and the held-out results are documented in the [standing benchmark](benchmarks/impedance-v1/README.md).
+The zero-action and learner switches change only the preview. Paused replay uses the same start and noise seed in both modes. The assessment compares zero modulation, the latest learner and each of four action-block ablations. Use `--actor elite` for the promoted policy. The diagnostic fixture and the held-out results are documented in the [standing benchmark](benchmarks/impedance-v1/README.md).
 
 ## Earlier mixed-action trainer
 

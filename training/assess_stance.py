@@ -1,4 +1,4 @@
-"""Paired 30 s held-out tests for the brace, learner and three block ablations."""
+"""Paired 30 s held-out tests for the brace, learner and action block ablations."""
 import argparse
 import json
 from pathlib import Path
@@ -57,7 +57,7 @@ def assess(output, checkpoint, seed, lanes, seconds, actor, backend, *, compile_
             if len(due):
                 push(env,due,impulse[due%lanes])
         if t%4==0:
-            raw = env.activation.new_zeros(env.batch,32)
+            raw = env.activation.new_zeros(env.batch,len(env.action_spec))
             if state:
                 raw[3*lanes:] = policy.actor(env.observe()[3*lanes:])
                 begin = 0
