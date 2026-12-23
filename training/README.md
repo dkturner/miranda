@@ -8,6 +8,25 @@ conda run --no-capture-output -n 3.14 python -m training
 
 In the training preview, drag with the middle mouse button to orbit Miranda, scroll to zoom, or Shift–middle-drag to pan. These controls also work while paused and during replay.
 
+## Full-musculature standing
+
+Open the training window with `python -m training full --ui`. It attaches to the trainer for the chosen `--run` directory, or resumes its saved learner and starts a worker if idle. Closing an attached window leaves its trainer running. Closing a window that started the worker saves it at an update boundary.
+
+The HUD charts the shortfall from one reward point per simulated second. The energy, muscle noise and test duration controls take effect between PPO updates. A settings change re-evaluates the retained best policy before the next promotion. Pause takes effect after the current update. Replay uses the best policy with a half-second interpolated buffer and continues past falls and the test duration. The plain `full` command still runs headless.
+
+Run these commands from the repository root in the 3.14 environment. Bootstrap distils the saved layout-8 champion into a standalone actor with 269 inputs and 67 absolute commands at 60 Hz. The teacher is used only for cloning and explicit teacher comparisons.
+
+```sh
+python -m training bootstrap --lanes 16 --ticks 145 --cold-ticks 180 --validation-ticks 100 --minibatch 512
+python -m training evaluate training/runs/clone-v1/student.pt --lanes 6 --ticks 480 --noise 0.5 --seed 7713
+python -m training full training/runs/clone-v1/student.pt --backend cuda --updates 1000
+python -m training preview training/runs/full-v1/best.pt
+```
+
+Bootstrap writes to a fresh checkpoint and uses exact Blender landmarks by default. Use `--output` for additional fits. The full trainer defaults to the local clone when present, then to the shipped reference student. Each checkpoint records its landmark source. The trainer saves the best assessment, the resumable learner and JSONL history in `training/runs/full-v1/`. Run `python -m training full --resume --backend cuda --updates 1000` to continue a default run. Repeat any nondefault training settings when resuming. Use the preview command in another terminal to watch new best checkpoints during training. [Full-control protocol and assessment criteria](../devnotes/Miranda-Full-Control.md)
+
+## Layout-8 baseline
+
 The default run trains one 15 Hz PPO actor on standing in `training/runs/impedance-v1`. The actor has 284 inputs and 36 outputs. Ten outputs shift the resting angle of a muscle pair, twelve change its directional recruitment, and ten adjust co-contraction. Four more outputs set independent shoulder angles for raising or lowering each arm sideways and swinging it forward or back. Each shoulder target can move up to 0.8 radians from the bind pose at up to 2 rad/s. Its filtered value feeds back into the policy. Existing 32-output standing checkpoints resume with neutral shoulder commands and retain the learner, champion and optimizer history. The 60 Hz controller filters these requests. The 180 Hz feedback loop supplies all joint torque through the 46 muscles. Zero modulation reproduces the fixed-heading, double-support brace.
 
 The standing target uses the original station and a calibrated pelvis height and torso orientation. Falls, tracking, loaded-foot slip and approach to joint stops affect the objective. Recovery training starts at zero effort weight. The **Energy penalty** buttons adjust it in steps of 0.05 points/kJ and rescore the incumbent using recorded movement and holding energy. Candidate promotion requires better recovery on paired independent pushes and maintenance of quiet stance. Run history is saved by generation in `history/`, including selection starts, actual optimized returns, clipping, failure causes and timing.

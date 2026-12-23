@@ -28,6 +28,7 @@ class Readout:
     duration_draft = None
     slider_track = (36, 546, 316)  # left, center y, right in HUD pixels
 
+    full_control = False
     impedance = False
     zero_action = False
     show_learner = False
@@ -114,7 +115,9 @@ class Readout:
         title = f"{TARGETS[task].label} replay   {elapsed:.1f} s" if mode == "replay" else f"{TARGETS[task].label}   {elapsed:.1f} / {duration} s"
         if self.zero_action:
             title = f"Zero modulation   {elapsed:.1f} s"
-        if self.show_learner or self.zero_action:
+        if self.full_control:
+            detail = f"Update {latest}   ·   Best {gen}" + (f"   ·   {seconds:.1f} s" if score is not None else "")
+        elif self.show_learner or self.zero_action:
             detail = f"Generation {latest}  ·  " + ("Learner" if self.show_learner else "Zero-action reference")
         elif score is None:
             detail = f"Gen {latest}   ·   Champion #{gen}   ·   Assessing…" if gen else "Loading cohort…"
@@ -164,6 +167,8 @@ class Readout:
         pen.text((176, 354), f"{selected:.2f} pts/kJ", anchor="mm", font=font(15), fill="#edf2ec")
         if work_j is None:
             work_detail = "Applies to the next generation"
+        elif self.full_control:
+            work_detail = f"Move {work_j:.1f} W  ·  Hold {hold_j:.1f} W"
         elif hold_j is None:
             work_detail = f"Move {work_j:.0f} J · holding estimate pending"
         else:

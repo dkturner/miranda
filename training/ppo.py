@@ -173,6 +173,10 @@ def rollout(env, policy, tilts, weight, ready, *, generator=None, champion, nois
         schedule.tick[quiet] = limit+1
         recovery = Recovery(env,schedule.tick.copy())
         tick = 0
+    if alive.is_cuda:
+        host_alive = torch.empty((), dtype=torch.bool, device="cpu", pin_memory=True)
+        copied = torch.cuda.Event(blocking=True)
+        stream = torch.cuda.current_stream(env.place)
     for t in range(0, limit, interval):
         obs = env.observe()
         if paired:
@@ -195,7 +199,14 @@ def rollout(env, policy, tilts, weight, ready, *, generator=None, champion, nois
             totals[1] += alive
             totals[2] += torch.where(valid, env.work_j, 0.)
             totals[3] += torch.where(valid, env.hold_j, 0.)
-        if not alive.any().item():
+        any_alive = alive.any()
+        if alive.is_cuda:
+            # Let the host sleep while physics and reward kernels finish this decision.
+            host_alive.copy_(any_alive, non_blocking=True)
+            copied.record(stream)
+            copied.synchronize()
+            any_alive = host_alive
+        if not any_alive.item():
             break
     result = EpisodeResult(totals[0], totals[1]*DT, totals[2], totals[3])
     if recovery is not None:

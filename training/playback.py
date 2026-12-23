@@ -65,23 +65,32 @@ def _send(queue, stop, message):
 
 
 @torch.no_grad()
-def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True):
+def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None):
     try:
         device = direct.Device()
         place = training_device(device, backend)
         if place.type == "cpu":
             torch.set_num_threads(1)
-        env = control_world(task, device, Body(bind, braced=braced), 1, place, compile_control=compile_control)
+        body = Body(bind, braced=braced)
+        if full_layout is None:
+            env = control_world(task, device, body, 1, place, compile_control=compile_control)
+        else:
+            from .full_env import FreeStanding
+            env = FreeStanding(device, body, 1, full_layout, place, compile_control=compile_control)
         env.reset(EVALUATION_LEANS[0])
         actor.to(place).eval()
         rng = torch.Generator(device=place).manual_seed(EVALUATION_NOISE_SEED)
         _send(queue, stop, [env.poses[0].cpu().numpy().copy()])
         chunk = []
         while not stop.is_set():
-            if env.ticks % interval == 0:
-                raw = actor(env.observe())
-                target = decision_target(env, torch.zeros_like(raw) if zero_action else raw)
-            step_controlled(env, target, noise, rng)
+            if full_layout is not None:
+                mean, _ = actor(env.observe())
+                env.act(mean, noise, rng)
+            else:
+                if env.ticks % interval == 0:
+                    raw = actor(env.observe())
+                    target = decision_target(env, torch.zeros_like(raw) if zero_action else raw)
+                step_controlled(env, target, noise, rng)
             if not env.valid[0].item():
                 _send(queue, stop, chunk)
                 _send(queue, stop, "Invalid physics state · replay available")
@@ -99,7 +108,7 @@ def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, ze
 
 class ReplayStream:
     """Stream poses from the physics process with half a second of lookahead."""
-    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True):
+    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None):
         self.playback = PosePlayback()
         self.prefix = []
         self.end_reason = None
@@ -108,7 +117,7 @@ class ReplayStream:
         self.stop = ctx.Event()
         self.worker = ctx.Process(target=_record, name="Miranda replay", daemon=True,
                                   args=(self.messages, self.stop, bind, task, braced, backend,
-                                        deepcopy(actor).cpu(), interval, noise, zero_action, compile_control))
+                                        deepcopy(actor).cpu(), interval, noise, zero_action, compile_control, full_layout))
         self.worker.start()
 
     def rewind(self):

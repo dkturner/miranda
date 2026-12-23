@@ -41,7 +41,11 @@ def main():
     parser.add_argument("--episode-decisions", type=int, help="optional artificial training timeout in decisions")
     parser.add_argument("--headless", action="store_true", help="train without a preview window")
     parser.add_argument("--generations", type=int, help="stop after this many additional generations")
+    from .full_cli import add_commands, run_command
+    add_commands(parser)
     args = parser.parse_args()
+    if args.command is not None:
+        return run_command(parser, args)
     if args.num_envs is not None and args.num_envs < 1:
         parser.error("--num-envs must be positive")
     if args.generations is not None and args.generations < 1:
