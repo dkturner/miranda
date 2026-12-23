@@ -17,7 +17,7 @@ from .playback import interpolate_poses
 
 
 @torch.no_grad()
-def replay(path, task, output, ticks, *, zero=False, hard_case=False, learner=False, reference=None):
+def replay(path, task, output, ticks, *, zero=False, hard_case=False, learner=False, reference=None, compile_control=True):
     device = direct.Device(graphics=True)
     size = 384
     target = device.allocate_image(size, size, format=direct.ImageFormat.RGBA_FLOAT32)
@@ -42,7 +42,7 @@ def replay(path, task, output, ticks, *, zero=False, hard_case=False, learner=Fa
     else:
         starts = [EVALUATION_LEANS[0]]
     lane = 7 if hard_case else 0
-    env = TARGETS[task](device, body, len(starts), place)
+    env = TARGETS[task](device, body, len(starts), place, compile_control=compile_control)
     if layout["rewards"] == {"standing": 1, "crouch": 1}:
         env.reward_version = 1
     config = PPOSettings(**state["ppo_settings"]) if "ppo_settings" in state else None
@@ -123,6 +123,8 @@ if __name__ == "__main__":
     parser.add_argument("--learner",action="store_true",help="render the current learner, including an unpromoted candidate")
     parser.add_argument("--hard-case",action="store_true",help="render the fourth extra quiet start in the frozen 16-lane batch")
     parser.add_argument("--reference-checkpoint",type=Path,default=Path("training/runs/ppo-v3/cohort.pt"))
+    parser.add_argument("--compile-control", action=argparse.BooleanOptionalAction, default=True,
+                        help="compile CUDA control by default")
     args = parser.parse_args()
     if args.ticks < 1:
         parser.error("--ticks must be positive")
@@ -131,4 +133,4 @@ if __name__ == "__main__":
         parser.error("Zero modulation requires an impedance checkpoint")
     task = args.task or ("standing" if "impedance" in layout else "crouch")
     replay(args.checkpoint,task,args.output,args.ticks,zero=args.zero_action,hard_case=args.hard_case,
-           learner=args.learner,reference=args.reference_checkpoint)
+           learner=args.learner,reference=args.reference_checkpoint,compile_control=args.compile_control)

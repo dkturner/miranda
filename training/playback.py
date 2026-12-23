@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 import torch
 from hotfish import direct
 
-from .body import Body, DT, TARGETS
+from .body import Body, DT, control_world
 from .control import decision_target, step_controlled
 from .learn import EVALUATION_LEANS, EVALUATION_NOISE_SEED, training_device
 
@@ -65,13 +65,13 @@ def _send(queue, stop, message):
 
 
 @torch.no_grad()
-def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action):
+def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True):
     try:
         device = direct.Device()
         place = training_device(device, backend)
         if place.type == "cpu":
             torch.set_num_threads(1)
-        env = TARGETS[task](device, Body(bind, braced=braced), 1, place)
+        env = control_world(task, device, Body(bind, braced=braced), 1, place, compile_control=compile_control)
         env.reset(EVALUATION_LEANS[0])
         actor.to(place).eval()
         rng = torch.Generator(device=place).manual_seed(EVALUATION_NOISE_SEED)
@@ -99,7 +99,7 @@ def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, ze
 
 class ReplayStream:
     """Stream poses from the physics process with half a second of lookahead."""
-    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action):
+    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True):
         self.playback = PosePlayback()
         self.prefix = []
         self.end_reason = None
@@ -108,7 +108,7 @@ class ReplayStream:
         self.stop = ctx.Event()
         self.worker = ctx.Process(target=_record, name="Miranda replay", daemon=True,
                                   args=(self.messages, self.stop, bind, task, braced, backend,
-                                        deepcopy(actor).cpu(), interval, noise, zero_action))
+                                        deepcopy(actor).cpu(), interval, noise, zero_action, compile_control))
         self.worker.start()
 
     def rewind(self):

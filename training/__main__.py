@@ -24,6 +24,8 @@ def main():
                         help="training lanes across selected actions (default 12)")
     parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
                         help="Torch training device; auto selects shared CUDA when available")
+    parser.add_argument("--compile-control", action=argparse.BooleanOptionalAction, default=True,
+                        help="compile CUDA control by default; use --no-compile-control for eager execution")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--impedance", "--stance", dest="stance", action="store_true", default=None,
                         help="train equilibrium, recruitment and co-contraction in a fresh impedance-v1 run (one learner, standing)")
@@ -77,7 +79,7 @@ def main():
     first_generation = ctx.Value("q", -1) if args.generations and not args.headless else None
 
     def params(task):
-        return path, args.num_envs, args.seed, args.generations, stop, pause, args.device, task, old_crouch, first_generation, config
+        return path, args.num_envs, args.seed, args.generations, stop, pause, args.device, task, old_crouch, first_generation, config, args.compile_control
 
     def start(bind, task):
         nonlocal worker
@@ -98,7 +100,7 @@ def main():
             train(bind, *params(actions))
         else:
             from .preview import preview
-            preview(path, args.seed, start, stop, pause, args.device, actions, config, args.zero_action, args.preview_learner)
+            preview(path, args.seed, start, stop, pause, args.device, actions, config, args.zero_action, args.preview_learner, args.compile_control)
     except KeyboardInterrupt:
         print("Stopping. The last complete generation is saved.", flush=True)
     finally:

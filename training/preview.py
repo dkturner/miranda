@@ -10,7 +10,7 @@ from scipy.spatial.transform import Rotation
 from app.overlay import font
 from app.viewer import Surface
 from .control import decision_target, step_controlled
-from .body import (Body, TARGETS, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS)
+from .body import (Body, TARGETS, control_world, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS)
 from .ppo import Policy
 from .playback import ReplayStream
 from .learn import (training_device, load, energy_weight, set_energy_weight, DEFAULT_ENERGY_WEIGHT,
@@ -231,7 +231,7 @@ def posture_scene(device, subpass):
     return graph, lighting, stage, avatar_draw, rigs, skin
 
 
-def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None, config=None, zero_action=False, show_learner=False):
+def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None, config=None, zero_action=False, show_learner=False, compile_control=True):
     window = direct.Window(title="Miranda | Posture training", width=960, height=720)
     replay = None
     try:
@@ -248,7 +248,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
         hud.show_learner = show_learner
         actions = action_series(list(TARGETS) if actions is None else actions)
         task = actions[0]
-        worlds = {task: TARGETS[task](window, body, 1, place)}
+        worlds = {task: control_world(task, window, body, 1, place, compile_control=compile_control)}
         env = worlds[task]
         advance = False
         live_noise_rng = torch.Generator(device=place).manual_seed(seed)
@@ -316,7 +316,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
             if advance and restart:
                 task = next_preview_action(actions, task)
                 if task not in worlds:
-                    worlds[task] = TARGETS[task](window, body, 1, place)
+                    worlds[task] = control_world(task, window, body, 1, place, compile_control=compile_control)
                 env = worlds[task]
                 advance = False
             if now >= next_check or restart:
@@ -366,7 +366,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                         if replay is not None:
                             replay.close()
                         replay = ReplayStream(skin.bind, task, body.braced, place.type, net.actor,
-                                              net.layout["policy_interval"], episode_noise, zero_action)
+                                              net.layout["policy_interval"], episode_noise, zero_action, compile_control)
                         replay_key = key
                 else:
                     env.reset(rng.uniform(-.03, .03, 2))

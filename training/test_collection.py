@@ -143,7 +143,7 @@ class CollectionTests(unittest.TestCase):
     def test_single_learner_crosses_selection_interval_and_changes_action(self):
         class Fixture(UnequalWorld):
             max_reward_per_second = 1.
-            def __init__(self, device, body, batch, place):
+            def __init__(self, device, body, batch, place, *, compile_control=True):
                 self.batch, self.body, self.place = batch,body,place
                 self.age = torch.zeros(batch,dtype=torch.long)
                 self.valid = torch.ones(batch,dtype=torch.bool)

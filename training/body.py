@@ -1,12 +1,13 @@
 """Free-standing Hotfish humanoid with paired flexor/extensor actuators."""
 from itertools import combinations
-from math import radians
+from math import comb, radians
 
 import numpy as np
 import torch
 from hotfish import physics, tensor
 from scipy.spatial.transform import Rotation
 
+from .feedback import PackedFeedback, cuda_snapshot
 from . import balance
 from .muscles import (FEEDBACK_HZ, SUBSTEPS, MIN_KNEE_GAP, KNEE_STOP_ALLOWANCE, SPINE_GAIN, MAX_REFLEX, Geometry, muscle_step,
                       posture_hinges, reset_activation)
@@ -234,7 +235,7 @@ class Body:
         self.centers = np.array(self.centers)
         self.rest_rotation = Rotation.from_quat(rotations)
         self.head_offset = self.rest_rotation[torso].inv().apply(bind["head"]-self.centers[torso])
-        self.rest_head_z = bind["head"][2]-SOLE_Z
+        self.rest_head_z = float(bind["head"][2]-SOLE_Z)
         self.wrist_offsets = self.rest_rotation[self.hands].inv().apply(wrists-self.centers[self.hands])
         self.masses = np.array(masses)
         self.mass_fractions = self.masses / self.masses.sum()
@@ -362,11 +363,20 @@ class Standing:
     goal_fields = (*GOAL_FIELDS, "crouch")
     goal_command = np.append(STAND, np.float32(0))
 
-    def __init__(self, device, body, batch, place="cpu", *, reflexes=True):
+    def __init__(self, device, body, batch, place="cpu", *, reflexes=True, compile_control=True):
         self.body, self.batch = body, batch
+        self.rest_pelvis_height = float(body.centers[0, 2] - SOLE_Z)
         self.place = torch.device(place)
         self.shared = self.place.type == "cuda"
         self.world = body.model.compile(device, batch_size=batch, cuda_shared=self.shared)
+        if self.shared:
+            if hasattr(self.world, "reserve_max_contacts"):
+                self.world.reserve_max_contacts()
+            else:
+                # Older Hotfish bindings: our rigid-only model needs at most
+                # eight contacts per unordered pair, including the floor.
+                self.world.reserve_contacts(8 * comb(len(body.model.rigid_rest_poses), 2))
+        self.feedback = PackedFeedback(device, self.world, self.place) if self.shared else None
         self.commands = tensor.Tensor(device, (batch, len(body.joints)), host_visible=not self.shared,
                                       cuda_shared=self.shared)
         self.holding_cost = HoldingCost(body, self.place)
@@ -396,16 +406,31 @@ class Standing:
         self.stance = Impedance(self) if body.braced else None
         self.action_spec = tuple(ACTION_NAMES if body.braced else body.muscle_names)
         self.identity = self.constant([0, 0, 0, 1])
+        self._compiled_feedback = None
         self.reset()
+        if self.shared and compile_control:
+            self._compile_control()
+
+    def _compile_control(self):
+        # Keep Vulkan submissions, random draws and per-lane resets outside
+        # the graphs. Each compiled call sees one completed feedback sample.
+        def fuse(method):
+            return torch.compile(method, fullgraph=True, options={"emulate_precision_casts": True})
+
+        self._compiled_feedback = fuse(self._update_feedback)
+        self._actuate = fuse(self._actuate)
+        self._finish_tick = fuse(self._finish_tick)
+        self.observe = fuse(self.observe)
+        self.holding_cost.gravity_load = fuse(self.holding_cost.gravity_load)
+        if self.stance is not None:
+            self.stance.tick = fuse(self.stance.tick)
 
     def constant(self, a):
         return torch.as_tensor(a, dtype=torch.float32, device=self.place)
 
     def snapshot(self, storage):
         if self.shared:
-            stream = torch.cuda.current_stream(self.place)
-            with storage.external_access(stream=stream.cuda_stream) as shared:
-                return torch.from_dlpack(shared).clone()
+            return cuda_snapshot(storage, self.place)
         view = storage.view
         raw = bytearray(view.buffer.get_data(view.offset, view.byte_size))
         return torch.frombuffer(raw, dtype=torch.float32).reshape(tuple(view.shape))
@@ -477,7 +502,7 @@ class Standing:
         if self.goal.ndim == 2:
             self.goal = self.goal.clone()
             self.goal[reset_lanes] = self.constant(self.goal_command)
-        self.read(reset_lanes=None if full else lanes)
+        self.read(reset_lanes=None if full else lanes, resetting=True)
         _, _, _, active, passive, _ = self.forces(self.activation, 0.)
         if full:
             self.tension = active + passive
@@ -486,12 +511,22 @@ class Standing:
         # World.reset clears solver motor commands. The external command buffer
         # is overwritten in full before each physics step.
 
-    def read(self, *, contacts=True, reset_lanes=None):
+    def read(self, *, contacts=True, reset_lanes=None, resetting=False):
         b = self.body
-        poses = self.snapshot(self.world.pose_tensor).reshape(self.batch, -1, 7)[:, :b.count]
-        joint = self.snapshot(self.world.joint_tensor).reshape(self.batch, -1, 2)[:, :len(b.joints)]
+        if self.feedback is None:
+            poses = self.snapshot(self.world.pose_tensor)
+            joint = self.snapshot(self.world.joint_tensor)
+            loads = self.snapshot(self.world.contact_force_tensor) if contacts else None
+        else:
+            poses, joint, loads = self.feedback.read()
+        process = self._update_feedback if resetting or self._compiled_feedback is None else self._compiled_feedback
+        process(poses, joint, loads, contacts, reset_lanes)
+
+    def _update_feedback(self, poses, joint, loads, contacts, reset_lanes):
+        b = self.body
+        poses = poses[:, :b.count]
+        joint = joint[:, :len(b.joints)]
         if contacts:
-            loads = self.snapshot(self.world.contact_force_tensor).reshape(self.batch, -1, 3)
             if b.spatial:
                 raw = loads[:, self.soles, 2]
                 self.contacts = raw.sum(-1)
@@ -597,9 +632,27 @@ class Standing:
             stream = torch.cuda.current_stream(self.place)
             with self.commands.external_access(stream=stream.cuda_stream) as shared:
                 torch.from_dlpack(shared).copy_(command)
+            # PackedFeedback queues its read on the same Vulkan queue. The CUDA
+            # stream acquires the finished result through the shared buffer.
+            self.world.submit(dt, substeps=self.body.substeps, commands=self.commands.view)
         else:
             self.commands.view.buffer.set_data(0, command.contiguous().numpy())
-        self.world.step(dt, substeps=self.body.substeps, commands=self.commands.view)
+            self.world.step(dt, substeps=self.body.substeps, commands=self.commands.view)
+
+    def _actuate(self, excitation, dt, gravity_load):
+        u = self.feedback_excitation(excitation)
+        self.activation, _, _, active, passive, raw = self.forces(u, dt)
+        self.tension = active + passive
+        command = self.geometry.command(raw)
+        active_sum = active[:, ::2] + active[:, 1::2]
+        passive_sum = passive[:, ::2] + passive[:, 1::2]
+        reflex = (u-excitation).abs()
+        diagnostics = torch.stack((
+            active_sum, passive_sum, raw, (raw.abs() > self.max_torque).to(raw.dtype),
+            reflex[:, ::2] + reflex[:, 1::2],
+            self.holding_cost.WATTS_PER_NM * active_sum * self.max_torque), dim=-1)
+        hold = dt*self.holding_cost.power(self.tension[:, ::2], self.tension[:, 1::2], gravity_load)
+        return command, raw.abs(), diagnostics, hold
 
     def step(self, excitation):
         if self.stance is not None:
@@ -614,22 +667,17 @@ class Standing:
         peak = None
         for substep in range(intervals):
             angle = self.joint[:, :, 0]
-            u = self.feedback_excitation(excitation)
-            self.activation, _, _, active, passive, raw = self.forces(u, dt)
-            self.tension = active + passive
-            peak = raw.abs() if peak is None else torch.maximum(peak, raw.abs())
-            command = self.geometry.command(raw)
-            active_sum = active[:, ::2] + active[:, 1::2]
-            passive_sum = passive[:, ::2] + passive[:, 1::2]
-            reflex = (u-excitation).abs()
-            diagnostics = diagnostics + torch.stack((
-                active_sum, passive_sum, raw, (raw.abs() > self.max_torque).to(raw.dtype),
-                reflex[:, ::2] + reflex[:, 1::2],
-                self.holding_cost.WATTS_PER_NM * active_sum * self.max_torque), dim=-1)
-            hold += dt*self.holding_cost.power(self.tension[:, ::2], self.tension[:, 1::2], gravity_load)
+            command, magnitude, report, cost = self._actuate(excitation, dt, gravity_load)
+            peak = magnitude if peak is None else torch.maximum(peak, magnitude)
+            diagnostics = diagnostics + report
+            hold += cost
             self.apply_torque(command, dt)
             self.read(contacts=self.body.spatial or substep == intervals-1)
             work += joint_work_joules(command * self.max_torque, angle, self.joint[:, :, 0])
+        self.ticks += 1
+        return self._finish_tick(work, hold, diagnostics, intervals, peak, previous_rotation)
+
+    def _finish_tick(self, work, hold, diagnostics, intervals, peak, previous_rotation):
         self.muscle_diagnostics = diagnostics / intervals
         self.peak_raw_nm = peak
         self.work_j = work
@@ -639,9 +687,7 @@ class Standing:
         self.velocity = (root-self.prev_root)/DT
         self.prev_root = root
         self.lane_ticks += 1
-        self.ticks += 1
-        reward = self.task_reward(root)
-        return reward
+        return self.task_reward(root)
 
     def posture_reward(self, rate, fall):
         if self.reward_version == 2:
@@ -654,7 +700,7 @@ class Standing:
         return torch.where(fall, 0., DT * rate), fall
 
     def task_reward(self, root):
-        height = root[:, 2]/(self.body.centers[0, 2]-SOLE_Z)
+        height = root[:, 2]/self.rest_pelvis_height
         self.failure_tests = {"invalid": ~self.valid, "low_pelvis": height < .67,
                               "torso_tilt": self.torso_up < .5, "pelvis_tilt": self.up[:,2] < .45}
         fall = ~self.valid | (height < .67) | (self.torso_up < .5) | (self.up[:, 2] < .45)
@@ -680,8 +726,8 @@ class Crouching(Standing):
     label = "Crouch"
     goal_command = np.array([0.] * len(GOAL_FIELDS) + [1.], dtype=np.float32)
 
-    def __init__(self, device, body, batch, place="cpu", *, reflexes=True):
-        super().__init__(device, body, batch, place, reflexes=reflexes)
+    def __init__(self, device, body, batch, place="cpu", *, reflexes=True, compile_control=True):
+        super().__init__(device, body, batch, place, reflexes=reflexes, compile_control=compile_control)
         if body.braced:
             raise ValueError("The impedance-v1 protocol is standing only")
         self.head_offset = self.constant(body.head_offset)
@@ -706,10 +752,14 @@ class Crouching(Standing):
         fall = ~self.valid | ~on_feet | other_body_down | (self.torso_up < .4) | (self.up[:, 2] < .25)
         # Reward sustained head lowering. Limit credit for simply bowing at the waist.
         head_drop = self.body.rest_head_z - self.head_height()
-        hip_height = self.body.centers[0, 2] - SOLE_Z
+        hip_height = self.rest_pelvis_height
         drop = torch.minimum(head_drop, hip_height-root[:, 2]+.08)
         depth = (drop / hip_height).clamp(0, 1)
         return self.posture_reward(.5 + (self.max_reward_per_second-.5)*depth, fall)
 
 
 TARGETS = {"standing": Standing, "crouch": Crouching}
+
+
+def control_world(task, device, body, batch, place, *, compile_control=True):
+    return TARGETS[task](device, body, batch, place, compile_control=compile_control)

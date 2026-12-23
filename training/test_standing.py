@@ -12,11 +12,12 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from hotfish import direct, pyscene, tensor
+from hotfish import direct, physics, pyscene, tensor
 from scipy.spatial.transform import Rotation
 
 from . import learn
-from .body import Body, Crouching, HoldingCost, DT, Standing, joint_work_joules, perturb_excitation
+from .feedback import PackedFeedback, cuda_snapshot
+from .body import Body, Crouching, HoldingCost, DT, Standing, control_world, joint_work_joules, perturb_excitation
 from .learn import PauseControl, energy_weight, set_energy_weight, actuation_noise, set_actuation_noise, load
 from .ppo import Policy, gae, rollout, update
 from .preview import Readout, next_preview_action, reset_reason, toggle_action
@@ -24,6 +25,106 @@ from .rig import ASSET, Skeleton, load_landmarks
 
 
 class StandingTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for feedback handoff")
+    def test_packed_feedback_matches_individual_tensors_after_step_and_partial_reset(self):
+        device = direct.Device()
+        ordinal = device.cuda_sharing.device_index
+        if ordinal is None:
+            self.skipTest("Hotfish adapter does not support CUDA sharing")
+        place = torch.device("cuda", ordinal)
+        model = physics.Model()
+        body = model.add_rigid(physics.Sphere(.1), mass=1., position=(0., 0., .09))
+        model.add_static(physics.Plane())
+        model.add_joint(physics.JointType.SLIDER, None, body, anchor=(0., 0., .09), axis=(0., 0., 1.))
+        world = model.compile(device, batch_size=2, cuda_shared=True)
+        packed = PackedFeedback(device, world, place)
+        sources = (world.pose_tensor, world.joint_tensor, world.contact_force_tensor)
+        with torch.cuda.stream(torch.cuda.Stream(device=place)):
+            world.step(1 / 240, substeps=2)
+            before = packed.read()
+            expected = [cuda_snapshot(source, place) for source in sources]
+            for result, original in zip(before, expected, strict=True):
+                self.assertTrue(torch.equal(result, original))
+            self.assertGreater(before[2][0].abs().max().item(), 0.)
+            world.reset([0])
+            after = packed.read()
+            for result, source in zip(after, sources, strict=True):
+                self.assertTrue(torch.equal(result, cuda_snapshot(source, place)))
+            self.assertTrue(torch.equal(after[2][1], before[2][1]))
+            self.assertEqual(after[2][0].count_nonzero().item(), 0)
+            self.assertTrue(torch.equal(before[2], expected[2]))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for queued physics")
+    @torch.no_grad()
+    def test_queued_rigid_contacts_match_blocking_feedback(self):
+        device = direct.Device(graphics=True)
+        ordinal = device.cuda_sharing.device_index
+        if ordinal is None:
+            self.skipTest("Hotfish adapter does not support CUDA sharing")
+        place = torch.device("cuda", ordinal)
+        body = Body(load_landmarks(device), braced=True)
+        for batch in (1, 2):
+            with self.subTest(batch=batch), torch.cuda.stream(torch.cuda.Stream(device=place)):
+                env = Standing(device, body, batch, place, compile_control=False)
+                reference = body.model.compile(device, batch_size=batch, cuda_shared=True)
+                count = len(body.model.rigid_rest_poses)
+                self.assertEqual(env.world.contact_capacity, 8 * count * (count - 1) // 2)
+                initial_capacity = reference.contact_capacity
+                # Overlap the rig in one lane to force the compact reference
+                # beyond its initial capacity. Other lanes start in the bind pose.
+                for world in (env.world, reference):
+                    world.reset()
+                    for handle in body.handles:
+                        world.set_rigid_state(handle, physics.Pose((0., 0., .02), (0., 0., 0., 1.)))
+                command = torch.full((batch, len(body.joints)), .1, device=place)
+                for torques in (command, -command):
+                    env.apply_torque(torques, 1 / 180)
+                    actual = env.feedback.read()
+                    reference.step(1 / 180, substeps=body.substeps, commands=env.commands.view)
+                    expected = (reference.pose_tensor, reference.joint_tensor, reference.contact_force_tensor)
+                    for result, source in zip(actual, expected, strict=True):
+                        self.assertTrue(torch.isfinite(result).all())
+                        torch.testing.assert_close(result, cuda_snapshot(source, place), rtol=0, atol=0)
+                self.assertGreater(reference.contact_capacity, initial_capacity)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required for Inductor control")
+    @torch.no_grad()
+    def test_compiled_control_matches_eager_after_reset(self):
+        from .control import decision_target, voluntary_command, step_controlled
+        device = direct.Device(graphics=True)
+        ordinal = device.cuda_sharing.device_index
+        if ordinal is None:
+            self.skipTest("Hotfish adapter does not support CUDA sharing")
+        place = torch.device("cuda", ordinal)
+        bind = load_landmarks(device)
+        for task in ("standing", "crouch"):
+            with self.subTest(task=task):
+                body = Body(bind, braced=task == "standing")
+                eager = control_world(task, device, body, 2, place, compile_control=False)
+                fused = control_world(task, device, body, 2, place)
+                self.assertIsNone(eager._compiled_feedback)
+                self.assertIsNotNone(fused._compiled_feedback)
+                target = decision_target(eager, torch.full((2, len(eager.action_spec)), .1, device=place))
+                for world in (eager, fused):
+                    step_controlled(world, target, 0., None)
+                    world.reset(instances=[1])
+                    step_controlled(world, target, 0., None)
+                # Drive the actuator and the support calculations from identical
+                # state, independent of chaotic contact divergence after a step.
+                for world in (eager, fused):
+                    world.reset()
+                results = []
+                for world in (eager, fused):
+                    u = voluntary_command(world, target)
+                    gravity = world.holding_cost.gravity_load(world.poses)
+                    results.append(world._actuate(u, 1 / 180, gravity))
+                for actual, expected in zip(results[1], results[0], strict=True):
+                    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+                _, expected_fall = step_controlled(eager, target, 0., None)
+                reward, fell = step_controlled(fused, target, 0., None)
+                self.assertTrue(torch.isfinite(fused.observe()).all() and torch.isfinite(reward).all())
+                self.assertTrue(torch.equal(fell, expected_fall))
+
     def test_motor_noise_is_bounded_seeded_and_independent_of_policy_commands(self):
         excitation = torch.full((4, 4096), .5)
         generator = torch.Generator().manual_seed(91)
@@ -215,7 +316,7 @@ class StandingTests(unittest.TestCase):
         class TestWorld:
             goal = 0
             max_reward_per_second = 1.
-            def __init__(self, device, body, batch, place):
+            def __init__(self, device, body, batch, place, *, compile_control=True):
                 self.batch, self.place, self.body = batch, place, body
                 self.valid = torch.ones(batch, dtype=torch.bool)
                 self.work_j = self.hold_j = torch.zeros(batch)
@@ -359,7 +460,7 @@ class StandingTests(unittest.TestCase):
         class TestWorld:
             label = "Standing"
             max_reward_per_second = 1.
-            def __init__(self, device, body, batch, place):
+            def __init__(self, device, body, batch, place, *, compile_control=True):
                 self.batch, self.place, self.body = batch, place, body
                 self.valid = torch.ones(batch, dtype=torch.bool)
 

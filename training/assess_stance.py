@@ -17,7 +17,7 @@ from .settings import PPOSettings
 
 
 @torch.no_grad()
-def assess(output, checkpoint, seed, lanes, seconds, actor, backend):
+def assess(output, checkpoint, seed, lanes, seconds, actor, backend, *, compile_control=True):
     device = direct.Device(graphics=True)
     place = training_device(device, backend)
     starts = np.random.default_rng(seed).uniform(-.035, .035, (lanes, 2))
@@ -26,7 +26,7 @@ def assess(output, checkpoint, seed, lanes, seconds, actor, backend):
         conditions.extend(("learned", mode) for mode in ("quiet","noise","push"))
         conditions.extend((f"without_{name}", "push") for name in BLOCKS)
     groups = len(conditions)
-    env = Standing(device, Body(load_landmarks(device),braced=True), groups*lanes, place)
+    env = Standing(device, Body(load_landmarks(device),braced=True), groups*lanes, place, compile_control=compile_control)
     state = torch.load(checkpoint,map_location="cpu",weights_only=True) if checkpoint else None
     if state:
         cfg = PPOSettings(**state["ppo_settings"])
@@ -105,7 +105,9 @@ if __name__ == "__main__":
     parser.add_argument("--seed",type=int,default=527091)
     parser.add_argument("--seconds",type=float,default=30.)
     parser.add_argument("--device",choices=("cuda","cpu","auto"),default="auto")
+    parser.add_argument("--compile-control", action=argparse.BooleanOptionalAction, default=True,
+                        help="compile CUDA control by default")
     args=parser.parse_args()
     if args.lanes<1 or not np.isfinite(args.seconds) or args.seconds<DT or args.seed<0:
         parser.error("Invalid trial length, lane count or seed")
-    assess(args.output,args.checkpoint,args.seed,args.lanes,args.seconds,args.actor,args.device)
+    assess(args.output,args.checkpoint,args.seed,args.lanes,args.seconds,args.actor,args.device,compile_control=args.compile_control)

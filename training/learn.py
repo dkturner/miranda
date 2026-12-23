@@ -15,7 +15,7 @@ import torch
 from filelock import FileLock, Timeout
 from hotfish import direct
 
-from .body import Body, TARGETS, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
+from .body import Body, TARGETS, control_world, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS
 from .cohort import COHORT_SIZE, champion_fields, evolve, member, next_member, rank, recruitment_offsets
 from .collection import Collector
 from .settings import PPOSettings
@@ -261,14 +261,14 @@ def training_worker(*args):
     train(*args)
 
 
-def train(bind, path, num_envs, seed, generations, stop, pause=None, backend="auto", task="standing", old_crouch=None, first_generation=None, config=None):
+def train(bind, path, num_envs, seed, generations, stop, pause=None, backend="auto", task="standing", old_crouch=None, first_generation=None, config=None, compile_control=True):
     if path.name == "controller.pt":
         raise ValueError(f"Prior controller path {path}. Use a fresh --run-dir for muscle training.")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         # Also exclude older trainers still running against this directory.
         with FileLock(str(path.with_name("controller.npz.lock")), timeout=0):
-            run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config)
+            run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config, compile_control)
     except Timeout as error:
         raise RuntimeError(f"Another trainer is writing to {path.parent}") from error
 
@@ -284,7 +284,7 @@ def training_device(device, backend):
     return torch.device("cpu")
 
 
-def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config):
+def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task, old_crouch, first_generation, config, compile_control=True):
     persisted = torch.load(path, weights_only=True, map_location="cpu") if path.exists() else None
     config = config or PPOSettings(**(persisted or {}).get("ppo_settings", {}))
     device = direct.Device()
@@ -303,13 +303,13 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
     task = "+".join(actions)
     lane_count = max(num_envs, len(actions))
     quotas = {key: lane_count//len(actions) + int(i < lane_count%len(actions)) for i,key in enumerate(actions)}
-    worlds = {key: TARGETS[key](device, body, n, place) for key,n in quotas.items()}
+    worlds = {key: control_world(key, device, body, n, place, compile_control=compile_control) for key,n in quotas.items()}
     def starts_at(generation):
         if config.stance:
             selection_rng = np.random.default_rng(np.random.SeedSequence([seed,generation//10,25157]))
             return tuple(map(tuple,selection_rng.uniform(-.035,.035,(6,2)).tolist()))*2
         return selection_leans(generation,seed)
-    assess = {key: TARGETS[key](device, body, 2*len(starts_at(0)), place) for key in actions}
+    assess = {key: control_world(key, device, body, 2*len(starts_at(0)), place, compile_control=compile_control) for key in actions}
     first_world = worlds[actions[0]]
     policy = Policy(first_world, config).to(place)
     if persisted is not None:
@@ -398,7 +398,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
                         row["recovery"] = item["recovery"]
             else:
                 if not champion_worlds:
-                    champion_worlds.update({key: TARGETS[key](device, body, len(elites)*len(starts), place)
+                    champion_worlds.update({key: control_world(key, device, body, len(elites)*len(starts), place, compile_control=compile_control)
                                             for key in actions})
 
                 def keep_trial():
@@ -438,7 +438,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
         groups = len(offsets)
         tilts = rng.uniform(-.035, .035, (2, 2)).tolist()
         if not search_worlds:
-            search_worlds.update({key: TARGETS[key](device, body, groups*len(tilts), place) for key in actions})
+            search_worlds.update({key: control_world(key, device, body, groups*len(tilts), place, compile_control=compile_control) for key in actions})
         bias = offsets.repeat_interleave(len(tilts), dim=0)
         weight, noise, duration = settings(force=True)
 
@@ -506,7 +506,7 @@ def run_ppo(bind, path, num_envs, seed, generations, stop, pause, backend, task,
             if identity not in collectors:
                 world = reusable_worlds.pop(key, None)
                 if world is None:
-                    world = TARGETS[key](device, body, quotas[key], place)
+                    world = control_world(key, device, body, quotas[key], place, compile_control=compile_control)
                 collectors[identity] = Collector(world, rng.uniform(-.035, .035, (world.batch, 2)),
                                                  horizon=config.episode_decisions)
             sample = collectors[identity].collect(policy, generator, rng, weight, noise, ready)
