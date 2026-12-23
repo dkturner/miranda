@@ -43,7 +43,8 @@ def knee_flexion_limit(hip, knee, ankle):
 
 
 class Body:
-    def __init__(self, bind, *, stage1_replay=False, spatial=True, ground_height=0., legacy_spine=False):
+    def __init__(self, bind, *, stage1_replay=False, spatial=True, ground_height=0., legacy_spine=False, braced=False):
+        self.braced = braced
         self.ground_height = ground_height
         self.spatial = spatial and not stage1_replay
         self.spine_settings = SPINE_SETTINGS if self.spatial and not legacy_spine else None
@@ -248,9 +249,11 @@ class Body:
         return self._geometries[key]
 
 
-def perturb_excitation(excitation, noise_percent, generator, *, paired=False, groups=1, extra_noise=None):
+def perturb_excitation(excitation, noise_percent, generator, *, paired=False, groups=1, extra_noise=None, controller=None):
     """Add independent muscle noise before activation dynamics, in percent of full excitation."""
     if noise_percent == 0:
+        if controller is not None:
+            controller.noise_clipping.zero_()
         return excitation
     # Evaluation runs the incumbent and challenger on identical disturbances.
     groups = 2 if paired else groups
@@ -266,7 +269,10 @@ def perturb_excitation(excitation, noise_percent, generator, *, paired=False, gr
         noise = torch.cat((fixed, extra))
     if groups > 1:
         noise = noise.repeat(groups, 1)
-    return (excitation + noise * (noise_percent / 100)).clamp(0, 1)
+    noisy = excitation + noise * (noise_percent / 100)
+    if controller is not None:
+        controller.noise_clipping = ((noisy < 0) | (noisy > 1)).float().mean(1)
+    return noisy.clamp(0, 1)
 
 
 def joint_work_joules(torque_nm, angle_before, angle_after):
@@ -386,6 +392,9 @@ class Standing:
                                               for s in ("L", "R")], device=self.place)
             self.ankle_sign = self.constant([[1., body.axes[names.index(f"ankle_roll.{s}")][1]]
                                              for s in ("L", "R")])
+        from .control import ACTION_NAMES, Impedance
+        self.stance = Impedance(self) if body.braced else None
+        self.action_spec = tuple(ACTION_NAMES if body.braced else body.muscle_names)
         self.identity = self.constant([0, 0, 0, 1])
         self.reset()
 
@@ -456,7 +465,12 @@ class Standing:
             self.work_j[lanes] = self.hold_j[lanes] = 0.
             self.lane_ticks[lanes] = 0
         reset_lanes = slice(None) if full else lanes
-        reset_activation(self.activation, reset_lanes)
+        if self.stance is None:
+            reset_activation(self.activation, reset_lanes)
+        else:
+            self.stance.pushes.reset(lanes, tilts)
+            self.stance.reset(reset_lanes)
+            self.activation[reset_lanes] = self.stance.preload
         if hasattr(self, "muscle_diagnostics"):
             self.muscle_diagnostics[reset_lanes] = 0.
             self.peak_raw_nm[reset_lanes] = 0.
@@ -542,11 +556,12 @@ class Standing:
             patch = torch.stack((self.support_load[..., :2].sum(-1), self.support_load[..., 2]), -1)
             support = (self.com_velocity, (patch/350).flatten(1), self.foot_velocity.flatten(1),
                        self.foot_height, self.contact_seconds)
+        reference = self.stance.features(self) if self.stance is not None else ()
         return torch.cat((self.up, rotate(self.root, self.velocity, inverse=True), self.spin*.2,
                           self.poses[:, 0, 2:3], self.torso_up[:, None], self.joint[:, :, 0],
                           self.joint[:, :, 1]*.1, (self.contacts/350).clamp(0, 2), local.flatten(1),
                           self.activation, command.expand(self.batch, -1), *support,
-                          self.muscle_strain(), self.tension), dim=1).clamp(-5, 5)
+                          self.muscle_strain(), self.tension, *reference), dim=1).clamp(-5, 5)
 
     def muscle_strain(self):
         return -(self.joint[:, :, 0]-self.neutral) @ self.geometry.S
@@ -554,11 +569,15 @@ class Standing:
     def forces(self, excitation, dt):
         angle, rate = self.joint.unbind(-1)
         return muscle_step(angle, rate, self.activation, excitation, self.neutral,
-                           self.geometry.S, self.geometry.C, dt)
+                           self.geometry.S, self.geometry.C, dt,
+                           **({} if self.stance is None else dict(speed_scale=self.stance.speed, stretch_gain=self.stance.gain,
+                               hold_strain=self.stance.hold)))
 
     def feedback_excitation(self, voluntary):
         if not self.reflexes:
             return voluntary
+        if self.stance is not None:
+            return self.stance.feedback(self, voluntary)
         torso_up = rotate(self.poses[:, self.body.torso, 3:], self.z_axis)
         align = torch.linalg.cross(torso_up, self.z_axis.expand_as(torso_up))
         pitch = (align * rotate(self.root, self.spine_axis)).sum(1)
@@ -583,6 +602,8 @@ class Standing:
         self.world.step(dt, substeps=self.body.substeps, commands=self.commands.view)
 
     def step(self, excitation):
+        if self.stance is not None:
+            self.stance.pushes.step(self)
         previous_rotation = self.root
         work = torch.zeros_like(self.work_j)
         hold = torch.zeros_like(work)
@@ -619,7 +640,8 @@ class Standing:
         self.prev_root = root
         self.lane_ticks += 1
         self.ticks += 1
-        return self.task_reward(root)
+        reward = self.task_reward(root)
+        return reward
 
     def posture_reward(self, rate, fall):
         if self.reward_version == 2:
@@ -633,7 +655,19 @@ class Standing:
 
     def task_reward(self, root):
         height = root[:, 2]/(self.body.centers[0, 2]-SOLE_Z)
+        self.failure_tests = {"invalid": ~self.valid, "low_pelvis": height < .67,
+                              "torso_tilt": self.torso_up < .5, "pelvis_tilt": self.up[:,2] < .45}
         fall = ~self.valid | (height < .67) | (self.torso_up < .5) | (self.up[:, 2] < .45)
+        if self.stance is not None:
+            m = self.stance.measures(self)
+            self.stance.last_measures = m
+            quality = (.25 * torch.exp(-(m["tilt"]/.18).square()) +
+                       .20 * torch.exp(-(m["height_error"]/.06).square()) +
+                       .20 * torch.exp(-(m["error"]/.08).square()) +
+                       .15 * torch.exp(-(m["speed"]/.25).square()) +
+                       .10 * m["supported"] * torch.exp(-(m["slip"]/.08).square()) +
+                       .10 * (1-m["near_stop"]))
+            return torch.where(fall,0.,DT*(.5+.5*quality)), fall
         distance = torch.linalg.vector_norm(root[:, :2]-self.origin[:, :2], dim=1)
         quality = (.38*self.torso_up.clamp(0, 1) + .24*torch.exp(-4*(height-1).abs()) +
                    .18*torch.exp(-3*distance) + .1*torch.exp(-(self.joint[:, :, 0]-self.neutral).square().mean(1)) +
@@ -648,6 +682,8 @@ class Crouching(Standing):
 
     def __init__(self, device, body, batch, place="cpu", *, reflexes=True):
         super().__init__(device, body, batch, place, reflexes=reflexes)
+        if body.braced:
+            raise ValueError("The impedance-v1 protocol is standing only")
         self.head_offset = self.constant(body.head_offset)
         self.box_extents = self.constant(np.array(body.half_sizes))
         self.nonfeet = torch.tensor([i for i in range(body.count) if i not in body.ground_parts], device=self.place)
@@ -665,6 +701,8 @@ class Crouching(Standing):
         bottoms = self.poses[:, :, 2] - (local_up.abs()*self.box_extents).sum(-1)
         on_feet = bottoms.index_select(1, self.ground_indices).amin(1) <= .035
         other_body_down = bottoms.index_select(1, self.nonfeet).amin(1) <= .002
+        self.failure_tests = {"invalid": ~self.valid, "airborne": ~on_feet, "body_contact": other_body_down,
+                              "torso_tilt": self.torso_up < .4, "pelvis_tilt": self.up[:,2] < .25}
         fall = ~self.valid | ~on_feet | other_body_down | (self.torso_up < .4) | (self.up[:, 2] < .25)
         # Reward sustained head lowering. Limit credit for simply bowing at the waist.
         head_drop = self.body.rest_head_z - self.head_height()

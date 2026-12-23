@@ -7,7 +7,8 @@ from torch import nn
 
 from . import balance
 from .muscles import CURVES, FEEDBACK_HZ, INITIAL_ACTIVATION, MAX_REFLEX, SPINE_GAIN, SUBSTEPS
-from .body import DT, DEFAULT_DURATION_SECONDS, GOAL_FIELDS, perturb_excitation
+from .control import decision_target, step_controlled
+from .body import DT, DEFAULT_DURATION_SECONDS, GOAL_FIELDS
 
 
 POLICY_INTERVAL = 4  # 15 decisions per simulated second.
@@ -84,11 +85,20 @@ class Policy(nn.Module):
             self.layout["knee_joint_settings"] = dict(body.knee_settings)
         if getattr(body, "spine_settings", None):
             self.layout["shared_spine_pivot"] = dict(body.spine_settings)
+        if getattr(env, "stance", None) is not None:
+            from .control import DYNAMICS
+            from .control import ACTION_NAMES, FEATURE_NAMES
+            outputs = len(env.action_spec)
+            channels.extend(FEATURE_NAMES)
+            if len(channels) != inputs:
+                raise ValueError("Impedance observation schema does not match the simulation")
+            self.layout.update(dynamics=DYNAMICS, impedance=env.stance.layout, actions=ACTION_NAMES, muscles=muscles, initial_activation="gravity-preload", initial_activation_rule="gravity-preload",
+                               rewards={"standing": 3})
         self.config = config
         hidden = (256, 256, 128) if config and config.architecture == "wide" else (24,)
         mask = None
         if config:
-            self.layout.update(version=6, hidden=list(hidden), policy_interval=config.interval,
+            self.layout.update(version=7 if getattr(env,"stance",None) is not None else 6, hidden=list(hidden), policy_interval=config.interval,
                                normalization="running-continuous-v1")
             selectors = {"stand", "crouch", "walk", "sit", "grasp"}
             mask = [name not in selectors for name in channels] if len(channels) == inputs else [True]*inputs
@@ -96,15 +106,19 @@ class Policy(nn.Module):
         self.critic = network(inputs, 1, hidden, mask)
         self.log_std = nn.Parameter(torch.full((outputs,), -.9))
         nn.init.orthogonal_(self.actor[-1].weight, gain=.03)
-        nn.init.constant_(self.actor[-1].bias, -1.)
-        initial = getattr(env, "initial_excitation", None)
-        if initial is not None:
-            with torch.no_grad():
-                self.actor[-1].bias.copy_(torch.logit(initial))
+        if getattr(env, "stance", None) is not None:
+            nn.init.zeros_(self.actor[-1].weight)
+            nn.init.zeros_(self.actor[-1].bias)
+            nn.init.constant_(self.log_std, -2.5)
+        else:
+            nn.init.constant_(self.actor[-1].bias, -1.)
+            initial = getattr(env, "initial_excitation", None)
+            if initial is not None:
+                with torch.no_grad():
+                    self.actor[-1].bias.copy_(torch.logit(initial))
 
     def log_probability(self, mean, action):
-        # Store the Gaussian logits before the sigmoid. The change-of-variables
-        # term is identical for both policies and cancels in their PPO ratio.
+        # PPO scores the sampled Gaussian action before the deterministic muscle mapping.
         log_std = self.log_std.clamp(-4, 1)
         error = (action-mean) * torch.exp(-log_std)
         return (-.5*error.square() - log_std - .5*log(2*pi)).sum(-1)
@@ -145,6 +159,20 @@ def rollout(env, policy, tilts, weight, ready, *, generator=None, champion, nois
     alive = torch.ones(env.batch, dtype=torch.bool, device=env.place)
     totals = torch.zeros((4, env.batch), device=env.place)
     limit = round(duration_seconds/DT)
+    recovery = None
+    if getattr(env, "stance", None) is not None:
+        import numpy as np
+        from .control import Recovery
+        groups = 2 if paired else noise_groups
+        per_group = env.batch//groups
+        half = per_group//2
+        quiet = np.tile(np.arange(per_group)<half,groups)
+        schedule = env.stance.pushes
+        schedule.enabled = True
+        schedule.repeat = False
+        schedule.tick[quiet] = limit+1
+        recovery = Recovery(env,schedule.tick.copy())
+        tick = 0
     for t in range(0, limit, interval):
         obs = env.observe()
         if paired:
@@ -152,27 +180,42 @@ def rollout(env, policy, tilts, weight, ready, *, generator=None, champion, nois
             logits = torch.cat((champion(old), policy.actor(new)))
         else:
             logits = champion(obs)
-        target = logits.sigmoid()
+        target = decision_target(env, logits)
         for _ in range(min(interval, limit-t)):
             if not ready():
                 return None
-            excitation = perturb_excitation(target, noise_percent, generator, paired=paired, groups=noise_groups,
-                                             extra_noise=extra_noise)
-            reward, fall = env.step(excitation)
+            reward, fall = step_controlled(env, target, noise_percent, generator, paired=paired,
+                                           groups=noise_groups, extra_noise=extra_noise)
             valid = alive & env.valid
             alive = valid & ~fall
+            if recovery is not None:
+                recovery.advance(tick,alive,env.stance.last_measures)
+                tick += 1
             totals[0] += torch.where(alive, reward, 0.)
             totals[1] += alive
             totals[2] += torch.where(valid, env.work_j, 0.)
             totals[3] += torch.where(valid, env.hold_j, 0.)
         if not alive.any().item():
             break
-    return EpisodeResult(totals[0], totals[1]*DT, totals[2], totals[3]), None
+    result = EpisodeResult(totals[0], totals[1]*DT, totals[2], totals[3])
+    if recovery is not None:
+        result.muscle_report = []
+        for i in range(groups):
+            first = i*per_group
+            q = slice(first,first+half)
+            p = slice(first+half,first+per_group)
+            times = recovery.elapsed[p][alive[p] & (recovery.elapsed[p]>=0)].cpu().numpy()*DT
+            result.muscle_report.append(dict(quiet_survivors=int(alive[q].sum()), quiet_seconds=float(result.duration[q].mean()),
+                push_survivors=int(alive[p].sum()), recovered=len(times),
+                median_s=float(np.median(times)) if len(times) else duration_seconds))
+    return result, None
 
 
 def update(policy, optimizer, batch, generator, ready):
     obs, actions, old_logp, returns, advantages = batch
     losses = []
+    with torch.no_grad():
+        ratio_error = (policy.log_probability(policy.actor(obs),actions)-old_logp).exp().sub(1).abs().max().item()
     for _ in range(4):
         order = torch.randperm(len(obs), generator=generator, device=obs.device)
         for idx in order.split(policy.config.minibatch if policy.config else 256):
@@ -199,6 +242,10 @@ def update(policy, optimizer, batch, generator, ready):
                                      explained_variance=(1-(returns-prediction).var(unbiased=False)/variance).item()
                                      if variance.item() > 1e-12 else None,
                                      action_std=policy.log_std.clamp(-4, 1).exp().mean().item())
+        policy.update_metrics["initial_ratio_max_error"] = ratio_error
+        if policy.layout.get("version") == 7:
+            from .control import BLOCKS, SIZES
+            policy.update_metrics["block_std"] = dict(zip(BLOCKS, [float(a.mean()) for a in policy.log_std.clamp(-4,1).exp().split(SIZES)]))
         if policy.config:
             policy.actor[0].fit_block(obs)
             policy.critic[0].load_state_dict(policy.actor[0].state_dict())

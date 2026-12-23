@@ -12,7 +12,8 @@ import numpy as np
 import torch
 from hotfish import direct
 
-from .body import Body, DT, TARGETS, perturb_excitation
+from .control import decision_target, step_controlled
+from .body import Body, DT, TARGETS
 from .collection import Collector
 from .learn import training_device
 from .ppo import Policy, rollout, update
@@ -33,8 +34,8 @@ def held_out(device, body, policy, place):
         seconds = torch.zeros(env.batch, device=place)
         for t in range(1800):
             if t % policy.config.interval == 0:
-                target = policy.actor(env.observe()).sigmoid()
-            _, fall = env.step(perturb_excitation(target,1.,rng))
+                target = decision_target(env, policy.actor(env.observe()))
+            _, fall = step_controlled(env, target, 1., rng)
             invalid |= live & ~env.valid
             live &= ~fall & env.valid
             seconds += live*DT

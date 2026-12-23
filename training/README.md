@@ -6,6 +6,24 @@ From the Miranda checkout, launch the trainer in the 3.14 environment.
 conda run --no-capture-output -n 3.14 python -m training
 ```
 
+The default run trains one 15 Hz PPO actor on standing in `training/runs/impedance-v1`. The actor has 280 inputs and 32 outputs. Ten outputs shift the resting angle of a muscle pair, twelve change its directional recruitment, and ten adjust co-contraction. The 60 Hz controller filters these requests. The 180 Hz feedback loop supplies all joint torque through the 46 muscles. Zero modulation reproduces the fixed-heading, double-support brace.
+
+The standing target uses the original station and a calibrated pelvis height and torso orientation. Falls, tracking, loaded-foot slip and approach to joint stops affect the objective. Recovery training starts at zero effort weight. The **Energy penalty** buttons adjust it in steps of 0.05 points/kJ and rescore the incumbent using recorded movement and holding energy. Candidate promotion requires better recovery on paired independent pushes and maintenance of quiet stance. Run history is saved by generation in `history/`, including selection starts, actual optimized returns, clipping, failure causes and timing.
+
+```sh
+python -m training --impedance --headless --run-dir training/runs/my-standing-run
+python -m training --zero-action
+python -m training --preview-learner
+python -m training.assess_stance held-out.json --checkpoint training/runs/impedance-v1/cohort.pt
+python -m training.verify_impedance parity.json
+```
+
+The zero-action and learner switches change only the preview. Paused replay uses the same start and noise seed in both modes. The assessment compares zero modulation, the latest learner and each of three ablations. Use `--actor elite` for the promoted policy. The diagnostic fixture and the held-out results are documented in the [standing benchmark](benchmarks/impedance-v1/README.md).
+
+## Earlier mixed-action trainer
+
+Open the original layout-6 cohort with `python -m training --run-dir training/runs/ppo-v3`. A custom directory starts the legacy trainer unless it already contains an impedance checkpoint or you pass `--impedance`. The following controls and mixed-action settings describe that legacy run.
+
 Use the **Actions to train** checkboxes to select Standing, Crouch, or both. Both are checked by default. The trainer saves checkbox changes in `training-actions.json` in the run directory. Keep at least one action checked; use **Pause training** to suspend updates. In windowed or headless mode, `--target crouch` selects crouch for that launch. Repeat the option to specify multiple actions.
 
 Each PPO update trains one cohort member on a fixed block of decisions from each assigned lane (64 by default). Each action gets its own lane quota, command and reward. Falls reset just the affected lanes before their next decision. Surviving lanes continue into the same member’s next block. The optimizer shuffles the transitions together. For each action, selection adds the time balanced to the energy-adjusted task score divided by the maximum reward per second. The score deduction is capped at half the time balanced. Mixed selection uses the harmonic mean across checked actions so a strong action cannot compensate for an immediate fall on another. Changing a checkbox keeps completed generations and starts a new collection for the selected mix.
@@ -20,7 +38,7 @@ The window shows the best evaluated controller driving Miranda's skinned Blender
 
 Drag the **Test run duration** slider below the noise controls to choose 1–120 simulated seconds in whole-second increments (default 30). Releasing the slider saves the choice in the run directory’s `duration-seconds.json`, which headless training also reads. Changing the duration restarts the live preview and reassesses champions and challengers at the new limit. Training continues at the configured decision budget.
 
-**Pause training** freezes the preview and suspends the worker between physics steps. **Replay** starts the saved champion from the same evaluation lean each time. During replay the physics keeps running past a fall and past the selected time limit. Click Replay again to start over, or **Resume training** to continue the interrupted generation.
+**Pause training** freezes the preview and suspends the worker between physics steps. **Replay** starts the saved champion from the same evaluation lean each time. Replay buffers fixed 60 Hz physics poses in a background worker and plays them at 1× wall-clock speed. The window interpolates positions and rotations between ticks. Playback starts with 0.5 seconds of poses ready (30 physics ticks). If the buffer runs dry, the HUD displays progress while the same half-second buffer refills. Pressing Replay again reuses the recorded prefix when available. Replay continues past falls and the selected time limit. Click Replay again to start over, or **Resume training** to continue the interrupted generation.
 
 The HUD chart shows task loss per scheduled simulated second for the latest 100 updates. It subtracts earned task reward from the action’s reward ceiling and adds the full measured energy penalty. Mixed training divides each action’s result by its reward ceiling before averaging. Lower is better. The console reports the PPO optimizer loss separately. The training time below the chart averages completed episodes in the block and is shown when an episode has ended.
 
@@ -88,7 +106,7 @@ The serial joint frames share the original segment's mass, bind-space centre of 
 
 The three trunk hinges share one waist pivot. Their stops engage at 20° of backward bend, 32° of forward bend, 16° of side bend and 22° of twist. These are simulation settings. Ground impacts can briefly carry the torso past a stop. The preview distributes the resulting rotation over three lower-spine bones and keeps the head and shoulders aligned with the simulated chest.
 
-Resuming an existing PPO cohort keeps its networks and optimizer state. On the first run with these trunk settings, the trainer clears the old scores and loss chart and evaluates the cohort again. The standalone replay tool uses the physics recorded for each archived checkpoint.
+Resuming an existing PPO cohort keeps its networks and optimizer state. On the first run with these trunk settings, the trainer clears the old scores and loss chart and evaluates the cohort again. The standalone replay tool uses the physics recorded for each archived checkpoint and exports interpolated GIFs at 50 frames per second.
 
 ## Continuous PPO training
 

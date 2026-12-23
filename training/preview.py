@@ -5,12 +5,14 @@ import numpy as np
 import torch
 from hotfish import direct, geom, pyscene
 from PIL import Image, ImageDraw
+from scipy.spatial.transform import Rotation
 
 from app.overlay import font
 from app.viewer import Surface
-from .body import (Body, TARGETS, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS,
-                   perturb_excitation)
+from .control import decision_target, step_controlled
+from .body import (Body, TARGETS, DT, DEFAULT_DURATION_SECONDS, MIN_DURATION_SECONDS, MAX_DURATION_SECONDS)
 from .ppo import Policy
+from .playback import ReplayStream
 from .learn import (training_device, load, energy_weight, set_energy_weight, DEFAULT_ENERGY_WEIGHT,
                     ENERGY_WEIGHT_STEP, MAX_ENERGY_WEIGHT, actuation_noise, set_actuation_noise,
                     DEFAULT_NOISE_PERCENT, NOISE_STEP_PERCENT, MAX_NOISE_PERCENT, EVALUATION_NOISE_SEED,
@@ -26,14 +28,16 @@ class Readout:
     duration_draft = None
     slider_track = (36, 546, 316)  # left, center y, right in HUD pixels
 
-    @staticmethod
-    def action_boxes():
-        for i, key in enumerate(TARGETS):
+    impedance = False
+    zero_action = False
+    show_learner = False
+
+    def action_boxes(self):
+        for i, key in enumerate(("standing",) if self.impedance else TARGETS):
             x, y = 24 + 154*(i % 2), 33 + 30*(i // 2)
             yield key, (x, y, x+149, y+28)
 
-    @staticmethod
-    def buttons(mode):
+    def buttons(self, mode):
         adjust = (("less", "−", (28, 339, 66, 370)), ("more", "+", (286, 339, 324, 370)),
                   ("noise_less", "−", (28, 445, 66, 476)), ("noise_more", "+", (286, 445, 324, 476)))
         if mode == "live":
@@ -98,7 +102,11 @@ class Readout:
         image = Image.new("RGBA", (width, height))
         pen = ImageDraw.Draw(image)
         title = f"{TARGETS[task].label} replay   {elapsed:.1f} s" if mode == "replay" else f"{TARGETS[task].label}   {elapsed:.1f} / {duration} s"
-        if score is None:
+        if self.zero_action:
+            title = f"Zero modulation   {elapsed:.1f} s"
+        if self.show_learner or self.zero_action:
+            detail = f"Generation {latest}  ·  " + ("Learner" if self.show_learner else "Zero-action reference")
+        elif score is None:
             detail = f"Gen {latest}   ·   Champion #{gen}   ·   Assessing…" if gen else "Loading cohort…"
         else:
             detail = f"Gen {latest}  ·  #{gen} champion  ·  {seconds:.1f} s  ·  {score:.2f} pts"
@@ -223,8 +231,9 @@ def posture_scene(device, subpass):
     return graph, lighting, stage, avatar_draw, rigs, skin
 
 
-def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None, config=None):
+def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None, config=None, zero_action=False, show_learner=False):
     window = direct.Window(title="Miranda | Posture training", width=960, height=720)
+    replay = None
     try:
         subpass = window.add_render_pass().add_subpass()
         graph, lighting, stage, avatar_draw, rigs, skin = posture_scene(window, subpass)
@@ -232,15 +241,17 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
         camera_offset = np.array([1.75, -4., .58])
         surface, hud = Surface(window, subpass, overlay_size=Readout.size), Readout()
         place = training_device(window, backend)
-        body = Body(skin.bind)
+        body = Body(skin.bind, braced=bool(config and config.stance))
 
+        hud.impedance = body.braced
+        hud.zero_action = zero_action
+        hud.show_learner = show_learner
         actions = action_series(list(TARGETS) if actions is None else actions)
         task = actions[0]
         worlds = {task: TARGETS[task](window, body, 1, place)}
         env = worlds[task]
         advance = False
         live_noise_rng = torch.Generator(device=place).manual_seed(seed)
-        replay_noise_rng = torch.Generator(device=place)
         torch.manual_seed(seed)
         net = Policy(env, config).to(place).eval()
         worker = start_worker(skin.bind, actions)
@@ -250,12 +261,14 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
         mode, restart = "pausing" if pause.requested.is_set() else "live", True
         latest_state, stamp, next_check = None, None, 0.
         latest, losses, weights_used, work_j = 0, (), (), None
-        selected = energy_weight(path, DEFAULT_ENERGY_WEIGHT)
+        selected = energy_weight(path, 0. if config and config.stance else DEFAULT_ENERGY_WEIGHT)
         selected_noise = actuation_noise(path, DEFAULT_NOISE_PERCENT)
         noise_history, mean_stand, hold_j, holding_since = (), None, None, 1
         duration = run_duration(path)
         duration_history, tasks = (), ()
-        matrix = skin.drive(env.body, env.poses[0].cpu().numpy(), rigs)
+        poses = env.poses[0].cpu().numpy()
+        matrix = skin.drive(body, poses, rigs)
+        displayed_time = 0.
         while not window.should_close() and not stop.is_set():
             window.poll_events()
             if not worker.is_alive():
@@ -266,7 +279,7 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
             if mode == "pausing" and pause.acknowledged.is_set():
                 mode, reason, next_check = "paused", "Training paused", 0.
             action = hud.click(window, surface, mode)
-            if action in TARGETS:
+            if action in TARGETS and not body.braced:
                 chosen = toggle_action(actions, action)
                 if chosen != actions:
                     actions = chosen
@@ -279,8 +292,9 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                 set_run_duration(path, action)
                 next_check = 0.
             elif action in ("less", "more"):
-                step = ENERGY_WEIGHT_STEP if action == "more" else -ENERGY_WEIGHT_STEP
-                selected = min(MAX_ENERGY_WEIGHT, max(0., selected + step))
+                increment = .05 if body.braced else ENERGY_WEIGHT_STEP
+                delta = increment if action == "more" else -increment
+                selected = min(MAX_ENERGY_WEIGHT, max(0., round(selected + delta, 2)))
                 set_energy_weight(path, selected)
             elif action in ("noise_less", "noise_more"):
                 step = NOISE_STEP_PERCENT if action == "noise_more" else -NOISE_STEP_PERCENT
@@ -296,6 +310,9 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
             elif action == "replay":
                 mode, reason, restart = "replay", "Training paused", True
 
+            if replay is not None and mode != "replay":
+                replay.close()
+                replay = None
             if advance and restart:
                 task = next_preview_action(actions, task)
                 if task not in worlds:
@@ -335,46 +352,71 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
             if restart:
                 measured = None
                 if latest_state is not None:
-                    net.actor.load_state_dict(latest_state["best"])
                     generation = latest_state["champion_id"]
-                    actor_generation = latest_state["best_generation"]
-                tilt = (.018, -.012) if mode == "replay" else rng.uniform(-.03, .03, 2)
+                    if show_learner:
+                        net.load_state_dict(latest_state["members"][0]["policy"])
+                        actor_generation = latest_state["generation"]
+                    else:
+                        net.actor.load_state_dict(latest_state["best"])
+                        actor_generation = latest_state["best_generation"]
                 episode_noise = selected_noise
-                noise_rng = replay_noise_rng.manual_seed(EVALUATION_NOISE_SEED) if mode == "replay" else live_noise_rng
-                env.reset(tilt)
+                if mode == "replay":
+                    key = (task, generation, actor_generation, episode_noise)
+                    if replay is None or key != replay_key or not replay.rewind():
+                        if replay is not None:
+                            replay.close()
+                        replay = ReplayStream(skin.bind, task, body.braced, place.type, net.actor,
+                                              net.layout["policy_interval"], episode_noise, zero_action)
+                        replay_key = key
+                else:
+                    env.reset(rng.uniform(-.03, .03, 2))
+                    poses = env.poses[0].cpu().numpy()
+                    matrix = skin.drive(body, poses, rigs)
                 focus = standing_focus.copy()
                 graph.camera(focus + camera_offset, focus)
-                episode_start = now
+                episode_start = time.monotonic()
+                displayed_time = 0.
                 restart = False
 
-            if mode in ("live", "replay"):
-                target = min(int((now-episode_start)/DT), env.ticks+4)
-                if mode == "live":
-                    target = min(target, round(duration / DT))
+            if mode == "replay":
+                previous_time = displayed_time
+                frame_pose, displayed_time = replay.frame(time.monotonic())
+                if frame_pose is not None and (frame_pose is not poses or displayed_time != previous_time):
+                    poses = frame_pose
+                    matrix = skin.drive(body, poses, rigs)
+                    centers = poses[:, :3]
+                    target_focus = (centers.min(axis=0) + centers.max(axis=0))/2
+                    target_focus[2] = max(.55, target_focus[2])
+                    focus += -np.expm1(-5.2 * (displayed_time-previous_time)) * (target_focus-focus)
+                    graph.camera(focus + camera_offset, focus)
+                if replay.playback.origin is None:
+                    if replay.end_reason:
+                        mode, reason = "paused", replay.end_reason
+                    else:
+                        ready = max(0, len(replay.playback.poses)-1)*DT
+                        reason = f"Buffering replay · {ready:.1f} / {replay.playback.reserve_ticks*DT:g} s"
+                else:
+                    reason = "Training paused · replay 1×"
+            elif mode == "live":
+                elapsed = max(0., now-episode_start)
+                target = min(int(elapsed/DT), env.ticks+4, round(duration / DT))
                 fell = False
                 while env.ticks < target:
                     with torch.no_grad():
                         if env.ticks % net.layout["policy_interval"] == 0:
-                            excitation = net.actor(env.observe()).sigmoid()
-                        _, falls = env.step(perturb_excitation(excitation, episode_noise, noise_rng))
-                    if not env.valid[0] or (mode == "live" and falls[0]):
+                            raw = net.actor(env.observe())
+                            excitation = decision_target(env, torch.zeros_like(raw) if zero_action else raw)
+                        _, falls = step_controlled(env, excitation, episode_noise, live_noise_rng)
+                    if not env.valid[0] or falls[0]:
                         fell = True
                         break
                 if env.valid[0]:
                     poses = env.poses[0].cpu().numpy()
-                    matrix = skin.drive(env.body, poses, rigs)
-                    if mode == "replay":
-                        centers = poses[:, :3]
-                        target_focus = (centers.min(axis=0) + centers.max(axis=0))/2
-                        target_focus[2] = max(.55, target_focus[2])
-                        focus += .16*(target_focus-focus)
-                        graph.camera(focus + camera_offset, focus)
-                elif mode == "replay":
-                    mode, reason = "paused", "Invalid physics state · replay available"
-                if mode == "live":
-                    ended = reset_reason(fell, env.ticks, now-episode_start, duration)
-                    if ended:
-                        reason, advance, restart = ended, True, True
+                    matrix = skin.drive(body, poses, rigs)
+                displayed_time = env.ticks*DT
+                ended = reset_reason(fell, env.ticks, elapsed, duration)
+                if ended:
+                    reason, advance, restart = ended, True, True
 
             if latest_state is not None:
                 if tuple(latest_state.get("actions", (latest_state["task"],))) == actions:
@@ -388,8 +430,11 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                             and measured.get("duration_seconds", DEFAULT_DURATION_SECONDS) == duration)
             seconds = measured["seconds"] if current_eval else -1.
             score = measured["score"] if current_eval else None
-            head_z = round(env.head_height().item(), 2) if task == "crouch" else None
-            hud.version = (generation, seconds, round(env.ticks*DT,1), reason, mode, latest,
+            head_z = None
+            if task == "crouch":
+                torso = poses[body.torso]
+                head_z = round(torso[2] + Rotation.from_quat(torso[3:]).apply(body.head_offset)[2], 2)
+            hud.version = (generation, seconds, round(displayed_time,1), reason, mode, latest,
                            losses, weights_used, selected, work_j, noise_history, selected_noise, mean_stand,
                            hold_j, holding_since, score, duration, hud.duration_draft or duration, duration_history,
                            task, actions, head_z, tasks)
@@ -401,8 +446,12 @@ def preview(path, seed, start_worker, stop, pause, backend="auto", actions=None,
                 stage.draw(frame)
                 avatar_draw.draw(frame, matrix)
                 surface.draw(frame, hud)
-            time.sleep(max(0., 1/30-(time.monotonic()-now)))
+            playing_replay = mode == "replay" and replay.playback.origin is not None
+            frame_interval = 1/120 if playing_replay else 1/30
+            time.sleep(max(0., frame_interval-(time.monotonic()-now)))
 
     finally:
         stop.set()
+        if replay is not None:
+            replay.close()
         window.wait_idle()

@@ -90,14 +90,16 @@ def reset_activation(a, lanes=slice(None)):
     a[lanes] = INITIAL_ACTIVATION
 
 
-def muscle_step(q, qd, a, u, q0, S, C, dt, curves=CURVES):
+def muscle_step(q, qd, a, u, q0, S, C, dt, curves=CURVES, *, speed_scale=1., stretch_gain=None, hold_strain=None, stretch_width=.02):
     alpha = -math.expm1(-dt / curves.activation_seconds)
     activation = a + alpha * (u.clamp(0, 1) - a)
     strain = -(q - q0) @ S
     speed = -qd @ S
     length_factor = torch.exp(-(strain / curves.length_width).square())
-    speed_factor = 1. + curves.velocity_gain * torch.tanh(speed / curves.velocity_scale)
+    speed_factor = 1. + curves.velocity_gain * speed_scale * torch.tanh(speed / curves.velocity_scale)
     passive = curves.passive_gain * torch.relu(strain-curves.passive_threshold).square()
     active = activation * length_factor * speed_factor
+    if stretch_gain is not None:
+        active = active * (1 + stretch_gain*torch.tanh((strain-hold_strain)/stretch_width))
     raw = (active + passive) @ C.T
     return activation, strain, speed, active, passive, raw

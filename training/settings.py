@@ -11,7 +11,11 @@ class PPOSettings:
     minibatch: int = 1024
     episode_decisions: int | None = None
 
+    stance: bool = False
+
     def __post_init__(self):
+        if self.stance and (self.members != 1 or self.decision_hz != 15):
+            raise ValueError("Impedance standing uses one learner at 15 Hz")
         if self.members not in (1, 4) or self.decision_hz not in (15, 30):
             raise ValueError("Use 1 or 4 members and a decision rate of 15 or 30 Hz")
         if self.episode_decisions is not None and self.episode_decisions < 1:
