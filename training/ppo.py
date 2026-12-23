@@ -68,7 +68,7 @@ class Policy(nn.Module):
                            tick_seconds=DT, policy_interval=POLICY_INTERVAL, feedback_hz=FEEDBACK_HZ,
                            physics_substeps=getattr(body, "substeps", SUBSTEPS), initial_activation=INITIAL_ACTIVATION,
                            spinal_excitation_gain=SPINE_GAIN if getattr(env, "reflexes", False) else 0.,
-                           spinal_excitation_limit=MAX_REFLEX, rewards={"standing": 1, "crouch": 1},
+                           spinal_excitation_limit=MAX_REFLEX, rewards=dict.fromkeys(("standing", "crouch"), getattr(env, "reward_version", 1)),
                            effort="absolute-work-plus-unsupported-holding-v1", observation_clip=5.)
         if getattr(body, "spatial", False):
             self.layout["rig_geometry"] = dict(parts=body.names, joints=body.joints, soles=body.sole_parts,

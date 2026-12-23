@@ -31,6 +31,8 @@ def replay(path, task, output, ticks):
     body = Body(skin.bind, stage1_replay=stage1, spatial=layout.get("rig") == "balance-v2",
                 legacy_spine="shared_spine_pivot" not in layout)
     env = TARGETS[task](device, body, 1, place)
+    if layout["rewards"] == {"standing": 1, "crouch": 1}:
+        env.reward_version = 1
     config = PPOSettings(**state["ppo_settings"]) if "ppo_settings" in state else None
     policy = Policy(env, config).to(place).eval()
     validate_cohort(state, policy, path)

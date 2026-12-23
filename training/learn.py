@@ -122,14 +122,17 @@ def load(path, policy, task="standing"):
 
 def validate_cohort(state, policy, path):
     layout = policy.layout
-    if (state.get("format") == "cohort-muscles-v1" and "shared_spine_pivot" in layout
-            and "shared_spine_pivot" not in state.get("layout", {})):
-        # This revision changes only the trunk stops. Verify the entire previous
-        # schema before reusing the networks, optimizer and observation statistics.
+    saved_layout = state.get("layout", {})
+    if state.get("format") == "cohort-muscles-v1" and saved_layout != layout:
+        # Allow only the known spine and reward revisions. Scores under the old
+        # objective cannot be reconstructed from the saved episode totals.
         previous = dict(layout)
-        del previous["shared_spine_pivot"]
-        previous["hinges"] = [dict(h, limits=LEGACY_SPINE_LIMITS.get(h["name"], h["limits"])) for h in layout["hinges"]]
-        if previous == state.get("layout"):
+        if layout.get("rewards") == {"standing": 2, "crouch": 2} and saved_layout.get("rewards") == {"standing": 1, "crouch": 1}:
+            previous["rewards"] = saved_layout["rewards"]
+        if "shared_spine_pivot" in layout and "shared_spine_pivot" not in saved_layout:
+            del previous["shared_spine_pivot"]
+            previous["hinges"] = [dict(h, limits=LEGACY_SPINE_LIMITS.get(h["name"], h["limits"])) for h in layout["hinges"]]
+        if previous == saved_layout:
             state.update(layout=layout, evaluations=[None]*len(state["members"]), champion_eval=None,
                          seconds=0., score=-1., mean_hold_j=None, mean_work_j=None, mean_stand_s=None,
                          mean_action_seconds={}, muscle_reports={}, ppo_metrics={}, ppo_loss=None,

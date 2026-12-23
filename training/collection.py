@@ -20,6 +20,7 @@ class Collector:
         env, config = self.env, policy.config
         totals = self.seconds.new_zeros(4, env.batch)
         observations, actions, logps, values, rewards, finals, bootstraps, traces = ([] for _ in range(8))
+        bend_sum = self.seconds.new_zeros(())
         resets = 0
         reset_seconds = 0.
         finished_time = self.seconds.new_zeros(())
@@ -49,6 +50,8 @@ class Collector:
                 penalty = weight*(work+hold)/1000
                 reward += earned - penalty.clamp_max(.5*DT) - 2*terminal
                 totals += torch.stack((earned, continuing, work, hold))
+                if hasattr(env, "waist_bend"):
+                    bend_sum += torch.where(continuing, env.waist_bend, 0.).sum()
                 self.seconds += continuing*DT
                 clipped = clipped + (valid & (penalty > .5*DT)).sum()
                 valid_ticks = valid_ticks + valid.sum()
@@ -93,6 +96,9 @@ class Collector:
                       falls=int(fall_count.item()), invalid=int(invalid_count.item()),
                       completed_seconds=finished_time.item(), valid_ticks=int(valid_ticks.item()),
                       effort_clip_fraction=(clipped/valid_ticks.clamp_min(1)).item())
+        if hasattr(env, "waist_bend"):
+            ticks = totals[1].sum().item()
+            report["mean_waist_bend_deg"] = torch.rad2deg(bend_sum).item()/ticks if ticks else None
         if diagnostic_sum is not None:
             names = ("active_pull","passive_pull","raw_Nm","saturation_fraction","reflex_delta","active_W")
             report.update(zip(names, (diagnostic_sum/valid_ticks.clamp_min(1)).T.tolist()))

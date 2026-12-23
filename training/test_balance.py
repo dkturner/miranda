@@ -141,6 +141,32 @@ class BalanceTests(unittest.TestCase):
             np.testing.assert_allclose(delta.as_rotvec(), fraction*bend.as_rotvec(), atol=1e-5)
         np.testing.assert_allclose(posed.bind["head"], pivot+shift+bend.apply(skin.bind["head"]-pivot), atol=1e-5)
 
+    def test_waist_reward_depends_on_relative_bend_for_both_actions(self):
+        body = Body(self.bind)
+        # Lanes include rigid whole-body lean, forward/side bend and pure axial twist.
+        lean = Rotation.from_euler("xy", (18., -10.), degrees=True)
+        bends = Rotation.from_euler("xyz", [(0, 0, 0), (6, 0, 0), (0, 18, 0),
+                                             (30, 0, 0), (0, 0, 28)], degrees=True)
+        for task in (Standing, Crouching):
+            env = task(self.device, body, len(bends))
+            env.reset((0., 0.))
+            env.poses[:, 0, 3:] = env.constant((lean * body.rest_rotation[0]).as_quat())
+            env.poses[:, body.torso, 3:] = env.constant((lean * body.rest_rotation[body.torso] * bends).as_quat())
+            root = env.poses[:, 0, :3]
+            env.reward_version = 1
+            original, fell = env.task_reward(root)
+            self.assertFalse(fell.any())
+            env.reward_version = 2
+            shaped, fell = env.task_reward(root)
+            self.assertFalse(fell.any())
+            fraction = shaped / original
+            torch.testing.assert_close(fraction[[0, 1, 4]], torch.ones(3))
+            self.assertTrue(.8 < fraction[3] < fraction[2] < 1.)
+            env.valid[2] = False
+            reward, fell = env.task_reward(root)
+            self.assertTrue(fell[2])
+            self.assertEqual(reward[2], 0.)
+
     def test_existing_ppo_cohort_is_rescored_only_for_known_spine_revision(self):
         from .learn import validate_cohort
         from .settings import PPOSettings
@@ -159,6 +185,26 @@ class BalanceTests(unittest.TestCase):
         self.assertEqual(restored["layout"], net.layout)
         self.assertEqual(restored["evaluations"], [None]*len(members))
         self.assertIsNone(restored["champion_eval"])
+
+    def test_reward_only_upgrade_invalidates_cached_champion_scores(self):
+        from .learn import validate_cohort
+        from .settings import PPOSettings
+
+        env = Standing(self.device, Body(self.bind), 1)
+        net = Policy(env, PPOSettings())
+        old = dict(format="cohort-muscles-v1", layout=dict(net.layout, rewards={"standing": 1, "crouch": 1}),
+                   evaluations=[{"score": 2.}], champion_eval={"score": 2.}, members=[{"id": 7}],
+                   generation=851, loss_history=[.5])
+        unknown = deepcopy(old)
+        unknown["layout"]["rewards"]["standing"] = 3
+        with self.assertRaises(ValueError):
+            validate_cohort(unknown, net, "cohort.pt")
+        restored = validate_cohort(old, net, "cohort.pt")
+        self.assertEqual(restored["generation"], 851)
+        self.assertEqual(restored["members"], [{"id": 7}])
+        self.assertEqual(restored["evaluations"], [None])
+        self.assertIsNone(restored["champion_eval"])
+        self.assertEqual(restored["loss_history"], [])
 
     def test_compound_hip_drives_one_mesh_rotation(self):
         scene = pyscene.Scene()

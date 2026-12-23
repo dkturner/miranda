@@ -1,5 +1,6 @@
 """Free-standing Hotfish humanoid with paired flexor/extensor actuators."""
 from itertools import combinations
+from math import radians
 
 import numpy as np
 import torch
@@ -9,6 +10,11 @@ from scipy.spatial.transform import Rotation
 from . import balance
 from .muscles import (FEEDBACK_HZ, SUBSTEPS, MIN_KNEE_GAP, KNEE_STOP_ALLOWANCE, SPINE_GAIN, MAX_REFLEX, Geometry, muscle_step,
                       posture_hinges, reset_activation)
+
+# Reward shaping only. Angles are relative to the torso's bind direction in the pelvis frame.
+WAIST_FREE_BEND = radians(8)
+WAIST_BEND_SCALE = radians(16)
+MAX_WAIST_DISCOUNT = .20
 
 DT = 1 / 60
 DEFAULT_DURATION_SECONDS = 30
@@ -344,6 +350,7 @@ class HoldingCost:
 
 
 class Standing:
+    reward_version = 2
     max_reward_per_second = 1.
     label = "Standing"
     goal_fields = (*GOAL_FIELDS, "crouch")
@@ -365,6 +372,8 @@ class Standing:
         self.goal = self.constant(self.goal_command)
         self.spine_axis = self.constant(body.axes[0])
         self.z_axis = self.constant([0, 0, 1])
+        chest_axis = body.rest_rotation[body.torso].apply((0., 0., 1.))
+        self.neutral_chest_axis = self.constant(body.rest_rotation[0].inv().apply(chest_axis))
         if body.spatial:
             self.soles = torch.tensor(body.sole_parts, device=self.place)
             self.sole_sizes = self.constant(np.array(body.half_sizes)[body.sole_parts])
@@ -612,6 +621,16 @@ class Standing:
         self.ticks += 1
         return self.task_reward(root)
 
+    def posture_reward(self, rate, fall):
+        if self.reward_version == 2:
+            expected = rotate(self.poses[:, 0, 3:], self.neutral_chest_axis)
+            actual = rotate(self.poses[:, self.body.torso, 3:], self.z_axis)
+            self.waist_bend = torch.acos((expected * actual).sum(-1).clamp(-1., 1.))
+            excess = (self.waist_bend - WAIST_FREE_BEND).clamp_min(0.) / WAIST_BEND_SCALE
+            discount = -MAX_WAIST_DISCOUNT * torch.expm1(-excess.square())
+            rate = rate * (1. - discount)
+        return torch.where(fall, 0., DT * rate), fall
+
     def task_reward(self, root):
         height = root[:, 2]/(self.body.centers[0, 2]-SOLE_Z)
         fall = ~self.valid | (height < .67) | (self.torso_up < .5) | (self.up[:, 2] < .45)
@@ -619,7 +638,7 @@ class Standing:
         quality = (.38*self.torso_up.clamp(0, 1) + .24*torch.exp(-4*(height-1).abs()) +
                    .18*torch.exp(-3*distance) + .1*torch.exp(-(self.joint[:, :, 0]-self.neutral).square().mean(1)) +
                    .1*(1-self.activation.square().mean(1)))
-        return torch.where(fall, 0., DT*(.5+.5*quality)), fall
+        return self.posture_reward(.5 + .5*quality, fall)
 
 
 class Crouching(Standing):
@@ -652,7 +671,7 @@ class Crouching(Standing):
         hip_height = self.body.centers[0, 2] - SOLE_Z
         drop = torch.minimum(head_drop, hip_height-root[:, 2]+.08)
         depth = (drop / hip_height).clamp(0, 1)
-        return torch.where(fall, 0., DT*(.5 + (self.max_reward_per_second-.5)*depth)), fall
+        return self.posture_reward(.5 + (self.max_reward_per_second-.5)*depth, fall)
 
 
 TARGETS = {"standing": Standing, "crouch": Crouching}
