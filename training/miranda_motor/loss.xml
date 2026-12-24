@@ -7,7 +7,14 @@
       <axis name="Y" source="${value}"/>
       <line class="loss" points="${step},${value}"/>
     </plot>
-    <rectangle visibility="${controls}" position="10,184" size="290,70">
+    <rectangle visibility="${walkControls}" position="10,184" size="290,${walkHeight}">
+      <text class="weight" position="2,7" size="204,24">${energyText}</text>
+      <button position="208,0" size="36,34" onclick="${lessEnergy}" disabled="${lessEnergyDisabled}">−</button>
+      <button position="252,0" size="36,34" onclick="${moreEnergy}">+</button>
+      <text class="effort" visibility="${showPower}" position="2,40" size="286,21">${powerText}</text>
+      <text class="effort" visibility="${showExcess}" position="2,${excessY}" size="286,21">${excessText}</text>
+    </rectangle>
+    <rectangle visibility="${controls}" position="10,${controlsY}" size="290,70">
       <text class="status" position="2,0" size="286,22">${serviceStatus}</text>
       <button position="0,26" size="140,38" onclick="${startTraining}" disabled="${startDisabled}">Start training</button>
       <button position="148,26" size="140,38" onclick="${stopTraining}" disabled="${stopDisabled}">Stop training</button>

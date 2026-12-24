@@ -119,9 +119,12 @@ def _leg(rig, q, suffix, side, forward, inward, lift, pitch):
     q[:, rig.index("foot" + suffix)] = pitch - (thigh + bend - b0)
 
 
-def gait_targets(rig, elapsed, difficulty, running):
+def gait_targets(rig, elapsed, difficulty, running, *, pelvis_xy=None):
     """Return [samples, joints] angles. End in steady motion at the time limit."""
     root, t, d, speed, hz, duty, angle, blend = _trajectory(elapsed, difficulty, running)
+    if pelvis_xy is not None:
+        # Solve the same world-space foot path against the corrected pelvis.
+        root[:, :2] = pelvis_xy
     q = np.zeros((t.size, len(rig.joints)))
     wave = -np.sin(angle)
     q[:, rig.index("spine05")] = blend * (0.14 if running else 0.045)

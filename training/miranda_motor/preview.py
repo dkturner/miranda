@@ -221,6 +221,24 @@ class View:
                 self.chart.draw(frame)
 
 
+def walking_hud(data, energy, controls):
+    """Lay out the specialist controls and available selected-actor validation metrics."""
+    metrics = data.get("validation", {}).get("walk", {}) if energy is not None else {}
+    power = metrics.get("power_proxy")
+    excess = metrics.get("upper_body_excess_m_s")
+    has_power = power is not None and np.isfinite(power)
+    has_excess = excess is not None and np.isfinite(excess)
+    height = (42 + 21*(int(has_power) + int(has_excess))) if energy is not None else 0
+    return dict(walkControls=energy is not None,
+                energyText=f"Muscle cost   {energy:.2f} pts/kJ" if energy is not None else "",
+                lessEnergyDisabled=energy is None or energy <= 0,
+                showPower=bool(has_power), showExcess=bool(has_excess),
+                powerText=f"Mean muscle power   {power / 1000:.2f} kW" if has_power else "",
+                excessText=f"Excess upper-body speed   {excess:.2f} m/s" if has_excess else "",
+                excessY=40 + 21*int(has_power), walkHeight=height,
+                controlsY=184+height, panelHeight=(260 if controls else 190)+height)
+
+
 def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="auto", myodyssey=False, terrain="flat"):
     """Play the selected skill; a watched run publishes new actors every update."""
     from .course import course_for, NAMES
@@ -238,9 +256,12 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
             from ..myodyssey_adapter.controller import Controller, weights_path
         checkpoint = weights_path(checkpoint)
     checkpoint = Path(checkpoint) if checkpoint is not None else None
-    latest = watch_run / "latest.pt" if watch_run else checkpoint
-    run = watch_run or checkpoint.parent
-    follow = not myodyssey and (watch_run is not None or checkpoint.name == "latest.pt")
+    latest = checkpoint if checkpoint is not None else watch_run / "latest.pt"
+    run = watch_run or latest.parent
+    specialist = not myodyssey and latest.name == "walking.pt"
+    follow = not myodyssey and (watch_run is not None or latest.name == "latest.pt" or specialist)
+    if watch_run and not latest.exists():
+        checkpoint = None
     track = not myodyssey and (follow or (run / "train.jsonl").exists())
     history = LossHistory(run) if track else None
     requested = skill, level
@@ -252,14 +273,6 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
             course.restore(state)
         return tuple(current if override is None else override
                      for current, override in zip(course.current, requested))
-
-    def trial_ticks(data):
-        if watch_run is None or data.get("schema") != MARKER_SCHEMA or data.get("phase") == "marker_pretrain":
-            return None
-        course = course_for("markers")
-        if data.get("course"):
-            course.restore(data["course"])
-        return course.trial_ticks
 
     def stamp(path):
         stat = path.stat()
@@ -286,17 +299,27 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
             action = controller_step(env, controller.action)
         else:
             action = policy_step(env, agent.actor.to(env.place).eval())
-        if watch_run and not myodyssey and isinstance(agent, MarkerAgent):
-            env.trial_ticks = trial_ticks(data)
         env.seed(seed)
         env.reset([0], [skill], [level])
         view = View(window, asset, env.rig, skill, chart=track)
         if skill == REACH:
             view.goal = reach_goal(env).copy()
-        service = TrainingService(run, backend) if track and (watch_run or (run / "latest.pt").is_file()) else None
+        service = TrainingService(run, backend, walking=specialist) if track and (watch_run or specialist or (run / "latest.pt").is_file()) else None
+        energy = None
+        if specialist:
+            from .walk_settings import DEFAULT_WALK_ENERGY, adjust_energy, read_energy
+            energy = read_energy(run, data.get("walk_energy", DEFAULT_WALK_ENERGY))
+
+            def change_energy(delta):
+                nonlocal energy, next_history
+                energy = adjust_energy(run, delta, energy)
+                next_history = 0.
+
         events = None
         if service:
             events = {"startTraining": service.start, "stopTraining": service.stop}
+            if specialist:
+                events.update(lessEnergy=lambda: change_energy(-.05), moreEnergy=lambda: change_energy(.05))
             if watch_run:
                 service.start()
         next_refresh = time.monotonic() + REFRESH_SECONDS
@@ -315,10 +338,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     update = data["update"]
                     loaded = published
                     new_skill, new_level = command(data)
-                    horizon = trial_ticks(data)
-                    if (new_skill, new_level) != (skill, level) or horizon != getattr(env, "trial_ticks", None):
-                        if isinstance(agent, MarkerAgent):
-                            env.trial_ticks = horizon
+                    if (new_skill, new_level) != (skill, level):
                         skill, level = new_skill, new_level
                         view.set_skill(skill)
                         env.reset([0], [skill], [level])
@@ -335,6 +355,9 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 progress = (f"Pretraining {data['pretrain_update']}/{data['settings']['pretrain_steps']}"
                             if data.get("phase") == "marker_pretrain" else f"Model {update}")
                 bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}")
+                if specialist:
+                    energy = read_energy(run, data.get("walk_energy", DEFAULT_WALK_ENERGY))
+                bindings.update(walking_hud(data, energy, bool(service)))
 
             for event in window.input_events():
                 key = event.data
@@ -372,7 +395,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     )
                     restart_at = time.monotonic() + 0.55
             if bindings is not None:
-                bindings.update(panelHeight=260 if service else 190, controls=bool(service),
+                bindings.update(controls=bool(service),
                                 serviceStatus=service.status if service else "",
                                 startDisabled=not (service and service.can_start),
                                 stopDisabled=not (service and service.status == "Running"))

@@ -1,8 +1,10 @@
 """Generate world-space training markers by FK of joint-limited synthetic IK clips."""
 import numpy as np
+import torch
 from scipy.spatial.transform import Rotation
 
 from .gait import _leg, _smooth, gait_root, gait_targets
+from .hands import GRIP_Z
 from .muscle import DT
 from .reach import grasp_targets
 from .tasks import STAND, CROUCH, WALK, RUN, GRASP
@@ -12,6 +14,21 @@ STAIRS, LOOK = 6, 7
 # Stair fronts are distances along Miranda's forward (-Y) axis, in metres.
 TREADS = ((0.23, 0.40, 0.055), (0.63, 0.40, 0.11), (1.03, 0.80, 0.165))
 STAIR_X = 4.0
+
+
+MARKER_COUNT = 20
+LOOKAHEAD_TICKS = (round(.100 / DT), round(.250 / DT))
+LOOKAHEAD_NAMES = ("foot.L", "foot.R", "pelvis")
+
+
+def target_motion(frames):
+    """World-space displacements of requested sites from the next-tick target."""
+    return (frames[:, 1:] - frames[:, :1]).flatten(1, 2)
+
+
+def grip_apertures(xyz):
+    """Separation of opposing inner finger-pad faces, left then right, in metres."""
+    return torch.linalg.vector_norm(xyz[..., 16:18, :] - xyz[..., 18:20, :], dim=-1)
 
 
 class Landmarks:
@@ -25,7 +42,22 @@ class Landmarks:
                 sites.append((label + side, i, rig.bind[bone + side] if bone else rig.centers[i]))
         sites += [("pelvis", 0, rig.centers[0]),
                   ("nose", rig.names.index("head"), (rig.bind["levator06.L"] + rig.bind["levator06.R"]) / 2)]
+        # Keep the twelve original sites first for checkpoint compatibility.
+        # Select points on the actual collision boxes in their local frames.
+        for label, body in (("heel", "ankle_frame"), ("forefoot", "toe1-1"),
+                            ("thumb_tip", "finger1-1"), ("finger_tip", "finger3-1")):
+            for side in (".L", ".R"):
+                i = rig.names.index(body + side)
+                half = .5 * np.asarray(rig.sizes[i])
+                if label in ("heel", "forefoot"):
+                    local = [0., half[1] if label == "heel" else -half[1], -half[2]]
+                else:
+                    inward = 1. if (label == "thumb_tip") == (side == ".L") else -1.
+                    local = [inward * half[0], 0., half[2] - GRIP_Z]
+                point = rig.centers[i] + Rotation.from_quat(rig.quats[i]).apply(local)
+                sites.append((label + side, i, point))
         self.names, indices, points = zip(*sites)
+        self.lookahead_sites = tuple(self.names.index(name) for name in LOOKAHEAD_NAMES)
         self.bodies = np.asarray(indices)
         self.bind = np.asarray(points)
         self.local = Rotation.from_quat(np.array(rig.quats)[self.bodies]).inv().apply(
@@ -66,7 +98,11 @@ def stair_pose(rig, t, d, q):
     return root
 
 
-def animation_pose(rig, skill, level):
+def animation_pose(rig, skill, level, *, balance=True):
+    cached_walk = getattr(rig, "_balanced_walk_clips", {})
+    if skill == WALK and balance and level in cached_walk:
+        q, root = cached_walk[level]
+        return q.copy(), root.copy()
     seconds = (1.5+4.5*level, 3+2*level, 4+3*level, 4+3*level, 3+3*level, 3., 5., 4.)[skill]
     t = np.arange(round(seconds/DT) + 1) * DT
     phase = t / seconds
@@ -74,8 +110,13 @@ def animation_pose(rig, skill, level):
     q = np.zeros((len(t), len(rig.joints)))
     root = np.zeros((len(t), 3))
     if skill in (WALK, RUN):
-        q = gait_targets(rig, t, d, skill == RUN)
-        root = gait_root(t, d, skill == RUN)
+        from .walking_support import balance_walk, walking_clock
+
+        clock = walking_clock(t, level) if skill == WALK else t
+        q = gait_targets(rig, clock, d, skill == RUN)
+        root = gait_root(clock, d, skill == RUN)
+        if skill == WALK and balance:
+            q, root = balance_walk(rig, q, root, clock, level)
     elif skill == STAIRS:
         root = stair_pose(rig, t, level, q)
     elif skill in (GRASP, REACH):
@@ -98,7 +139,11 @@ def animation_pose(rig, skill, level):
         for side in (".L", ".R"):
             q[:, rig.index("shoulder01" + side)] = 0.49*_smooth(t/0.8)
     lo, hi = np.asarray(rig.limits).T
-    return np.clip(q, lo, hi), root
+    q = np.clip(q, lo, hi)
+    if skill == WALK and balance:
+        cached_walk[level] = (q.copy(), root.copy())
+        rig._balanced_walk_clips = cached_walk
+    return q, root
 
 
 def animation(rig, sites, skill, level):

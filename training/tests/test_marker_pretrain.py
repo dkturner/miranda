@@ -6,8 +6,8 @@ import torch
 
 from miranda_motor.course import LEVELS, NAMES, MarkerCourse
 from miranda_motor.marker_clips import Landmarks, animation
-from miranda_motor.muscle import Pairs
-from miranda_motor.pretrain import MarkerWindows, WINDOW
+from miranda_motor.muscle import DT, Pairs
+from miranda_motor.pretrain import MarkerWindows, WINDOW, TARGET_FRAMES
 from miranda_motor.rig import Rig
 
 
@@ -27,10 +27,13 @@ class MarkerPretraining(unittest.TestCase):
         w = self.windows
         pose, velocity, labels, _ = w.sample(24, 37)
         self.assertEqual(len(w.poses), 192)
-        self.assertEqual(labels.shape, (24, WINDOW+1, 12, 3))
+        self.assertEqual(labels.shape, (24, TARGET_FRAMES, len(w.sites), 3))
         rot, shift = w.frames(pose[:, 3:])
         actual = (rot[:, w.sites] @ w.points[..., None]).squeeze(-1) + shift[:, w.sites] + pose[:, None, :3]
-        torch.testing.assert_close(actual, labels[:, 0], atol=2e-6, rtol=0)
+        residual = (actual - labels[:, 0]).abs().amax((1, 2))
+        self.assertGreaterEqual((residual < 2e-6).sum().item(), 12)
+        self.assertGreaterEqual(((residual > .001) & (velocity == 0).all(1)).sum().item(), 6)
+        self.assertGreaterEqual(WINDOW * DT, .3)
         for clip in range(len(w.poses)):
             def included(validation):
                 frames, counts = w.starts[validation]
@@ -39,8 +42,8 @@ class MarkerPretraining(unittest.TestCase):
 
     def test_progressive_ppo_trains_then_rechecks_all_levels(self):
         course = MarkerCourse()
-        for ticks, level in zip((18, 42, 90, None, None, None), (0, 0, 0, 0, .5, 1), strict=True):
-            self.assertEqual((course.trial_ticks, course.current[1]), (ticks, level))
+        for level in LEVELS:
+            self.assertEqual(course.current[1], level)
             checks = course.checks()
             self.assertEqual(len(set(checks)), 8 * (LEVELS.index(level) + 1))
             good = dict(success=.875, invalid=0, clip_fraction=1., marker_error_m=.045)
@@ -48,9 +51,102 @@ class MarkerPretraining(unittest.TestCase):
             _, promoted = course.record([good] * len(checks))
             self.assertTrue(promoted)
         self.assertTrue(course.complete)
-        legacy = MarkerCourse()
-        legacy.restore(dict(stage=1, mode="markers"))
-        self.assertEqual((legacy.stages, legacy.current[1], legacy.trial_ticks), (3, .5, None))
+
+    def test_old_marker_curriculum_resumes_at_full_clip_difficulty(self):
+        for previous, expected in enumerate((0, 0, 0, 0, 1, 2, 3)):
+            with self.subTest(previous=previous):
+                course = MarkerCourse()
+                course.restore(dict(progressive=True, stage=previous, streak=1, best=.87, weak_commands=[]))
+                self.assertEqual(course.stage, expected)
+                self.assertEqual(course.complete, previous == 6)
+                self.assertEqual(course.streak, int(previous >= 3))
+                self.assertEqual(course.best, .87 if previous >= 3 else -1.e9)
+                resumed = MarkerCourse()
+                resumed.restore(vars(course))
+                self.assertEqual(vars(course), vars(resumed))
+
+    def test_physical_starts_preserve_measured_marker_error(self):
+        w = self.windows
+        pose, velocity, labels, state = w.sample(1, 285)
+        world_position = w.pelvis + pose[:, :3]
+        quaternion = pose.new_tensor(w.rig.quats[0])[None]
+        measured = labels[:, 0].clone()
+        measured[:, 0] += .04
+        sim = SimpleNamespace(
+            poses=torch.cat((world_position, quaternion), 1)[:, None], joint=torch.stack((pose[:, 3:], velocity[:, 3:]), -1),
+            clip_shift=torch.zeros_like(world_position), vel=velocity[:, None, :3], ang=state.omega,
+            targets=lambda t: labels[:, int(t.item())], positions=lambda: measured, task=SimpleNamespace(age=torch.tensor([0])),
+            pairs=w.pairs, force=state.contacts, rig=w.rig, command_skill=torch.zeros(1, dtype=torch.long))
+        captured = []
+        def actor(obs):
+            captured.append(obs)
+            return obs.new_zeros((1, 3*w.hinges))
+        w.predict(actor, w.physical_window(sim))
+        from miranda_motor.marker_clips import LOOKAHEAD_TICKS
+        width = 3 * len(LOOKAHEAD_TICKS) * len(w.lookahead_sites)
+        observed = captured[0][:, -(3*len(w.sites)+2+width):-(2+width)].reshape_as(measured)
+        expected = labels[:, list(LOOKAHEAD_TICKS)] - labels[:, 1:2]
+        expected = expected[:, :, w.lookahead_sites, :] @ w.bind_rot[0]
+        torch.testing.assert_close(captured[0][:, -width:], expected.flatten(1), atol=1e-6, rtol=0.)
+        torch.testing.assert_close(observed, (labels[:, 1] - measured) @ w.bind_rot[0], atol=1e-6, rtol=0.)
+
+    def test_policy_recovery_bank_only_changes_training_rows(self):
+        w = self.windows
+        fixed = w.sample(16, 983)
+        holdout = w.sample(16, 187, validation=True)
+        pose, velocity, labels, state = w.sample(16, 792)
+        pose[:, 0] = 7.0
+        try:
+            w.live = {False: fixed}
+            w.policy_starts = (pose, velocity, labels, state)
+            self.assertEqual(int((w.sample(16, 82)[0][:, 0] == 7.).sum()), 4)
+            again = w.sample(16, 187, validation=True)
+            for actual, expected in zip(again[:3] + again[3], holdout[:3] + holdout[3]):
+                torch.testing.assert_close(actual, expected)
+        finally:
+            w.live = {}
+            w.policy_starts = None
+
+    def test_contact_uses_achieved_sole_height(self):
+        w = self.windows
+        pose, _, _, state = w.sample(8, 212)
+        q = torch.zeros_like(pose[:, 3:])
+        root = torch.zeros_like(pose[:, :3])
+        root[:, 2] = -.02
+        base = state.base
+        ground = w.geometry(q, root, base, state.stairs)[4]
+        root[:, 2] += .3
+        airborne = w.geometry(q, root, base, state.stairs)[4]
+        self.assertTrue((ground.amax(1) > 0).all())
+        self.assertEqual(airborne.count_nonzero().item(), 0)
+
+    def test_calibrated_rate_sensor_keeps_tick_averaged_motion(self):
+        w = self.windows
+        pose, velocity, targets, state = w.sample(8, 209)
+        batch = (pose, velocity, targets, state._replace(activation=torch.zeros_like(state.activation),
+                                                         pull=torch.zeros_like(state.pull)))
+        # A fully relaxed muscle produces the same torque at either sensed
+        # speed. Applying final-substep rates to integration instead produced
+        # a much larger 300 ms error against Hotfish.
+        def rollout():
+            rates = []
+            def release(obs):
+                rates.append(obs[:, 9+w.hinges:9+2*w.hinges].clone())
+                action = obs.new_zeros((len(obs), 3*w.hinges))
+                action[:, 2*w.hinges:] = -1.
+                return action
+            positions = w.predict(release, batch)
+            return torch.stack(rates), positions
+
+        rates, positions = rollout()
+        try:
+            w.rate_residual = pose.new_zeros((len(w.leg), 3))
+            w.rate_residual[:, 0] = -.4
+            calibrated, same = rollout()
+        finally:
+            w.rate_residual = None
+        self.assertGreater((calibrated-rates).abs().max().item(), .001)
+        torch.testing.assert_close(same, positions)
 
     def test_position_gradient_matches_finite_difference(self):
         w = self.windows
@@ -70,7 +166,8 @@ class MarkerPretraining(unittest.TestCase):
     def test_energy_cost_reaches_actor_and_keeps_marker_units(self):
         windows = self.windows
         pose, velocity, targets, load = windows.sample(8, 81)
-        batch = pose, velocity, targets, torch.zeros_like(load)
+        batch = pose, velocity, targets, load._replace(activation=torch.zeros_like(load.activation),
+                                                       pull=torch.zeros_like(load.pull))
         raw = torch.zeros(93, requires_grad=True)
 
         def terms(action):
@@ -86,7 +183,7 @@ class MarkerPretraining(unittest.TestCase):
         torch.testing.assert_close(loaded.objective(0.), loaded.marker_mse)
         weight = 4e-4
         increment = loaded.objective(weight) - loaded.marker_mse
-        torch.testing.assert_close(increment, weight * (loaded.holding_j + loaded.work_j) / 100.)
+        torch.testing.assert_close(increment, weight * (loaded.holding_j + loaded.work_j) / (1000 * DT * WINDOW))
         grad, = torch.autograd.grad(increment, raw)
         self.assertGreater(grad.norm().item(), 0.)
         delta = 1e-3 * grad / grad.norm()

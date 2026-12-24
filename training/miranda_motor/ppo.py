@@ -9,8 +9,11 @@ from .muscle import DT
 
 def reward(env, rate, failed, ok, energy):
     # Integrate the rate once. Energy is already integrated by the muscle loop.
-    utility = DT * rate - energy * env.last_energy.clamp(0, 5000) / 1000
-    return torch.where(failed, -torch.ones_like(rate), utility + 0.5 * ok.float())
+    utility = torch.where(failed, -torch.ones_like(rate), DT * rate + 0.5 * ok.float())
+    # Valid fall ticks consumed muscle energy too. An invalid solver step has
+    # no usable work measurement and already receives the terminal penalty.
+    joules = env.last_energy.clamp(0, 5000).masked_fill(env.bad, 0.)
+    return utility - energy * joules / 1000
 
 
 def advantages(rewards, values, done, tail, gamma=0.997, lam=0.975):

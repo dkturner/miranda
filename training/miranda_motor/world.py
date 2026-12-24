@@ -1,6 +1,7 @@
 """Batched Hotfish solver and independent episode resets."""
 
 import math
+from itertools import product
 
 import numpy as np
 import torch
@@ -32,6 +33,31 @@ def rotate(q, v):
 def vertical(q):
     x, y, z, w = q.unbind(-1)
     return torch.stack((2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)), dim=-1)
+
+
+def sole_slip(before, after, corners, previous_load, load, dt):
+    """Tangential speed of sole material that stayed in contact with the ground.
+
+    Net force is available per slab. Approximate its contact patch by the
+    corners within 2 mm of its lowest point in both poses. Comparing the same
+    material points distinguishes rolling on a fixed edge from sliding.
+    """
+    def offsets(poses):
+        points = corners.expand(*poses.shape[:-1], 8, 3)
+        return rotate(poses[..., None, 3:], points)
+
+    old, new = offsets(before), offsets(after)
+    def near_floor(offset):
+        z = offset[..., 2]
+        return z <= z.amin(-1, keepdim=True) + .002
+
+    patch = near_floor(old) & near_floor(new)
+    travel = (after[..., None, :2] - before[..., None, :2]) + new[..., :2] - old[..., :2]
+    speed = (travel.norm(dim=-1) * patch).sum(-1) / (dt * patch.sum(-1).clamp_min(1))
+    # On a fresh touchdown, travel during the preceding airborne interval
+    # cannot measure sliding. Only weight slabs loaded at both sample times.
+    weight = torch.minimum(previous_load, load) * patch.any(-1)
+    return (speed * weight).sum(-1) / weight.sum(-1).clamp_min(1e-6)
 
 
 class Simulator:
@@ -67,6 +93,9 @@ class Simulator:
         self.com = T(r.com[: r.human])
         self.half = T(r.sizes) * 0.5
         self.feet = torch.as_tensor(r.soles, device=self.place)
+        signs = T(list(product((-1., 1.), repeat=3)))
+        self.sole_corners = self.half[self.feet][:, :, None] * signs
+        self.slip = self.mass.new_zeros((n, 2))
         self.leg = torch.as_tensor(
             [r.index("lowerleg01." + s) for s in ("L", "R")], device=self.place
         )
@@ -135,7 +164,7 @@ class Simulator:
         self.reset(np.arange(self.n), np.zeros(self.n, dtype=int), np.zeros(self.n))
 
     @torch.no_grad()
-    def reset(self, indices, skills, levels, *, spawn_x=None):
+    def reset(self, indices, skills, levels, *, spawn_x=None, body_start=None):
         ids = np.array(indices, dtype=int)
         if not len(ids):
             return
@@ -164,8 +193,14 @@ class Simulator:
         omegas = []
         for k, lane in enumerate(ids):
             pos, quat, vel, omega = r.start(lean[k, 0], lean[k, 1] * 2.0)
+            origin = pos[0].copy()
+            if body_start is not None:
+                for field, values in zip((pos, quat, vel, omega), body_start, strict=True):
+                    field[:r.human] = values[k]
+                origin = np.asarray(r.centers[0]).copy()
             if spawn_x is not None:
                 pos[:r.human, 0] += spawn_x[k]
+                origin[0] += spawn_x[k]
             target = skills[k] == GRASP
             if not target:
                 loc[k] = (5.0, 2.0, FLOOR + r.sizes[r.object_id][2] * 0.5)
@@ -176,7 +211,7 @@ class Simulator:
                 self.solver.set_rigid_state(
                     h, ph.Pose(pos[i], quat[i]), vel[i], omega[i], instance=int(lane)
                 )
-            roots.append(pos[0])
+            roots.append(origin)
             vels.append(vel)
             omegas.append(omega[0])
         idx = torch.as_tensor(ids, device=self.place)
@@ -198,10 +233,11 @@ class Simulator:
             self.force = prior_force
         self.extension.reset(idx, skills, levels, self.poses, self.rng)
         self.force[idx] = 0.0
+        self.slip[idx] = 0.
         self.pairs.reset(idx, self.joint[idx, :, 0])
         self._sensors()
 
-    def _sensors(self):
+    def _sensors(self, previous_feet=None):
         r = self.rig
         p = self.poses
         pos = p[:, :, :3]
@@ -219,11 +255,12 @@ class Simulator:
             ground_gap = bottom - (center[2] + size[2] / 2)
             gap = torch.where(above, torch.minimum(gap, ground_gap), gap)
         foot_gap = gap[:, self.feet]
-        self.load = torch.where(foot_gap < 0.018, self.force[:, self.feet, 2].clamp_min(0.0), 0.0)
-        contact = self.load.sum(2) > 6.0
-        # The rigid sole is split into three slabs. Weight slip at loaded slabs.
-        speed = self.vel[:, self.feet, :2].norm(dim=-1)
-        slip = (speed * self.load).sum(2) / self.load.sum(2).clamp_min(1.0)
+        load = torch.where(foot_gap < 0.018, self.force[:, self.feet, 2].clamp_min(0.0), 0.0)
+        if previous_feet is not None:
+            self.slip = sole_slip(previous_feet, p[:, self.feet], self.sole_corners,
+                                  self.load, load, self.dt)
+        self.load = load
+        contact = load.sum(2) > 6.0
         self.foot = pos[:, self.feet].mean(2)
         q = p[:, 0, 3:]
         yaw = torch.atan2(
@@ -245,7 +282,7 @@ class Simulator:
             contact=contact,
             clearance=foot_gap.amin(2),
             foot_forward=-self.foot[:, :, 1],
-            slip=slip,
+            slip=self.slip,
             knee=self.joint[:, self.leg, 0],
             ground_hit=nonfoot,
             invalid=self.bad,
@@ -299,28 +336,33 @@ class Simulator:
         noise = torch.randn(p.exc.shape, generator=self.noise_rng, device=self.place) * self.noise
         p.set_target(raw, noise)
         before = self.poses
+        torque = torch.zeros_like(p.reference)
         cost = 0.0
         work = 0.0
         bad = self.bad.clone()
         loads = 0.0
         for _ in range(INNER):
             cmd, power = p.forces(self.joint)
+            torque += cmd * (p.capacity / INNER)
             old = self.joint[:, :, 0]
             self._physics(cmd)
             loads = loads + self.force
             bad |= self.bad
             cost = cost + power * (DT / INNER)
-            work = work + (cmd * p.capacity * (self.joint[:, :, 0] - old)).abs().sum(1)
+            work = work + p.active_work(p.pull, self.joint[:, :, 0] - old)
         self.force = loads / INNER
         self.bad = bad
         self.vel = (self.poses[:, :, :3] - before[:, :, :3]) / DT
         a, b = before[:, 0, 3:], self.poses[:, 0, 3:]
         v = b[:, :3] * a[:, 3:] - a[:, :3] * b[:, 3:] + torch.linalg.cross(a[:, :3], b[:, :3])
         self.ang = v * (2.0 / DT) * torch.sign((a * b).sum(1, keepdim=True))
-        self._sensors()
-        effort = (cost.sum(1) + work).nan_to_num()
-        self.last_energy = effort
-        self.last_arm = cost[:, self.arm].sum(1)
+        self._sensors(before[:, self.feet])
+        self.last_torque = torque
+        self.last_holding_energy = cost.sum(1).nan_to_num()
+        self.last_work_energy = work.sum(1).nan_to_num()
+        self.last_energy = (self.last_holding_energy + self.last_work_energy).nan_to_num()
+        self.last_arm = cost[:, self.arm].sum(1).nan_to_num()
+        self.last_arm_energy = (self.last_arm + work[:, self.arm].sum(1)).nan_to_num()
 
     @torch.no_grad()
     def step(self, raw):

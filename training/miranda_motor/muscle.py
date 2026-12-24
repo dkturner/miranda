@@ -101,6 +101,15 @@ class Pairs:
         watts = 0.4 * pull.sum(-1) * self.capacity
         return cmd, watts, pull
 
+    def active_work(self, pull, delta_angle):
+        """Gross active mechanical work per joint (J), including resisted motion.
+
+        The two moment arms have opposite signs. Multiplying each active torque
+        by its angular excursion before summing charges both during co-contraction.
+        Passive joint-limit torque does not consume muscle energy.
+        """
+        return pull.sum(-1) * self.capacity * delta_angle.abs()
+
     def forces(self, joint):
         self.active.lerp_(self.exc, self.alpha)
         cmd, watts, self.pull = self.contraction(self.reference, self.active, *joint.unbind(-1))

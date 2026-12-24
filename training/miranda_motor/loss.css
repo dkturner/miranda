@@ -7,3 +7,5 @@ axis { color: #afbec2; font-size: 11px; }
 button { color: #edf2ec; background: #345754; border-radius: 5px; font-size: 16px; }
 button:hover { background: #446c67; }
 button:disabled { color: #93a3a3; background: #29373a; }
+.weight { color: #edf2ec; font-size: 16px; }
+.effort { color: #b8ddcb; font-size: 14px; }

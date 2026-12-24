@@ -115,30 +115,31 @@ class MarkerCourse(Course):
         super().__init__()
         self.mode = "markers"
         self.focus = 0
-        self.progressive = True
-
-    # Prefixes use the actual clip clock and physical target. Full trials at
-    # each level still gate mastery, including the final grasp and stance.
-    prefix_ticks = (18, 42, 90)
 
     def restore(self, state):
+        state = state.copy()
+        if state.pop("progressive", False):
+            # The old course prepended three partial-clip stages to the three
+            # full-clip levels. Only full-clip validation carries forward.
+            previous = state["stage"]
+            state["stage"] = max(0, previous - 3)
+            if previous < 3:
+                state.update(streak=0, best=-1.e9, weak_commands=[])
         super().restore(state)
-        self.progressive = state.get("progressive", False)
 
-    @property
-    def trial_ticks(self):
-        if self.progressive and self.stage < len(self.prefix_ticks):
-            return self.prefix_ticks[self.stage]
-        return None
+    def recheck(self):
+        """Keep the trained level and require fresh validation of the revised actor/objective."""
+        self.stage = min(self.stage, self.stages - 1)
+        self.streak, self.best, self.weak_commands = 0, -1.e9, []
+        self.replay = .25
 
     @property
     def level_index(self):
-        prefix_count = len(self.prefix_ticks) if self.progressive else 0
-        return min(max(self.stage-prefix_count, 0), len(LEVELS)-1)
+        return min(self.stage, len(LEVELS)-1)
 
     @property
     def stages(self):
-        return len(LEVELS) + (len(self.prefix_ticks) if self.progressive else 0)
+        return len(LEVELS)
 
     @property
     def current(self):

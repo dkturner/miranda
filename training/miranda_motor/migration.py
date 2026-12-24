@@ -63,3 +63,39 @@ def upgrade_v1(data, agent):
                     if key in state:
                         state[key] = expand(f"{prefix}.{name}", state[key], moment=True)
     data["schema"] = SCHEMA
+
+
+def upgrade_marker_inputs(data, agent):
+    """Append marker feedback channels with zero initial influence and fresh moments."""
+    from .marker_policy import SCHEMA as marker_schema, LEGACY_MARKER_WIDTHS
+
+    old_width = LEGACY_MARKER_WIDTHS[data["schema"]]
+
+    def extend(value, target):
+        if value.shape != (target.shape[0], old_width):
+            raise ValueError(f"Expected {old_width} marker input columns, got shape {tuple(value.shape)}")
+        result = value.new_zeros(target.shape)
+        result[:, :value.shape[1]] = value
+        return result
+
+    for group_name, name in (("actor", "feedback.0.weight"), ("critic", "0.weight")):
+        if group_name in data:
+            layer = getattr(agent, group_name).get_parameter(name)
+            data[group_name][name] = extend(data[group_name][name], layer)
+
+    ppo_groups = [(agent.actor, "feedback.0.weight"), (agent.critic, "0.weight")]
+    for key in ("optimizer", "ppo_critic_optimizer"):
+        optimizer = data.get(key)
+        if optimizer is None:
+            continue
+        supervised = key == "optimizer" and data.get("phase") == "marker_pretrain"
+        groups = [(agent.actor.feedback, "0.weight")] if supervised else ppo_groups
+        for group, (module, input_name) in zip(optimizer["param_groups"], groups, strict=True):
+            for param_id, (name, param) in zip(group["params"], module.named_parameters(), strict=True):
+                if name == input_name:
+                    moments = optimizer["state"].get(param_id, {})
+                    for key in ("exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+                        if key in moments:
+                            moments[key] = extend(moments[key], param)
+    data["schema"] = marker_schema
+    data["upgraded_marker_inputs"] = True

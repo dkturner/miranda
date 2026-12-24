@@ -6,6 +6,40 @@ from pathlib import Path
 from miranda_motor.dashboard import LossHistory
 
 
+class WalkingServiceTests(unittest.TestCase):
+    def test_default_dashboard_follows_the_active_workers_checkpoint(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from miranda_motor import dashboard
+        from miranda_motor.course import NAMES
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("miranda_motor.dashboard.find_trainer") as find,
+              patch("miranda_motor.preview.preview") as preview):
+            run = Path(directory)
+            args = SimpleNamespace(run=run, asset="mesh", skill=None, level=None, seed=10, backend="auto")
+            for task, skill, file in (("walk", "walk", "walking.pt"), ("train", None, "latest.pt"),
+                                      (None, None, "latest.pt")):
+                process = Mock()
+                process.cmdline.return_value = ["python", "-m", "training", task, "--run", directory]
+                find.return_value = process if task is not None else None
+                dashboard.watch(args)
+                self.assertEqual(preview.call_args.args[0], run / file)
+                self.assertEqual(preview.call_args.args[2], NAMES.index(skill) if skill else None)
+                self.assertEqual(preview.call_args.kwargs["watch_run"], run)
+
+    def test_specialist_preview_resumes_walking_command(self):
+        from unittest.mock import patch
+        from miranda_motor.dashboard import TrainingService, start_worker
+        with tempfile.TemporaryDirectory() as directory, patch("miranda_motor.dashboard.subprocess.Popen") as popen:
+            run = Path(directory)
+            (run / "latest.pt").touch()
+            panel = TrainingService(run, walking=True)
+            panel._read_course()
+            start_worker(run, panel.mode, "cuda")
+            argv = popen.call_args.args[0]
+            self.assertEqual(argv[1:], ["-m", "training", "walk", "--run", str(run), "--backend", "cuda"])
+
+
 class HistoryTests(unittest.TestCase):
     def test_partial_records_and_transition_to_ppo_loss(self):
         with tempfile.TemporaryDirectory() as directory:

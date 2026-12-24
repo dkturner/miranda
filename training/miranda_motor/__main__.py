@@ -14,7 +14,34 @@ def main(argv=None):
     sub = root.add_subparsers(dest="cmd", required=True)
     here = Path(__file__).resolve().parents[1]
     watch = sub.add_parser("watch", help="resume background training and watch latest.pt (default via python -m training)")
-    watch.add_argument("--run", default=str(here / "runs/markers-deep"))
+    default_run = str(here / "runs/markers-energy")
+    walk = sub.add_parser("walk", help="train or resume the walking specialist in the current run")
+    walk.add_argument("--run", default=default_run)
+    walk.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+    walk.add_argument("--seed", type=int, default=713)
+    walk.add_argument("--lanes", type=int, default=64)
+    walk.add_argument("--steps", type=int, default=128, help="Physical control ticks per rollout")
+    walk.add_argument("--updates", type=int, help="Additional PPO updates (default: continue until stopped)")
+    walk.add_argument("--energy", type=float, metavar="POINTS_PER_KJ",
+                      help="Walking muscle-energy price, saved for future resumes (new default: 0.20)")
+    walk.add_argument("--eval-every", type=int, default=8)
+    walk.add_argument("--eval-lanes", type=int, default=8)
+    demo_source = walk.add_mutually_exclusive_group()
+    demo_source.add_argument("--replay-demo", metavar="REPORT",
+                             help="Replay and fit a saved teacher plan with its recorded validation settings")
+    demo_source.add_argument("--demo-plan", metavar="FILE",
+                      help="Start the physical search from a previously saved JSON plan or search report")
+    walk.add_argument("--gait-search", type=int, metavar="N", default=4,
+                      help="Fit and tune a marker-conditioned muscle prior in real physics before PPO")
+    walk.add_argument("--gait-search-every", type=int, default=32, metavar="UPDATES",
+                      help="Repeat walking feedback search after this many PPO updates (0 for startup only)")
+    walk.add_argument("--imitation-rounds", type=int, default=0, metavar="N",
+                      help="Refine the actor on physical teacher/student trajectories before PPO")
+    walk.add_argument("--try-actor", metavar="FILE", action="append",
+                      help="Validate a trained marker actor from rest before PPO (repeatable)")
+    walk.add_argument("--demo-generations", type=int, default=None,
+                      help="Search generations on this invocation (default: 8 once; 0 to skip)")
+    watch.add_argument("--run", default=default_run, help="Training run (default: %(default)s)")
     watch.add_argument("--asset", default=str(here.parent / "app/assets/miranda.blend"))
     watch.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
     watch.add_argument("--skill", choices=NAMES, help="Override the current curriculum skill")
@@ -30,23 +57,30 @@ def main(argv=None):
             p.add_argument("--backend", choices=["auto", "cpu", "cuda"], default="auto")
             p.add_argument("--noise", type=float, default=0.005)
         if cmd == "evaluate":
+            p.add_argument("--stand-control", action="store_true",
+                           help="Repeat walking/running trials with only the actor's targets changed to standing")
             p.add_argument("--compare", help="Re-run identical starts with this second actor")
             p.add_argument(
                 "--phase-only",
                 action="store_true",
                 help="Also measure the command layer in isolation",
             )
-            p.add_argument("--energy", type=float, default=0.04)
+            p.add_argument("--energy", type=float, default=None if cmd == "evaluate" else .04)
         if cmd in ("train", "tune"):
-            p.add_argument("--run", required=True)
+            if cmd == "train":
+                p.add_argument("--run", default=default_run, help="Training run (default: %(default)s)")
+            else:
+                p.add_argument("--run", required=True)
             g = p.add_mutually_exclusive_group()
             g.add_argument("--from", dest="source", help="Initial actor checkpoint")
             g.add_argument("--resume", action="store_true")
             if cmd == "train":
-                p.add_argument("--calibrate-handoff", action="store_true", help="Calibrate a resumed marker run that predates the physical handoff")
+                p.add_argument("--walk-launch", action="store_true",
+                               help="Fit an optional walking-start candidate and test it in physics before PPO")
+                p.add_argument("--calibrate-handoff", action="store_true", help="Screen the current resumed marker actor again and apply its best additional gain")
                 p.add_argument("--pretrain-energy", type=float, metavar="WEIGHT",
                                help="Supervised muscle energy weight in m²/kW (default 0.0004, 0 for marker-only)")
-                p.add_argument("--pretrain-steps", type=int, help="Marker-supervision updates before PPO (default 4096 for a new actor, 0 for a trained actor)")
+                p.add_argument("--pretrain-steps", type=int, help="Supervised updates before PPO. With --resume, warm up the current actor in the same run (default: continue its saved phase).")
                 g.add_argument(
                     "--blank",
                     action="store_true",
@@ -66,7 +100,7 @@ def main(argv=None):
             p.add_argument("--eval-lanes", type=int, default=8)
             p.add_argument("--epochs", type=int, default=4)
             p.add_argument("--mini", type=int, default=1024)
-            p.add_argument("--energy", type=float, default=0.04)
+            p.add_argument("--energy", type=float, default=None if cmd == "evaluate" else .04)
             p.add_argument("--lr", type=float, help="Actor learning rate (default 1e-6 for markers, 1e-5 for legacy actors)")
         if cmd in ("preview", "export", "evaluate"):
             if cmd == "preview":
@@ -89,13 +123,28 @@ def main(argv=None):
             root.error(f"{key} must be positive")
     if getattr(a, "calibrate_handoff", False) and not a.resume:
         root.error("--calibrate-handoff requires --resume")
+    if a.cmd == "walk" and a.replay_demo and a.demo_generations is not None:
+        root.error("--replay-demo cannot be combined with --demo-generations")
+    if a.cmd == "walk" and a.gait_search < 0:
+        root.error("--gait-search must be nonnegative")
+    if getattr(a, "gait_search_every", 0) < 0:
+        root.error("--gait-search-every must be nonnegative")
+    if a.cmd == "walk" and a.imitation_rounds < 0:
+        root.error("--imitation-rounds must be nonnegative")
+    if a.cmd == "walk" and a.demo_plan and a.demo_generations == 0:
+        root.error("--demo-plan requires a demonstration search")
+    if a.cmd == "walk" and a.demo_generations is not None and a.demo_generations < 0:
+        root.error("--demo-generations must be nonnegative")
     weight = getattr(a, "pretrain_energy", None)
-    if weight is not None and (not math.isfinite(weight) or weight < 0 or a.resume):
-        root.error("--pretrain-energy must be finite and nonnegative on a fresh run; resume restores its saved value")
+    if weight is not None and (not math.isfinite(weight) or weight < 0):
+        root.error("--pretrain-energy must be finite and nonnegative")
     warmup = getattr(a, "pretrain_steps", None)
-    if warmup is not None and (warmup < 0 or a.resume or (a.blank and warmup)):
-        root.error("--pretrain-steps needs a nonnegative fresh-run budget and conflicts with --resume or --blank")
-    if a.seed < 0 or getattr(a, "energy", 0) < 0 or getattr(a, "noise", 0) < 0:
+    if warmup is not None and (warmup < 0 or (a.blank and warmup)):
+        root.error("--pretrain-steps needs a nonnegative budget and a positive budget conflicts with --blank")
+    energy = getattr(a, "energy", None)
+    if energy is not None and (not math.isfinite(energy) or energy < 0):
+        root.error("--energy must be finite and nonnegative")
+    if a.seed < 0 or getattr(a, "noise", 0) < 0:
         root.error("Negative seed, cost or noise")
     torch.set_num_threads(1)
     from . import runner
@@ -105,10 +154,14 @@ def main(argv=None):
         watch(a)
     elif a.cmd == "init":
         runner.initialise(a.output, a.seed)
-    elif a.cmd in ("train", "tune"):
+    elif a.cmd in ("train", "tune", "walk"):
         from filelock import Timeout
         try:
-            runner.train(a)
+            if a.cmd == "walk":
+                from .walk_training import train_walk
+                train_walk(a)
+            else:
+                runner.train(a)
         except Timeout:
             root.exit(75, f"Another trainer owns {a.run}\n")
     elif a.cmd == "evaluate":

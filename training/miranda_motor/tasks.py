@@ -128,7 +128,11 @@ class Tasks:
             1,
         )
 
-    def _strikes(self, s):
+    @property
+    def step_count(self):
+        return self._history["steps"]
+
+    def update_foot_contacts(self, s):
         """Count alternating landings after a real, advancing swing.
 
         A running flight must lead into a valid alternating strike. Missed
@@ -199,7 +203,7 @@ class Tasks:
         h["advance"] = fwd.clone()
         # No station or continuous-contact requirement is imposed during running.
         failed = self.failed(s)
-        strike, single = self._strikes(s)
+        strike, single = self.update_foot_contacts(s)
         posture = (s["up"] > 0.85) & (s["pelvis_up"] > 0.77)
         upright = _match(1.0 - s["up"], 0.18) * _match(1.0 - s["pelvis_up"], 0.27)
         bearing = _match(s["yaw"], 0.52)

@@ -38,8 +38,11 @@ def find_trainer(run):
             continue
         args = argv[argv.index("-m") + 1:]
         if (len(args) < 2 or args[0] not in ("miranda_motor", "training", "training.miranda_motor")
-                or args[1] not in ("train", "tune")):
+                or args[1] not in ("train", "tune", "walk")):
             continue
+        if not any(arg == "--run" or arg.startswith("--run=") for arg in args):
+            if args[1] in ("train", "walk") and (HERE / "runs/markers-energy").resolve() == run:
+                return proc
         for i, arg in enumerate(args):
             path = arg[6:] if arg.startswith("--run=") else (
                 args[i+1] if arg == "--run" and i+1 < len(args) else None)
@@ -53,12 +56,14 @@ def find_trainer(run):
 
 
 def start_worker(run, mode, backend):
-    command = [sys.executable, "-m", "training", "train" if mode in ("base", "markers") else "tune",
-               "--run", str(run), "--backend", backend, "--until-complete"]
-    if mode == "full":
-        command.append("--full")
-    if (run / "latest.pt").is_file():
-        command.append("--resume")
+    task = "walk" if mode == "walking" else ("train" if mode in ("base", "markers") else "tune")
+    command = [sys.executable, "-m", "training", task, "--run", str(run), "--backend", backend]
+    if task != "walk":
+        command.append("--until-complete")
+        if mode == "full":
+            command.append("--full")
+        if (run / "latest.pt").is_file():
+            command.append("--resume")
     detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
               if os.name == "nt" else {"start_new_session": True})
     with (run / "trainer.log").open("ab") as log:
@@ -90,7 +95,7 @@ def trainer_session(run):
 
 
 class TrainingService:
-    def __init__(self, run, backend="auto"):
+    def __init__(self, run, backend="auto", *, walking=False):
         self.run = run.resolve()
         self.backend = backend
         self.child = None
@@ -98,11 +103,13 @@ class TrainingService:
         self.stopping = None
         self.error = None
         self.checkpoint_stamp = None
-        self.mode = "base"
+        self.mode = "walking" if walking else "base"
         self.complete = False
         self.status = "Stopped"
 
     def _read_course(self):
+        if self.mode == "walking":
+            return
         from .course import course_for
         import torch
         latest = self.run / "latest.pt"
@@ -188,9 +195,17 @@ def watch(args):
     from .course import NAMES
     run = Path(args.run).resolve()
     run.mkdir(parents=True, exist_ok=True)
-    checkpoint = run / "latest.pt"
-    seed_actor = checkpoint if checkpoint.exists() else None
-    preview(seed_actor, args.asset, None if args.skill is None else NAMES.index(args.skill),
+    proc = find_trainer(run)
+    walking = False
+    if proc is not None:
+        try:
+            argv = proc.cmdline()
+            walking = argv[argv.index("-m") + 2] == "walk"
+        except (ValueError, IndexError, psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    checkpoint = run / ("walking.pt" if walking else "latest.pt")
+    skill = args.skill or ("walk" if walking else None)
+    preview(checkpoint, args.asset, NAMES.index(skill) if skill is not None else None,
             args.level, args.seed, watch_run=run, backend=args.backend)
 
 
