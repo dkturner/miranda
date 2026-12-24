@@ -2,6 +2,7 @@
 
 import copy
 import json
+from itertools import count
 import os
 import time
 from pathlib import Path
@@ -30,6 +31,10 @@ def portable(agent, kind, **metadata):
 
 def load(path, agent):
     data = torch.load(path, weights_only=True, map_location="cpu")
+    if data.get("schema") == "miranda-motor-1":
+        from .migration import upgrade_v1
+
+        upgrade_v1(data, agent)
     if data.get("schema") != SCHEMA:
         raise ValueError("Incompatible checkpoint. This trainer uses its own rig and action order.")
     agent.actor.load_state_dict(data["actor"])
@@ -106,6 +111,10 @@ def inference(checkpoint, device, skill, level, seed):
     env.seed(seed)
     env.reset([0], [skill], [level])
 
+    return env, policy_step(env, actor)
+
+
+def policy_step(env, actor):
     @torch.no_grad()
     def action():
         raw = actor(env.observe())
@@ -117,7 +126,7 @@ def inference(checkpoint, device, skill, level, seed):
             reward=float(ppo.reward(env, r, f, ok, 0.04).item()),
         )
 
-    return env, action
+    return action
 
 
 def phase_only(actor):
@@ -158,10 +167,16 @@ def validate(args):
 
 def train(args):
     run = Path(args.run)
-    latest = run / "latest.pt"
-    if run.exists() and any(run.iterdir()) and not args.resume:
-        raise FileExistsError("Use a new --run directory or supply --resume")
+    from filelock import FileLock
     run.mkdir(exist_ok=True, parents=True)
+    with FileLock(run / ".trainer.lock", timeout=0):
+        _train(args, run)
+
+
+def _train(args, run):
+    latest = run / "latest.pt"
+    if not args.resume and any(p.name not in (".trainer.lock", "trainer.log") for p in run.iterdir()):
+        raise FileExistsError("Use a new --run directory or supply --resume")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     agent = Agent()
@@ -233,7 +248,8 @@ def train(args):
             f"{mode}   {env.place}   {env.n} lanes   {env.inputs} inputs   {env.actions} outputs",
             flush=True,
         )
-        for step in range(first + 1, first + args.updates + 1):
+        updates = count(first + 1) if args.until_complete else range(first + 1, first + args.updates + 1)
+        for step in updates:
             start = time.monotonic()
             skill, level = course.current
             stage = course.stage

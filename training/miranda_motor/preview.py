@@ -109,7 +109,7 @@ def _marker(scene, color):
 
 
 class View:
-    def __init__(self, device, asset, rig, skill, target=None):
+    def __init__(self, device, asset, rig, skill, target=None, *, chart=False):
         self.device = device
         self.scene = scene = pyscene.Scene()
         self.pass_ = device.add_render_pass() if target is None else device.add_render_pass(target)
@@ -138,25 +138,35 @@ class View:
             if rig.names[i].startswith("finger"):
                 color = (0.60, 0.93, 0.74)
             nodes.append(_box(scene, rig.sizes[i], (0, 0, 0), color))
-        self.object_id = rig.object_id if skill == 4 else None
-        if self.object_id is not None:
+        self.block = rig.object_id
+        if self.block is not None:
             center, size = rig.support
-            stage.add(_box(scene, size, center, (0.40, 0.47, 0.51)))
-            nodes.append(_box(scene, rig.sizes[self.object_id], (0, 0, 0), (0.94, 0.33, 0.04)))
-        self.goal = None
-        if skill == REACH:
-            self.palm = rig.names.index("wrist.L")
-            nodes.extend((_marker(scene, (1.0, 0.56, 0.04)), _marker(scene, (0.1, 0.97, 0.41))))
+            nodes.extend((_box(scene, size, center, (0.40, 0.47, 0.51)),
+                          _box(scene, rig.sizes[self.block], (0, 0, 0), (0.94, 0.33, 0.04))))
+        self.palm = rig.names.index("wrist.L")
+        nodes.extend((_marker(scene, (1.0, 0.56, 0.04)), _marker(scene, (0.1, 0.97, 0.41))))
         self.graph, self.light, self.stage, self.avatar, *self.props = scene.create_drawables(
             device, nodes, subpass
         )
         self.skeletons = [self.graph.rig(2, i) for i in range(self.graph.rig_count(2))]
         self.skin = Skin(rig, self.skeletons)
+        self.chart = None
+        if chart:
+            from hotfish import canvas
+            document = canvas.Canvas.load(Path(__file__).with_name("loss.xml"))
+            scene_end = self.pass_.get_subpass(self.pass_.subpass_count() - 1)
+            self.chart = canvas.CanvasRenderer(document, device, scene_end, self.pass_.add_subpass(),
+                                               self.pass_.add_subpass())
+        self.set_skill(skill)
+
+    def set_skill(self, skill):
+        self.object_id = self.block if skill == 4 else None
+        self.goal = None
         self.focus = None
         self.side = skill in (2, 3)
         self.closeup = False
 
-    def draw(self, poses):
+    def draw(self, poses, bindings=None):
         poses = poses[: len(self.skin.centers)]
         if not _valid(poses):
             return
@@ -179,6 +189,8 @@ class View:
             if not self.boxes:
                 for skeleton in self.skeletons:
                     skeleton.record(frame)
+            if self.chart is not None:
+                self.chart.update(frame, bindings)
             self.graph.prepare_projection(frame)
             self.light.draw(frame)
             self.stage.draw(frame)
@@ -188,34 +200,95 @@ class View:
             else:
                 self.avatar.draw(frame, matrix)
             if self.object_id is not None:
-                self.props[-1].draw(frame, _matrix(poses[self.object_id]))
+                self.props[self.human].draw(frame)
+                self.props[self.human + 1].draw(frame, _matrix(poses[self.object_id]))
             if self.goal is not None:
                 inside = np.linalg.norm(self.goal - poses[self.palm, :3]) <= RADIUS_M
                 world = np.eye(4)
                 world[:3, 3] = self.goal
                 self.props[-1 if inside else -2].draw(frame, world.T.tolist())
 
+            if self.chart is not None:
+                self.chart.draw(frame)
 
-def preview(checkpoint, asset, skill, level, seed):
-    """Play one fixed skill. Press B for the exact collision shapes."""
-    from .runner import inference
+
+def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background=None):
+    """Play the selected skill; a watched run publishes new actors every update."""
+    from .course import Course, NAMES
+    from .dashboard import LossHistory, REFRESH_SECONDS
+    from .policy import Agent
+    from .runner import load, policy_step
+    from .world import Simulator
 
     if not Path(asset).is_file():
         raise FileNotFoundError(f"Preview requires the Blender asset at {asset}")
-    label = ("Stand", "Crouch", "Walk", "Run", "Grasp", "Reach")[skill]
-    title = f"Miranda  |  {label}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
+    checkpoint = Path(checkpoint)
+    latest = watch_run / "latest.pt" if watch_run else checkpoint
+    run = watch_run or checkpoint.parent
+    follow = watch_run is not None or checkpoint.name == "latest.pt"
+    track = follow or (run / "train.jsonl").exists()
+    history = LossHistory(run) if track else None
+    requested = skill, level
+
+    def command(data):
+        course = Course()
+        course.__dict__.update(data.get("course", {}))
+        return tuple(current if override is None else override
+                     for current, override in zip(course.current, requested))
+
+    def stamp(path):
+        stat = path.stat()
+        return stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    loaded = stamp(checkpoint) if checkpoint == latest else None
+    agent = Agent()
+    data = load(checkpoint, agent)
+    skill, level = command(data)
+    update = data.get("update", 0)
+    title = f"Miranda  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
     window = direct.Window(title=title, width=1024, height=768)
     try:
-        env, action = inference(checkpoint, window, skill, level, seed)
-        view = View(window, asset, env.rig, skill)
+        env = Simulator(window, 1, seed=seed)
+        actor = agent.actor.to(env.place).eval()
+        action = policy_step(env, actor)
+        env.seed(seed)
+        env.reset([0], [skill], [level])
+        view = View(window, asset, env.rig, skill, chart=track)
         if skill == REACH:
             view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+        worker = background(data) if background else None
+        next_refresh = time.monotonic() + REFRESH_SECONDS
+        next_history = 0.
+        bindings = None
         paused = False
         next_tick = time.monotonic()
         restart_at = None
         while not window.should_close():
             now = time.monotonic()
             window.poll_events()
+            if follow and now >= next_refresh:
+                next_refresh = now + REFRESH_SECONDS
+                if latest.exists() and (published := stamp(latest)) != loaded:
+                    data = load(latest, agent)
+                    update = data["update"]
+                    loaded = published
+                    new_skill, new_level = command(data)
+                    if (new_skill, new_level) != (skill, level):
+                        skill, level = new_skill, new_level
+                        view.set_skill(skill)
+                        env.reset([0], [skill], [level])
+                        if skill == REACH:
+                            view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+                        restart_at = None
+                        next_tick = now
+                    next_history = 0.
+            if history is not None and now >= next_history:
+                next_history = now + 1.
+                if worker is not None and worker.poll() not in (None, 0, 75):
+                    raise RuntimeError(f"Background trainer exited with {worker.returncode}. See {run / 'trainer.log'}")
+                history.poll()
+                bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  Model {update}")
+
             for event in window.input_events():
                 key = event.data
                 if not isinstance(key, direct.KeyEvent) or key.action != direct.KeyAction.PRESS:
@@ -246,11 +319,11 @@ def preview(checkpoint, asset, skill, level, seed):
                 next_tick += env.dt
                 if result["done"]:
                     print(
-                        f"{label}    {result['tick'] * env.dt:.2f} s    success {bool(result['success'])}",
+                        f"{NAMES[skill]}    {result['tick'] * env.dt:.2f} s    success {bool(result['success'])}",
                         flush=True,
                     )
                     restart_at = time.monotonic() + 0.55
-            view.draw(env.poses[0].detach().cpu().numpy())
+            view.draw(env.poses[0].detach().cpu().numpy(), bindings)
             time.sleep(max(0.0, 1 / 45 - (time.monotonic() - now)))
     finally:
         window.wait_idle()

@@ -118,7 +118,7 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025):
             for group in opt.param_groups:
                 torch.nn.utils.clip_grad_norm_(group["params"], 1.0, error_if_nonfinite=True)
             opt.step()
-            history.append(loss_v.detach())
+            history.append(torch.stack((loss.detach(), loss_v.detach())))
     with torch.no_grad():
         prior = Independent(Normal(mu, sigma, validate_args=False), 1)
         kl = float(kl_divergence(prior, agent.actor.distribution(obs)).mean())
@@ -130,4 +130,5 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025):
                 lr * (0.67 if kl > kl_target * 1.5 else 1.16 if kl < kl_target * 0.5 else 1.0),
             ),
         )
-    return dict(kl=kl, actor_steps=actor_steps, value_mse=float(torch.stack(history).mean()), lr=lr)
+    loss, mse = torch.stack(history).mean(0).tolist()
+    return dict(kl=kl, actor_steps=actor_steps, loss=loss, value_mse=mse, lr=lr)

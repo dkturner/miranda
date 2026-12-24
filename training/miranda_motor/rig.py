@@ -76,6 +76,7 @@ class Rig:
         }
         for p, c in edges:
             self.exclude.update((a, b) for a in groups[p] for b in groups[c])
+        self._add_head_neck()
         if with_hands:
             from . import hands
 
@@ -85,6 +86,52 @@ class Rig:
         assert self.human == len(self.joints) + 1
         self.height = float(self.centers[0][2] - FLOOR)
         self.pivot = 0.5 * (self.bind["foot.L"] + self.bind["foot.R"])
+
+    def _add_head_neck(self):
+        chest = self.names.index("torso")
+        slabs = [chest, self.names.index("trunk_pitch_frame"), self.names.index("trunk_roll_frame")]
+        frame = Rotation.from_quat(self.quats[chest])
+        up = frame.apply([0, 0, 1])
+        old_mass = sum(self.masses[i] for i in slabs)
+        old_com = self.centers[chest] + frame.apply(self.com[chest])
+        old_inertia = np.sum([self.inertias[i] for i in slabs], axis=0)
+
+        base, pivot = self.bind["neck01"], self.bind["head"]
+        bottom = self.centers[chest] - 0.5 * self.sizes[chest][2] * up
+        self.sizes[chest][2] = (base - bottom) @ up
+        self.centers[chest] = bottom + 0.5 * self.sizes[chest][2] * up
+        length = np.linalg.norm(pivot - base)
+        neck_frame, _ = Rotation.align_vectors([(pivot - base) / length], [[0, 0, 1]])
+        neck = self.box("neck01", (base + pivot) / 2, [0.095, 0.10, length], 0.85,
+                        neck_frame.as_quat())
+        # Bound the temples, nose, occiput, chin and crown in bind space.
+        low = np.array([self.bind["temporalis02.R"][0] - 0.01,
+                        self.bind["levator06.L"][1], self.bind["special04"][2]])
+        high = np.array([self.bind["temporalis02.L"][0] + 0.01,
+                         self.bind["special01"][1] + 0.025, self.bind["special06.L"][2] + 0.01])
+        head = self.box("head", (low + high) / 2, high - low, 4.3)
+        self.hinge("neck01", chest, neck, base, (1, 0, 0), np.deg2rad([-30, 35]), 18.0)
+        self.hinge("head", neck, head, pivot, (0, 0, 1), np.deg2rad([-55, 55]), 7.0)
+
+        # The legacy slabs share one anatomical COM and inertia frame. Remove
+        # the new bodies' contributions there, preserving neutral balance.
+        mass = old_mass - self.masses[neck] - self.masses[head]
+        center = (old_mass * old_com - self.masses[neck] * self.centers[neck]
+                  - self.masses[head] * self.centers[head]) / mass
+
+        def offset_inertia(m, point):
+            delta = frame.inv().apply(point - old_com)
+            return m * (delta @ delta - delta**2)
+
+        inertia = old_inertia - offset_inertia(mass, center)
+        for i in (neck, head):
+            axes = (frame.inv() * Rotation.from_quat(self.quats[i])).as_matrix()
+            inertia -= axes**2 @ self.inertias[i] + offset_inertia(self.masses[i], self.centers[i])
+        for i in slabs:
+            fraction = self.masses[i] / old_mass
+            self.masses[i] = mass * fraction
+            self.com[i] = Rotation.from_quat(self.quats[i]).inv().apply(center - self.centers[i])
+            self.inertias[i] = inertia * fraction
 
     def index(self, name):
         return [j[0] for j in self.joints].index(name)

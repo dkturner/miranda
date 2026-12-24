@@ -1,0 +1,5 @@
+.panel { background: #152326; border-radius: 8px; }
+.snapshot { color: #b8ddcb; font-size: 15px; }
+.metric { color: #edf2ec; font-size: 17px; }
+axis { color: #afbec2; font-size: 11px; }
+.loss { color: #8aded0; stroke-width: 2px; }

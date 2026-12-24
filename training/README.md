@@ -4,6 +4,12 @@ Train a single command-conditioned motor policy for Miranda. The first five skil
 
 **Start with `initial.pt`.** It contains the fitted movement examples and a trainable initial balance response. It has received no PPO updates. The trainer writes `base.pt` only after a single policy passes the entire physical test suite twice. The supplied files contain no such trained base. Keep any older Miranda code and runs in separate directories.
 
+## Launch from the Miranda checkout
+
+Run `python -m training` from the repository root. The dashboard resumes `training/runs/foundation/latest.pt` or starts a fresh foundation run from `training/initial.pt`. Reopening the dashboard attaches to an existing trainer for that directory. The background worker runs until the curriculum completes and continues after the preview closes. Its PID is printed on startup and its output goes to `trainer.log` in the run directory. To stop a detached worker on Ubuntu, send `kill PID`; the latest completed update is saved atomically.
+
+The preview shows the current curriculum skill and level and checks for a newer actor every 30 seconds, including while paused. The chart tracks the last 120 updates and refreshes about once a second. New workers report the mean PPO loss used for backpropagation. Existing logs with only critic mean squared error are charted under that label. Use `python -m training --run PATH` for another run, or `python -m training watch --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
+
 ## First run on the RTX 4090
 
 Use the Python environment in which Hotfish and CUDA-enabled PyTorch already work together. Run from the directory containing this file. The tested CPU environment used Python 3.12, PyTorch 2.10 and Hotfish 1.3.2. If using an unpublished Hotfish build, check compatibility before installing the pinned requirements.
@@ -30,17 +36,19 @@ python -m miranda_motor preview runs/foundation/latest.pt --asset /path/to/miran
 
 Resume restores training settings, optimiser, actor, critic, random sampling state and curriculum. It starts fresh episodes. An interrupted simulator trajectory cannot be reproduced exactly. A new run refuses to overwrite a populated directory. Use `--from` for a fresh optimiser and course.
 
+Version 1 motor checkpoints upgrade automatically when loaded for preview, evaluation, transfer or resume. Existing joint channels retain their weights and optimiser moments. The two new joints start with neutral mean commands. Resumed training writes version 2 at its next checkpoint.
+
 ## What learns
 
-There are 29 actuated hinges with 58 opposing virtual muscles. These are joint-space contractile pairs with approximate length and velocity curves. They do not model individual anatomical tendons, wrapping, biarticular moment arms or independently articulated fingers. Each hand has a wrist, a thumb pad and a coupled four-finger pad. The initial manipulation task uses the left hand.
+There are 31 actuated hinges with 62 opposing virtual muscles. These are joint-space contractile pairs with approximate length and velocity curves. They do not model individual anatomical tendons, wrapping, biarticular moment arms or independently articulated fingers. Each hand has a wrist, a thumb pad and a coupled four-finger pad. Separate neck and skull boxes articulate at the neck base (pitch) and skull base (yaw). The initial manipulation task uses the left hand.
 
-The 60 Hz policy receives 314 numbers. They include the task and clock, root and trunk orientation, velocities, centre of mass, angles and angular rates, filtered references, activations, previous action, sole loads, clearance and object observations. The final eight channels are reserved for the example extension. The policy produces 87 unconstrained Gaussian variables. PPO scores the sampled values before the muscle transform.
+The 60 Hz policy receives 330 numbers. They include the task and clock, root and trunk orientation, velocities, centre of mass, angles and angular rates, filtered references, activations, previous action, sole loads, clearance and object observations. The final eight channels are reserved for the example extension. The policy produces 93 unconstrained Gaussian variables. PPO scores the sampled values before the muscle transform.
 
 | Action block | Effect |
 | --- | --- |
-| 0–28 | Equilibrium angle, scaled to joint range and filtered |
-| 29–57 | Signed differential recruitment, limited by available activation |
-| 58–86 | Common recruitment of both antagonists, including full release |
+| 0–30 | Equilibrium angle, scaled to joint range and filtered |
+| 31–61 | Signed differential recruitment, limited by available activation |
+| 62–92 | Common recruitment of both antagonists, including full release |
 
 For common activation `c` and signed drive `u`, the excitations are `c ± tanh(u) min(c,1−c)`. Both muscles are charged for holding tension. At equal activation around equilibrium, the active small-displacement stiffness scales approximately as `2 c × 0.55 × capacity × length_factor / stretch_width`. With both muscles off the active restoring torque vanishes. At full common activation there is no extra recruitment headroom. The test suite checks this trade-off and the sign of restoring torque.
 

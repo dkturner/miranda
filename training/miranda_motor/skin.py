@@ -86,6 +86,8 @@ class Skin:
         self.pelvis = index["pelvis"]
         chest = index["torso"]
         self.links.append(("spine05", self.pelvis, chest))
+        self.links.append(("neck01", chest, index["neck01"]))
+        self.links.append(("head", index["neck01"], index["head"]))
         # Drive the end of each group of serial axes. Shoulder elevation and
         # flexion rotate the humerus about its socket, leaving the clavicle at rest.
         for side in (".L", ".R"):

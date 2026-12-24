@@ -19,7 +19,7 @@ For the viewer, CMake reuses a local `llama-server` from the build directory or 
 
 ## Skeletal controller training
 
-Run `python -m training` in the 3.14 environment to train Miranda to stand and watch the current champion. [Training and checkpoint options](training/README.md)
+Run `python -m training` in the 3.14 environment to resume motor training in the background and watch the latest actor with a live loss chart. [Training and checkpoint options](training/README.md)
 
 ## Shared files
 

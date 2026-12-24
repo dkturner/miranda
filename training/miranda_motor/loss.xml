@@ -1,0 +1,11 @@
+<canvas vsize="1024,768" scale="bestfit" stylesheet="loss.css">
+  <rectangle class="panel" position="16,16" size="310,190">
+    <text class="snapshot" position="12,8" size="286,24">${snapshot}</text>
+    <text class="metric" position="12,34" size="286,24">${metric}</text>
+    <plot position="10,63" size="286,119" data="${history}">
+      <axis name="X" source="${step}" label="Update"/>
+      <axis name="Y" source="${value}"/>
+      <line class="loss" points="${step},${value}"/>
+    </plot>
+  </rectangle>
+</canvas>

@@ -66,7 +66,7 @@ class GaitTests(unittest.TestCase):
             for level in (0.0, 0.5, 1.0):
                 d = np.full_like(t, level)
                 q = gait_targets(r, t, d, running)
-                self.assertEqual(q.shape, (len(t), 29))
+                self.assertEqual(q.shape, (len(t), len(r.joints)))
                 np.testing.assert_allclose(q[0], 0.0, atol=1e-6)
                 self.assertTrue(((q > lo) & (q < hi)).all())
                 self.assertLess(np.max(np.abs(np.diff(q, axis=0))), 0.125)

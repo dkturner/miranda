@@ -1,15 +1,24 @@
 """Run python -m miranda_motor --help."""
 
 import argparse
+from pathlib import Path
 
 import torch
 
 from .course import LEVELS, NAMES
 
 
-def main():
+def main(argv=None):
     root = argparse.ArgumentParser(description="Miranda whole-body motor learning")
     sub = root.add_subparsers(dest="cmd", required=True)
+    here = Path(__file__).resolve().parents[1]
+    watch = sub.add_parser("watch", help="resume background training and watch latest.pt (default via python -m training)")
+    watch.add_argument("--run", default=str(here / "runs/foundation"))
+    watch.add_argument("--asset", default=str(here.parent / "app/assets/miranda.blend"))
+    watch.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+    watch.add_argument("--skill", choices=NAMES, help="Override the current curriculum skill")
+    watch.add_argument("--level", choices=LEVELS, type=float, help="Override the current curriculum level")
+    watch.add_argument("--seed", type=int, default=713)
     for cmd in ("init", "train", "tune", "evaluate", "preview", "export"):
         p = sub.add_parser(cmd)
         p.add_argument("--seed", type=int, default=713)
@@ -44,7 +53,9 @@ def main():
                     action="store_true",
                     help="Also train the shared actor and rehearse earlier skills",
                 )
-            p.add_argument("--updates", type=int, default=1000)
+            budget = p.add_mutually_exclusive_group()
+            budget.add_argument("--updates", type=int, default=1000)
+            budget.add_argument("--until-complete", action="store_true")
             p.add_argument("--steps", type=int, default=128)
             p.add_argument("--eval-every", type=int, default=25)
             p.add_argument("--eval-lanes", type=int, default=8)
@@ -62,7 +73,7 @@ def main():
             )
         if cmd in ("preview", "export"):
             p.add_argument("--asset", required=True)
-    a = root.parse_args()
+    a = root.parse_args(argv)
     for key in ("updates", "steps", "eval_every", "eval_lanes", "epochs", "mini", "lanes", "lr"):
         if getattr(a, key, 1) <= 0:
             root.error(f"{key} must be positive")
@@ -71,10 +82,17 @@ def main():
     torch.set_num_threads(1)
     from . import runner
 
-    if a.cmd == "init":
+    if a.cmd == "watch":
+        from .dashboard import watch
+        watch(a)
+    elif a.cmd == "init":
         runner.initialise(a.output, a.seed)
     elif a.cmd in ("train", "tune"):
-        runner.train(a)
+        from filelock import Timeout
+        try:
+            runner.train(a)
+        except Timeout:
+            root.exit(75, f"Another trainer owns {a.run}\n")
     elif a.cmd == "evaluate":
         runner.validate(a)
     else:

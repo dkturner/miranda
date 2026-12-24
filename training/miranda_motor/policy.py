@@ -4,9 +4,9 @@ import torch
 from torch import nn
 from torch.distributions import Independent, Normal
 
-SCHEMA = "miranda-motor-1"
-N_OBS = 314
-N_ACTIONS = 87
+SCHEMA = "miranda-motor-2"
+N_OBS = 330
+N_ACTIONS = 93
 FREQ = 96
 
 

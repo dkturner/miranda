@@ -146,8 +146,8 @@ def initialise(actor):
             residuals.append(float((design @ w - target).square().mean().sqrt()))
         errors[name] = round(max(residuals), 6)
     # Initial derivative of ankle recruitment with respect to horizontal
-    # displacement and speed. Local linear initialisation only. All 87 x 4
-    # entries are trainable and the forward pass has no external controller.
+    # displacement and speed. Local linear initialisation only. All coefficients
+    # are trainable and the forward pass has no external controller.
     for suffix, side in ((".L", 1.0), (".R", -1.0)):
         fore = len(r.joints) + r.index("foot" + suffix)
         lat = len(r.joints) + r.index("ankle_roll" + suffix)
