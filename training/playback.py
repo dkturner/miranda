@@ -65,7 +65,7 @@ def _send(queue, stop, message):
 
 
 @torch.no_grad()
-def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None):
+def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None, arm_release=None):
     try:
         device = direct.Device()
         place = training_device(device, backend)
@@ -77,6 +77,7 @@ def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, ze
         else:
             from .full_env import FreeStanding
             env = FreeStanding(device, body, 1, full_layout, place, compile_control=compile_control)
+            env.set_actions([task])
         env.reset(EVALUATION_LEANS[0])
         actor.to(place).eval()
         rng = torch.Generator(device=place).manual_seed(EVALUATION_NOISE_SEED)
@@ -85,7 +86,7 @@ def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, ze
         while not stop.is_set():
             if full_layout is not None:
                 mean, _ = actor(env.observe())
-                env.act(mean, noise, rng)
+                env.act(mean, noise, rng, relax_arms=arm_release.is_set())
             else:
                 if env.ticks % interval == 0:
                     raw = actor(env.observe())
@@ -108,17 +109,26 @@ def _record(queue, stop, bind, task, braced, backend, actor, interval, noise, ze
 
 class ReplayStream:
     """Stream poses from the physics process with half a second of lookahead."""
-    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None):
+    def __init__(self, bind, task, braced, backend, actor, interval, noise, zero_action, compile_control=True, full_layout=None, *, relax_arms=False):
         self.playback = PosePlayback()
         self.prefix = []
         self.end_reason = None
         ctx = mp.get_context("spawn")
         self.messages = ctx.Queue(maxsize=1)
         self.stop = ctx.Event()
+        self.arm_release = ctx.Event() if full_layout is not None else None
+        if relax_arms:
+            self.set_relax_arms(True)
         self.worker = ctx.Process(target=_record, name="Miranda replay", daemon=True,
                                   args=(self.messages, self.stop, bind, task, braced, backend,
-                                        deepcopy(actor).cpu(), interval, noise, zero_action, compile_control, full_layout))
+                                        deepcopy(actor).cpu(), interval, noise, zero_action, compile_control, full_layout, self.arm_release))
         self.worker.start()
+
+    def set_relax_arms(self, enabled):
+        if enabled:
+            self.arm_release.set()
+        else:
+            self.arm_release.clear()
 
     def rewind(self):
         # Reuse the frozen prefix while it still joins the unread part of the recording.

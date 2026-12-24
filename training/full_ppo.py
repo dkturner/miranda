@@ -25,6 +25,49 @@ def kl_divergence(old_mean, old_log_std, mean, log_std):
     return (0.5 * torch.expm1(2 * delta) - delta + 0.5 * z.square()).sum(-1).mean()
 
 
+class ArmExploration:
+    """Sample one shared ceiling on arm coactivation and hold it across physics ticks."""
+
+    start_probability = DT / 4.0
+    duration = 45  # 0.75 s at the 60 Hz control rate.
+    reduction = 0.30
+    spread = 0.18
+
+    def __init__(self, env):
+        # The 23 common-drive outputs follow 21 references and 23 differential drives.
+        self.channels = 44 + env.stance.arm_joints.nonzero().flatten()
+        self.remaining = torch.zeros(env.batch, device=env.place, dtype=torch.long)
+        self.ceiling = torch.zeros(env.batch, device=env.place)
+
+    def center(self, mean):
+        return mean.index_select(1, self.channels).mean(1) - self.reduction
+
+    def apply(self, raw, mean, attempt, jitter):
+        start = attempt & (self.remaining == 0)
+        draw = self.center(mean) + self.spread * jitter
+        self.ceiling = torch.where(start, draw.clamp(0., 1.), self.ceiling)
+        self.remaining = torch.where(start, self.duration, self.remaining)
+        active = self.remaining > 0
+        commands = raw.clone()
+        arm = raw.index_select(1, self.channels)
+        commands[:, self.channels] = torch.where(
+            active[:, None], torch.minimum(arm, self.ceiling[:, None]), arm
+        )
+        self.remaining = (self.remaining - 1).clamp_min_(0)
+        return commands, start, draw, active
+
+    def log_prob(self, raw, mean, log_std, start, draw):
+        # The unclamped ceiling is an additional action on the tick it was sampled.
+        # Its future payoffs enter that decision's advantage through GAE.
+        z = (draw - self.center(mean)) / self.spread
+        extra = -0.5 * z.square() - log(self.spread) - 0.5 * log(2 * pi)
+        return log_prob(raw, mean, log_std) + start * extra
+
+    def kl(self, old_mean, old_ls, mean, ls, start):
+        delta = (self.center(mean) - self.center(old_mean)) / self.spread
+        return kl_divergence(old_mean, old_ls, mean, ls) + (start * 0.5 * delta.square()).mean()
+
+
 def gae(rewards, values, done, bootstrap):
     """Inputs [ticks, lanes]. Bootstrap only from a continuing lane."""
     result = torch.empty_like(rewards)
@@ -39,7 +82,7 @@ def gae(rewards, values, done, bootstrap):
 
 
 @torch.no_grad()
-def _limit_step(model, obs, old_mean, old_log_std, before):
+def _limit_step(model, obs, old_mean, old_log_std, before, exploration, start):
     """Reduce a large Adam step on the same minibatch, preserving its moments.
 
     A small raw Gaussian std on 67 channels can otherwise undo imitation in
@@ -48,7 +91,7 @@ def _limit_step(model, obs, old_mean, old_log_std, before):
     scale = 1.0
     for _ in range(8):
         mean, _ = model(obs)
-        kl = float(kl_divergence(old_mean, old_log_std, mean, model.log_std.clamp(-8.0, -1.0)))
+        kl = float(exploration.kl(old_mean, old_log_std, mean, model.log_std.clamp(-8.0, -1.0), start))
         if not isfinite(kl):
             raise FloatingPointError("Nonfinite PPO KL after Adam step")
         if kl <= KL_LIMIT:
@@ -74,6 +117,8 @@ class Rollout:
         self.action_rng, self.noise_rng, self.batch_rng = (
             torch.Generator(device=env.place).manual_seed(seed + i) for i in range(3)
         )
+        self.arms = ArmExploration(env)
+        self.arm_rng = torch.Generator(device=env.place).manual_seed(seed + 4)
         self.tilts = np.random.default_rng(seed + 3)
 
     def state_dict(self):
@@ -81,6 +126,7 @@ class Rollout:
             "action": self.action_rng.get_state(),
             "noise": self.noise_rng.get_state(),
             "batch": self.batch_rng.get_state(),
+            "arm_exploration": self.arm_rng.get_state(),
             "tilts": self.tilts.bit_generator.state,
         }
 
@@ -89,6 +135,10 @@ class Rollout:
         self.noise_rng.set_state(state["noise"].cpu())
         self.batch_rng.set_state(state["batch"].cpu())
         self.tilts.bit_generator.state = state["tilts"]
+        if "arm_exploration" in state:
+            self.arm_rng.set_state(state["arm_exploration"].cpu())
+        # The physical lanes resume in fresh episodes.
+        self.arms.remaining.zero_()
 
     @torch.no_grad()
     def _collect(self, model, steps):
@@ -99,6 +149,9 @@ class Rollout:
         rows = []
         # Independent reset stream; the sequence does not depend on falls.
         tilts = self.tilts.uniform(-0.035, 0.035, size=(steps, env.batch, 2))
+        shape = (steps, env.batch)
+        attempts = torch.rand(shape, device=env.place, generator=self.arm_rng) < self.arms.start_probability
+        jitter = torch.randn(shape, device=env.place, generator=self.arm_rng)
         for i in range(steps):
             obs = env.observe().clone()
             mean, value = model(obs)
@@ -108,8 +161,9 @@ class Rollout:
                 mean.shape, device=env.place, generator=self.action_rng, dtype=mean.dtype
             )
             raw = mean + std * eps
-            lp = log_prob(raw, mean, log_std)
-            score, fall = env.act(raw.clone(), self.noise, self.noise_rng)
+            commands, start, draw, active = self.arms.apply(raw, mean, attempts[i], jitter[i])
+            lp = self.arms.log_prob(raw, mean, log_std, start, draw)
+            score, fall = env.act(commands, self.noise, self.noise_rng)
             valid = (
                 env.valid
                 & torch.isfinite(score)
@@ -126,13 +180,14 @@ class Rollout:
             totals += torch.stack(
                 (task, work, hold, raw_cost, cost, raw_cost > cost, valid & fall, ~valid)
             ).sum(dim=1)
-            rows.append((obs, raw, mean, lp, value, reward, done))
+            rows.append((obs, raw, mean, lp, value, reward, done, start, draw, active))
             lanes = done.nonzero(as_tuple=True)[0].tolist()
             if lanes:
+                self.arms.remaining[lanes] = 0
                 env.reset(tilts[i, lanes], instances=lanes)
 
         _, final = model(env.observe())
-        obs, raw, means, old_lp, values, rewards, done = map(torch.stack, zip(*rows))
+        obs, raw, means, old_lp, values, rewards, done, starts, draws, active = map(torch.stack, zip(*rows))
         adv = gae(rewards, values, done, final)
         returns = (adv + values).flatten()
         adv = adv.flatten()
@@ -144,6 +199,8 @@ class Rollout:
         valid_seconds = max(total - invalid, 1) * DT
         metrics = {
             "samples": total,
+            "arm_release_starts": int(starts.sum()),
+            "arm_release_fraction": float(active.float().mean()),
             "falls": int(falls),
             "invalid": int(invalid),
             "reward_per_s": float(rewards.sum()) / seconds,
@@ -162,6 +219,8 @@ class Rollout:
             log_std,
             returns,
             adv,
+            starts.flatten(),
+            draws.flatten(),
         ), metrics
 
     def update(self, model, optimizer, steps=256, epochs=4, minibatch=1024):
@@ -171,7 +230,7 @@ class Rollout:
         # Disable any dropout and running-stat updates; gradients remain enabled.
         model.eval()
         batch, metrics = self._collect(model, steps)
-        obs, raw, old_mean, old_lp, old_ls, returns, adv = batch
+        obs, raw, old_mean, old_lp, old_ls, returns, adv, starts, draws = batch
         losses = []
         min_scale = 1.0
         stopped = False
@@ -181,13 +240,14 @@ class Rollout:
                 x, ref = obs[idx], old_mean[idx]
                 mean, value = model(x)
                 ls = model.log_std.clamp(-8.0, -1.0)
-                change = log_prob(raw[idx], mean, ls) - old_lp[idx]
+                start = starts[idx]
+                change = self.arms.log_prob(raw[idx], mean, ls, start, draws[idx]) - old_lp[idx]
                 if not losses:
                     error = float(change.detach().abs().max())
                     if not isfinite(error) or error > 0.01:
                         raise RuntimeError(f"PPO initial log ratio mismatch: {error:g}")
                     metrics["initial_log_ratio_error"] = error
-                if float(kl_divergence(ref, old_ls, mean.detach(), ls.detach())) >= KL_LIMIT:
+                if float(self.arms.kl(ref, old_ls, mean.detach(), ls.detach(), start)) >= KL_LIMIT:
                     stopped = True
                     break
                 ratio = change.exp()
@@ -201,7 +261,7 @@ class Rollout:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5, error_if_nonfinite=True)
                 before = [(p, p.detach().clone()) for p in model.parameters() if p.grad is not None]
                 optimizer.step()
-                scale = _limit_step(model, x, ref, old_ls, before)
+                scale = _limit_step(model, x, ref, old_ls, before, self.arms, start)
                 min_scale = min(min_scale, scale)
                 losses.append(torch.stack((loss, policy_loss, value_loss)).detach())
                 if scale < 1.0:
@@ -213,8 +273,8 @@ class Rollout:
         with torch.no_grad():
             mean, value = model(obs)
             ls = model.log_std.clamp(-8.0, -1.0)
-            kl = kl_divergence(old_mean, old_ls, mean, ls)
-            log_ratio = log_prob(raw, mean, ls) - old_lp
+            kl = self.arms.kl(old_mean, old_ls, mean, ls, starts)
+            log_ratio = self.arms.log_prob(raw, mean, ls, starts, draws) - old_lp
             clipped = ((log_ratio < log(1 - CLIP)) | (log_ratio > log(1 + CLIP))).float()
             loss, policy_loss, value_loss = torch.stack(losses).mean(0).tolist()
             metrics.update(

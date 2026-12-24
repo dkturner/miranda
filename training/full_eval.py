@@ -14,7 +14,7 @@ def validation_starts(n, seed):
 
 
 @torch.no_grad()
-def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teacher=False):
+def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teacher=False, arm_posture=False):
     """Run one trial per lane at 60 Hz. Pass model=None only for the teacher.
 
     By default the teacher gets its original activation preload. Specify
@@ -50,6 +50,13 @@ def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teache
     invalid = torch.zeros_like(alive)
     credited = torch.zeros_like(alive, dtype=torch.long)
     totals = torch.zeros((5, n), device=env.place)
+    if arm_posture:
+        from .body import rotate
+        upper = torch.tensor([env.body.names.index("upperarm01." + side) for side in ("L", "R")], device=env.place)
+        arm_totals = torch.zeros(2, n, device=env.place)
+    walking = getattr(env, "actions", None) == ["walking"]
+    if walking:
+        tracking_credit = torch.zeros(n, device=env.place)
     prior_pushes = env.stance.pushes.enabled
     prior_training = model.training if model is not None else False
     try:
@@ -60,7 +67,7 @@ def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teache
             env.reset(tilts.copy(), cold=True)
         else:
             env.reset(tilts.copy())
-        for _ in range(ticks):
+        for tick in range(1, ticks + 1):
             if model is None:
                 reward, fall = env.teacher_act(noise, rng)
             else:
@@ -74,7 +81,16 @@ def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teache
             invalid |= alive & ~valid
             alive &= valid & ~fall
             credited += alive
+            if walking:
+                distance = -env.walk_velocity[1] * tick / 60
+                fraction = (1. - env.stance.last_measures["error"] / distance).clamp(0., 1.)
+                tracking_credit += torch.where(alive, fraction, 0.)
             totals += torch.where(alive, metrics, 0.0)
+            if arm_posture:
+                down = -rotate(env.poses[:, upper, 3:], env.z_axis)[:, :, 2]
+                angle = down.clamp(-1., 1.).acos().rad2deg().mean(1)
+                common = env.stance.c.index_select(1, arms).mean(1)
+                arm_totals += torch.where(alive, torch.stack((angle, common)), 0.)
     finally:
         env.stance.pushes.enabled = prior_pushes
         if model is not None:
@@ -88,7 +104,20 @@ def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teache
     ).tolist()
     if not all(map(math.isfinite, (reward, error, arm_w, hold, work))):
         raise FloatingPointError("evaluation accumulator overflow")
+    posture = {}
+    if arm_posture:
+        angle, drive = (arm_totals.sum(1, dtype=torch.float64) / max(1, frames)).tolist()
+        posture = dict(upper_arm_degrees_from_vertical=angle, arm_common_drive=drive)
+    tracking = {"com_error_m": error / max(1, frames)}
+    if walking:
+        # A finisher must stay upright and end within 20% of the commanded distance.
+        distance = -env.walk_velocity[1] * ticks / 60
+        final_error = env.stance.last_measures["error"]
+        tracking = dict(pelvis_tracking_error_m=error / max(1, frames),
+                        walk_tracking_fraction=float(tracking_credit.mean() / ticks),
+                        walk_completions=int((alive & (final_error <= .2 * distance)).sum()))
     return {
+        **posture, **tracking,
         "lanes": n,
         "ticks": ticks,
         "seed": int(seed),
@@ -100,7 +129,6 @@ def evaluate(env, model, tilts, ticks, noise, seed, pushes=False, *, cold_teache
         "survival_rate": survivors / n,
         "mean_seconds": frames / (60 * n),
         "mean_reward": reward / n,
-        "com_error_m": error / max(1, frames),
         "arm_active_w": arm_w / max(1, frames),
         "survivor_hold_j": hold,
         "survivor_work_j": work,

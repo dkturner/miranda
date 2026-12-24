@@ -9,11 +9,11 @@ from pathlib import Path
 import torch
 
 from .full_checkpoint import load_policy, new_student, read_student, save
-from .full_controls import live_settings
+from .full_controls import FULL_ACTIONS, full_actions, live_settings
 from .full_eval import evaluate, validation_starts
 from .full_policy import FullPolicy, imitate
 from .full_rig import make_rig
-from .learn import training_device
+from .learn import training_device, write_setting
 
 
 def log(event, **items):
@@ -86,6 +86,8 @@ def clone(args):
 
 
 def test(args):
+    if args.teacher and args.action == "walking":
+        raise ValueError("The bootstrap teacher supports standing only")
     if args.teacher:
         from .bootstrap import Demonstrator
 
@@ -105,17 +107,13 @@ def test(args):
         else:
             env = FreeStanding(device, body, args.lanes, obj["layout"], place, compile_control=args.compile_control)
             model = load_policy(obj, place)
-        results = evaluate(
-            env,
-            model,
-            validation_starts(args.lanes, args.seed),
-            args.ticks,
-            args.noise,
-            args.seed,
-            args.pushes,
-            cold_teacher=args.cold_teacher,
-        )
-        log("teacher" if args.teacher else "student", **results)
+        actions = [args.action] if args.action else obj.get("controls", {}).get("actions", ["standing"])
+        for action in actions:
+            if not args.teacher:
+                env.set_actions([action])
+            results = evaluate(env, model, validation_starts(args.lanes, args.seed), args.ticks,
+                               args.noise, args.seed, args.pushes, cold_teacher=args.cold_teacher)
+            log("teacher" if args.teacher else "student", action=action, **results)
     finally:
         device.wait_idle()
 
@@ -191,6 +189,12 @@ def _train(args, stop):
         if args.resume:
             effective.update(obj.get("controls", {}))
 
+        effective.setdefault("actions", obj.get("controls", {}).get("actions", ["standing"]))
+        defaults = dict(settings, actions=effective["actions"])
+        if args.action:
+            defaults["actions"] = full_actions(args.action)
+            write_setting(args.run / "full-actions.json", defaults["actions"])
+
         def weights():
             return {
                 "format": obj["format"],
@@ -207,8 +211,18 @@ def _train(args, stop):
             nonlocal best_score
             incumbent = read_student(best) if rescore else None
             actor = load_policy(incumbent, place) if rescore else model
-            metrics = evaluate(validator, actor, starts, effective["eval_ticks"], effective["noise"],
-                               eval_seed, args.pushes)
+            results = {}
+            for action in effective["actions"]:
+                validator.set_actions([action])
+                results[action] = evaluate(validator, actor, starts, effective["eval_ticks"], effective["noise"],
+                                           eval_seed, args.pushes)
+            metrics = dict(next(iter(results.values())))
+            if len(results) > 1:
+                # Give each task equal weight even if training has an odd number of lanes.
+                metrics = {key: sum(row[key] for row in results.values()) / len(results)
+                           for key in ("mean_seconds", "mean_reward", "survivor_energy_j", "arm_active_w")}
+                metrics["survivors"] = sum(row["survivors"] for row in results.values())
+            metrics["by_action"] = results
             # Survival first. Reward includes balance, height and slip. Never rank
             # early falls as efficient. Compare energy over complete episodes.
             score = (
@@ -216,6 +230,15 @@ def _train(args, stop):
                 round(metrics["mean_seconds"], 3),
                 metrics["mean_reward"] - effective["energy"] * metrics["survivor_energy_j"] / 1000.0,
             )
+            if "walking" in results:
+                walk = results["walking"]
+                completions = walk["walk_completions"]
+                tracking = walk["walk_tracking_fraction"]
+                if "standing" in results:
+                    stand = results["standing"]
+                    completions += stand["survivors"]
+                    tracking += stand["mean_seconds"] / (effective["eval_ticks"] / 60)
+                score = (completions, round(tracking, 3), *score)
             promoted = best_score is None or score > best_score
             if rescore or promoted:
                 best_score = score
@@ -224,7 +247,7 @@ def _train(args, stop):
                 save(champion, best)
             record("assessment", promoted=promoted and not rescore, rescore=rescore, **metrics)
 
-        record("start", settings=settings, resume=args.resume)
+        record("start", settings=dict(defaults, actions=live_settings(args.run, defaults)["actions"]), resume=args.resume)
 
         def snapshot():
             save(
@@ -241,14 +264,15 @@ def _train(args, stop):
         requested = args.run / ".pause-requested"
         paused.unlink(missing_ok=True)
         if not args.resume:
-            effective.update(live_settings(args.run, settings))
+            effective.update(live_settings(args.run, defaults))
             assess()
             snapshot()
+        assignment = (("standing",), 0)
         target = step + args.updates
         while step < target:
             # Apply settings between on-policy blocks. Re-evaluate the incumbent before
             # comparing a candidate collected under a different assessment protocol.
-            selected = live_settings(args.run, settings)
+            selected = live_settings(args.run, defaults)
             if selected != effective:
                 effective.update(selected)
                 assess(rescore=True)
@@ -263,6 +287,14 @@ def _train(args, stop):
                 time.sleep(.2)
                 continue
             paused.unlink(missing_ok=True)
+            actions = effective["actions"]
+            offset = step % len(actions) if args.lanes < len(actions) else 0
+            task_assignment = (tuple(actions), offset)
+            if task_assignment != assignment:
+                env.set_actions(actions, offset)
+                env.reset(validation_starts(args.lanes, args.seed + step + 1000))
+                run.arms.remaining.zero_()
+                assignment = task_assignment
             run.noise, run.energy_weight = effective["noise"], effective["energy"]
             metrics = run.update(model, optimizer, args.steps, args.epochs, args.minibatch)
             step += 1
@@ -299,6 +331,11 @@ def add_commands(root):
         p.add_argument(
             "--seed", type=int, default={"bootstrap": 321, "full": 713, "evaluate": 9932, "preview": 9932}[name]
         )
+        if name == "full":
+            p.add_argument("--action", choices=FULL_ACTIONS, action="append",
+                           help="Training objective; repeat for mixed standing and walking")
+        elif name in ("preview", "evaluate"):
+            p.add_argument("--action", choices=FULL_ACTIONS, help="Override the saved objective")
         if name == "preview":
             p.add_argument("--noise", type=float, default=None, help="override saved muscle noise percentage")
             continue

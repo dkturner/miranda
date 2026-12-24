@@ -12,6 +12,22 @@ In the training preview, drag with the middle mouse button to orbit Miranda, scr
 
 Open the training window with `python -m training full --ui`. It attaches to the trainer for the chosen `--run` directory, or resumes its saved learner and starts a worker if idle. Closing an attached window leaves its trainer running. Closing a window that started the worker saves it at an update boundary.
 
+Select **Walking** in the full-control HUD to train Miranda to follow a pelvis target travelling forward at 1.2 m/s. The target starts at each lane’s initial horizontal pelvis position and advances toward her toes. Walking uses the usual upright pelvis height, fall checks and muscle energy cost. The walk command and requested velocity go to the existing policy inputs. Enable both **Standing** and **Walking** for mixed training. The preview cycles through the selected tasks. Selection changes take effect between PPO updates, including a fresh champion assessment for each selected task.
+
+To start a separate walking run from an existing policy:
+
+```sh
+python -m training full training/runs/relaxed-ppo/best.pt --action walking --ui --run training/runs/walking --energy 0.5
+```
+
+Repeat `--action standing --action walking` for a mixed run. Preview and evaluate read the saved objectives. Use `--action walking` to isolate a walk. Walking assessments report pelvis tracking error, time-averaged tracking credit (lost after a fall), and how many lanes finished upright within 20% of the commanded distance from the target.
+
+Use **Relax preview arms** above the pause button to release both shoulders and elbows during a live preview or replay. The switch starts off. Turning it on silences the arm muscles, including their actuation noise, and lets existing tension decay. Turning it off restores policy control in the same episode. Replay shows the change after its buffered frames play. The switch applies only to the preview.
+
+Full-control PPO occasionally samples a shared ceiling on the common drive of both shoulders and elbows. Each idle training lane starts a trial after four simulated seconds on average and holds the ceiling for 0.75 s, or until the episode ends. The ceiling is sampled around the actor’s average arm drive minus 0.30, with a standard deviation of 0.18. PPO credits the sampled decision with subsequent rewards. The history records the number of starts and the fraction of lane ticks spent in these trials. Champion assessments and ordinary previews use the actor directly.
+
+To fit a lower resting arm drive directly, run `python -m training.relax_arms training/runs/full-v1/best.pt --output training/runs/relaxed-arms/student.pt`. The default `--retain 0.10` targets 10% of the original common and differential drives on standing samples. Gradient descent adjusts the twelve shoulder and elbow output biases. The command evaluates both policies on matched fresh starts and saves the candidate for `python -m training preview training/runs/relaxed-arms/student.pt` or as the starting checkpoint of a new PPO run.
+
 The HUD charts the shortfall from one reward point per simulated second. The energy, muscle noise and test duration controls take effect between PPO updates. A settings change re-evaluates the retained best policy before the next promotion. Pause takes effect after the current update. Replay uses the best policy with a half-second interpolated buffer and continues past falls and the test duration. The plain `full` command still runs headless.
 
 Run these commands from the repository root in the 3.14 environment. Bootstrap distils the saved layout-8 champion into a standalone actor with 269 inputs and 67 absolute commands at 60 Hz. The teacher is used only for cloning and explicit teacher comparisons.

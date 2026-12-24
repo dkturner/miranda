@@ -34,7 +34,8 @@ class Readout:
     show_learner = False
 
     def action_boxes(self):
-        for i, key in enumerate(("standing",) if self.impedance else TARGETS):
+        choices = self.available_actions if self.full_control else (("standing",) if self.impedance else TARGETS)
+        for i, key in enumerate(choices):
             x, y = 24 + 154*(i % 2), 33 + 30*(i // 2)
             yield key, (x, y, x+149, y+28)
 
@@ -109,10 +110,11 @@ class Readout:
     def paint(self, width, height):
         (gen, seconds, elapsed, reason, mode, latest, losses, weights, selected, work_j,
          noise_history, selected_noise, mean_stand, hold_j, holding_since, score, duration, slider_seconds,
-         duration_history, task, actions, head_z, tasks) = self.version
+         duration_history, task, actions, head_z, tasks, *_) = self.version
         image = Image.new("RGBA", (width, height))
         pen = ImageDraw.Draw(image)
-        title = f"{TARGETS[task].label} replay   {elapsed:.1f} s" if mode == "replay" else f"{TARGETS[task].label}   {elapsed:.1f} / {duration} s"
+        label = "Walking" if task == "walking" else TARGETS[task].label
+        title = f"{label} replay   {elapsed:.1f} s" if mode == "replay" else f"{label}   {elapsed:.1f} / {duration} s"
         if self.zero_action:
             title = f"Zero modulation   {elapsed:.1f} s"
         if self.full_control:
@@ -208,7 +210,7 @@ class Readout:
             pen.rounded_rectangle((x+4, y+5, x+22, y+23), 3, fill=fill, outline="#739497")
             if checked:
                 pen.line((x+8,y+14,x+12,y+18,x+19,y+10), fill="#152326", width=2)
-            pen.text((x+31, y+14), TARGETS[key].label, anchor="lm", font=font(15), fill="#edf2ec")
+            pen.text((x+31, y+14), ("Walking" if key == "walking" else TARGETS[key].label), anchor="lm", font=font(15), fill="#edf2ec")
         return canvas.tobytes()
 
 
@@ -249,11 +251,11 @@ class PreviewCamera:
         self.graph.camera(view)
 
 
-def posture_scene(device, subpass):
+def posture_scene(device, subpass, floor_length=5):
     scene = pyscene.Scene()
     avatar = scene.load_blender(ASSET)
     mat = scene.add_material("pbr").set_param("baseColorFactor", (.20,.25,.27,1))
-    floor = scene.add_apply().set(mat).set(scene.add_transform().scale(5,5,.05).translate(0,0,-.025))
+    floor = scene.add_apply().set(mat).set(scene.add_transform().scale(5,floor_length,.05).translate(0,0,-.025))
     floor.then(scene.add_mesh(geom.PolygonMesh.cuboid()))
     lights = scene.add_parallel()
     lights.add(scene.add_light("Key", direction=(-.5,1,-.7), color=(1,.92,.84), intensity=3.1))

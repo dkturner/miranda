@@ -2,12 +2,14 @@
 
 import io
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 from torch import nn
 
 from training.full_ppo import (
+    ArmExploration,
     DT,
     GAMMA,
     KL_LIMIT,
@@ -36,6 +38,7 @@ class Lanes:
     batch, place = 3, torch.device("cpu")
 
     def __init__(self):
+        self.stance = SimpleNamespace(arm_joints=torch.tensor([False] * 17 + [True] * 6))
         self.obs = torch.zeros(self.batch, 2)
         self.t = 0
         self.resets = []
@@ -89,8 +92,11 @@ class PPOTests(unittest.TestCase):
 
     def test_collection(self):
         env, actor = Lanes(), TinyModel()
-        data, metrics = Rollout(env, 123, noise=0.5, energy_weight=50)._collect(actor, 4)
-        obs, raw, mean, lp, _, returns, adv = data
+        rollout = Rollout(env, 123, noise=0.5, energy_weight=50)
+        rollout.arms.start_probability = 0.
+        data, metrics = rollout._collect(actor, 4)
+        obs, raw, mean, lp, _, returns, adv, starts, _ = data
+        self.assertFalse(starts.any())
         self.assertEqual(env.resets, [[0], [1]])
         self.assertEqual((metrics["falls"], metrics["invalid"]), (1, 1))
         self.assertEqual(metrics["effort_clip_fraction"], 1.0)
@@ -105,9 +111,55 @@ class PPOTests(unittest.TestCase):
         torch.testing.assert_close(raw, torch.cat(env.actions))
         torch.testing.assert_close(lp, log_prob(raw, mean, actor.log_std))
 
+    def test_shared_release_and_ppo_credit(self):
+        arms = ArmExploration(Lanes())
+        raw = torch.full((3, 67), .5)
+        mean = raw.clone().requires_grad_()
+        attempt = torch.tensor([True, True, False])
+        jitter = torch.tensor([-2., 0., 1.])
+        for tick in range(arms.duration + 1):
+            cmd, start, draw, active = arms.apply(raw, mean.detach(), attempt if tick == 0 else torch.zeros_like(attempt), jitter)
+            torch.testing.assert_close(cmd[:, :61], raw[:, :61])
+            if tick < arms.duration:
+                self.assertEqual(active.tolist(), [True, True, False])
+                torch.testing.assert_close(cmd[:, 61:], torch.tensor([0., .2, .5])[:, None].expand(-1, 6))
+            else:
+                torch.testing.assert_close(cmd, raw)
+            if tick == 0:
+                self.assertTrue(torch.equal(start, attempt))
+                ls = torch.zeros(67)
+                density = arms.log_prob(raw, mean, ls, start, draw)
+                dist = torch.distributions.Normal(arms.center(mean), arms.spread)
+                torch.testing.assert_close(density, log_prob(raw, mean, ls) + start * dist.log_prob(draw))
+                density[0].backward()
+                self.assertTrue((mean.grad[0, 61:] < 0).all())
+                self.assertTrue((mean.grad[0, :61] == 0).all())
+                shifted = mean.detach() + .1
+                extra = torch.distributions.kl_divergence(dist, torch.distributions.Normal(arms.center(shifted), arms.spread))
+                torch.testing.assert_close(arms.kl(mean, ls, shifted, ls, start),
+                                           kl_divergence(mean, ls, shifted, ls) + (start * extra).mean())
+            else:
+                self.assertFalse(start.any())
+
+    def test_release_reset_and_cross_update_hold(self):
+        roll = Rollout(Lanes(), 418, 0., .5)
+        roll.arms.start_probability = 1.
+        actor = TinyModel()
+        data, metrics = roll._collect(actor, 2)
+        self.assertEqual(data[-2].reshape(2, 3).tolist(), [[True]*3, [True, False, False]])
+        self.assertEqual(metrics["arm_release_starts"], 4)
+        data, _ = roll._collect(actor, 1)
+        self.assertEqual(data[-2].tolist(), [False, True, False])
+        # Checkpoints from before arm exploration have no separate random stream.
+        legacy = roll.state_dict()
+        del legacy["arm_exploration"]
+        roll.load_state_dict(legacy)
+        self.assertTrue((roll.arms.remaining == 0).all())
+
     def test_update_and_resume_on_fresh_world(self):
         actor = TinyModel()
         rollout = Rollout(Lanes(), 246, noise=0.1, energy_weight=0.05)
+        rollout.arms.start_probability = 1.
         old = actor.actor.weight.detach().clone()
         opt = torch.optim.Adam(actor.parameters(), lr=0.05)  # force KL backtracking
         report = rollout.update(actor, opt, steps=8, minibatch=24)
@@ -122,7 +174,9 @@ class PPOTests(unittest.TestCase):
         f.seek(0)
         resumed = Rollout(Lanes(), 912, noise=0.1, energy_weight=0.05)
         resumed.load_state_dict(torch.load(f, weights_only=True))
+        resumed.arms.start_probability = 1.
         rollout.env = Lanes()
+        rollout.arms.remaining.zero_()
         a, _ = rollout._collect(actor, steps=5)
         b, _ = resumed._collect(actor, steps=5)
         for left, right in zip(a, b):

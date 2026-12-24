@@ -7,7 +7,9 @@ import numpy as np
 import torch
 from training.body import Body
 
-from training.full_env import FreeStanding
+from training.full_env import FreeStanding, WALK_SPEED
+from training.body import DT
+from training.full_eval import evaluate
 
 
 def synthetic_body():
@@ -27,6 +29,11 @@ def synthetic_body():
         for name, (x, y, z) in limb.items():
             bind[name + suffix] = np.array([sign * x, y, z])
     return Body(bind, braced=False)
+
+
+class ZeroActor(torch.nn.Module):
+    def forward(self, observations):
+        return observations.new_zeros(len(observations), 67), observations[:, 0]
 
 
 class TestFreeStanding(unittest.TestCase):
@@ -89,6 +96,42 @@ class TestFreeStanding(unittest.TestCase):
         self.assertEqual(env.lane_ticks.tolist(), [1, 0])
         self.assertEqual(env.world.step.call_count, 3)  # No hidden warm-up on reset.
 
+    def test_walking_tracks_pelvis_per_lane_and_signals_the_actor(self):
+        env = self.env
+        env.set_actions(["standing", "walking"])
+        env.reset()
+        self.assertEqual(env.observe().shape, (2, 269))
+        torch.testing.assert_close(env.goal[:, :2], torch.eye(2))
+        torch.testing.assert_close(env.goal[:, 5], torch.tensor([0., -WALK_SPEED]))
+        env.lane_ticks[:] = 60
+        torch.testing.assert_close(env.walk_target() - env.walk_origin, env.walk_velocity.expand(2, -1))
+        error = env.stance.features(env)[1]
+        torch.testing.assert_close(error[0], (env.previous_com[0, :2] - env.stance.station))
+        torch.testing.assert_close(error[1], torch.tensor([0., WALK_SPEED]))
+        idle, _ = env.task_reward(env.poses[:, 0, :3])
+        env.poses[1, 0, :2] = env.walk_target()[1]
+        env.velocity[1, :2] = env.walk_velocity
+        moving, fall = env.task_reward(env.poses[:, 0, :3])
+        self.assertFalse(fall.any())
+        self.assertGreater(float(moving[1] - idle[1]), .4*DT)
+        torch.testing.assert_close(idle[0], moving[0])
+        self.assertEqual(float(env.stance.last_measures["error"][1]), 0.)
+        env.reset(instances=[0])
+        self.assertEqual(env.lane_ticks.tolist(), [0, 60])
+        torch.testing.assert_close(env.walk_target()[1], env.walk_velocity + env.walk_origin[1])
+        env.reset(instances=[1])
+        torch.testing.assert_close(env.walk_target(), env.walk_origin)
+        self.assertEqual(env.goal[1, 1].item(), 1.)
+
+    def test_stationary_survivor_does_not_complete_a_walk(self):
+        env = self.env
+        env.set_actions(["walking"])
+        out = evaluate(env, ZeroActor(), np.zeros((2, 2)), 4, 0., 3)
+        self.assertEqual(out["survivors"], 2)
+        self.assertEqual(out["walk_completions"], 0)
+        self.assertAlmostEqual(out["walk_tracking_fraction"], 0., places=6)
+        self.assertGreater(out["pelvis_tracking_error_m"], 0)
+
     def test_direct_commands_and_sensor_only_feedback(self):
         env = self.env
         raw = self.zeros.clone()
@@ -105,6 +148,35 @@ class TestFreeStanding(unittest.TestCase):
         env.previous_com[:, :2] += 1.0
         torch.testing.assert_close(env.feedback_excitation(u), u)
         torch.testing.assert_close(env.stance.velocity, torch.full((2, 2), 0.18))
+
+    def test_arm_release_with_noise_and_restoration(self):
+        env = self.env
+        raw = self.zeros.clone()
+        raw[:, :21], raw[:, 21:44], raw[:, 44:] = 0.05, 0.15, 0.4
+        arms = [i for i, h in enumerate(env.body.hinges)
+                if h.name.split(".")[0] in ("shoulder01", "upperarm01", "lowerarm01")]
+        self.assertEqual(len(arms), 6)
+        muscles = [2*i + side for i in arms for side in (0, 1)]
+        others = [i for i in range(46) if i not in muscles]
+
+        def act(relax):
+            rng = torch.Generator().manual_seed(302)
+            return env.act(raw, 30., rng, relax_arms=relax)
+
+        with patch.object(env, "step", side_effect=lambda excitation: excitation):
+            normal = act(False)
+            released = act(True)
+            self.assertTrue((released[:, muscles] == 0).all())
+            torch.testing.assert_close(released[:, others], normal[:, others])
+            torch.testing.assert_close(env.stance.q_ref[:, arms], env.joint[:, arms, 0])
+            self.assertTrue((env.stance.d[:, arms] == 0).all())
+            self.assertTrue((env.stance.c[:, arms] == 0).all())
+            torch.testing.assert_close(act(False), normal)
+            self.assertTrue(normal[:, muscles].any())
+
+        env.activation.fill_(0.4)
+        act(True)
+        self.assertTrue(((env.activation[:, muscles] > 0) & (env.activation[:, muscles] < 0.4)).all())
 
     def test_release_and_co_contraction(self):
         env = self.env

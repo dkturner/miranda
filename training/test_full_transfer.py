@@ -36,6 +36,27 @@ class TransferTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_student(path)
 
+    def test_direct_arm_fit_changes_only_arm_biases(self):
+        from training.relax_arms import fit_arm_biases
+
+        torch.manual_seed(23)
+        actor = FullPolicy()
+        obs = torch.randn(64, 269)
+        arms = torch.zeros(23, dtype=torch.bool)
+        arms[[10, 11, 12, 20, 21, 22]] = True
+        channels = torch.cat((torch.zeros(21, dtype=torch.bool), arms, arms))
+        with torch.no_grad():
+            actor.linear.bias[channels] += 4.
+            mean, value = actor(obs)
+        fit_arm_biases(actor, obs, arms, .1)
+        fitted, critic = actor(obs)
+        torch.testing.assert_close(fitted[:, ~channels], mean[:, ~channels], rtol=0, atol=0)
+        torch.testing.assert_close(critic, value, rtol=0, atol=0)
+        torch.testing.assert_close(fitted[:, channels].mean(0), .1 * mean[:, channels].mean(0), atol=.0002, rtol=0)
+        # Perturbations can still recruit the fitted muscles.
+        torch.testing.assert_close(fitted[1:, channels] - fitted[:1, channels],
+                                   mean[1:, channels] - mean[:1, channels])
+
     def test_example_checkpoint_has_no_controller(self):
         path = Path(__file__).resolve().parent / "benchmarks/full-v1/student.pt"
         obj = read_student(path)
