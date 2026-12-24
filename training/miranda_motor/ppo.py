@@ -30,8 +30,13 @@ def advantages(rewards, values, done, tail, gamma=0.997, lam=0.975):
 @torch.no_grad()
 def collect(agent, env, course, rng, steps, energy):
     buf = []
+    current = []
     ids = np.arange(env.n)
     for _ in range(steps):
+        skill, difficulty = course.current
+        commands = (env.command_skill if hasattr(env, "command_skill") else
+                    torch.where(env.extension.active, 5, env.task.skill))
+        current.append((commands == skill) & (env.task.difficulty == difficulty))
         obs = env.observe()
         dist = agent.actor.distribution(obs)
         raw = dist.sample()
@@ -65,11 +70,8 @@ def collect(agent, env, course, rng, steps, energy):
     adv = advantages(rew, val, done, agent.value(env.observe()))
     returns = val + adv
     adv = (adv - adv.mean()) / (adv.std(unbiased=False) + 1e-6)
-    skill = course.current[0]
-    current = obs[:, :, skill] if skill < 5 else obs[:, :, -8]
-    current = current * (obs[:, :, 5] == course.current[1])
     stats = dict(
-        current_fraction=float(current.mean()),
+        current_fraction=float(torch.stack(current).float().mean()),
         reward_per_s=float(rew.mean() / DT),
         episodes=int(done.sum()),
         falls=int(fail.sum()),

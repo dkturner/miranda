@@ -1,12 +1,26 @@
-# Miranda motor pretraining
+# Miranda marker-tracking motor policy
 
-Train a single command-conditioned motor policy for Miranda. The first five skills share body feedback. A sixth task demonstrates how to add a capability without changing the original responses.
+The default PPO actor tracks twelve moving landmarks on Miranda's physical rig at 60 Hz. Both feet, knees, hands, elbows and shoulders have individual targets. The pelvis and nose each have one. The nose uses a point on the head rigid body between the two facial bind landmarks.
 
-**Start with `initial.pt`.** It contains the fitted movement examples and a trainable initial balance response. It has received no PPO updates. The trainer writes `base.pt` only after a single policy passes the entire physical test suite twice. The supplied files contain no such trained base. Keep any older Miranda code and runs in separate directories.
+Each of the 358 inputs is live feedback. Nine describe gravity and pelvis velocity, 62 describe joint angles and speeds, 155 describe muscle reference angles, activations and normalized opposing pulls, 96 describe contact forces on 32 bodies, and 36 give each target's XYZ displacement from its corresponding body marker in the pelvis frame. The actor maps these through 2048 SiLU, 2048 SwiGLU, 2048 SiLU and 1024 SiLU layers to 93 muscle commands. A separate value network trains alongside it.
+
+The trainer generates rig-limited reference clips for standing, crouching and returning to stand, walking, running, ascending three stairs, reaching, grasping and looking around. Only marker positions from the clips enter the tracking objective. The reward scores the average and worst marker, charges muscle energy, and terminates falls. Grasping also requires actual pad contact and, at higher levels, lifting the object. Each difficulty mixes all eight skills. Promotion requires two validation sweeps with at least 75% success on every tested skill and level.
+
+## Supervised marker pretraining
+
+A fresh marker actor receives 4,096 supervised updates before its first PPO rollout. Each training example starts at a sampled pose in one of the eight predefined animations from 192 clips. Each skill has its three original clips plus 21 variants spanning difficulty, tempo, arm posture and gaze. The physical pose and all twelve target tracks are recomputed together. Joint and pelvis velocities come from adjacent frames. The labels are the twelve XYZ marker positions in each of the next six frames (100 ms). Validation uses separate 16-frame segments of the same clips.
+
+At each tick the actor sees its simulated body state and the next requested marker displacements. The supervised loss adds mean squared 3D marker distance (m²) to a weighted mean muscle power (kW). Power integrates both antagonist holding costs and absolute joint work over each 100 ms window. Use `--pretrain-energy WEIGHT` to set the coefficient (default 0.0004 m²/kW). Zero gives marker-only training. The training journal records tracking RMS and power separately. PPO uses its own `--energy` coefficient. PyTorch differentiates it through the actor's muscle commands, the antagonistic force law and the articulated motion. The short rollout uses measured segment masses and inertias, free pelvis motion, gravity, and an approximation to stance contacts. The full Hotfish solver takes over for PPO, including falls, object contact and energy cost. Marker RMS in the chart is measured in metres.
+
+Use `--pretrain-steps N` on a fresh `train` run to change the budget, or `--blank` to enter PPO immediately. The trainer selects the snapshot with the lowest held-out supervised loss, saves it in `pretrained.pt`, and uses it to initialise PPO. Stop and resume work in either phase. Loading a trained actor via `--from` goes straight to PPO unless a pretraining budget is supplied. To resume an earlier PPO-only experiment, pass its original run directory.
+
+At the handoff, the trainer tests seven muscle-command gains on matched Hotfish resets covering all eight skills. It selects the gain with the highest mean integrated physical reward over trials capped at two seconds. The raw supervised actor stays in `pretrained.pt`; the scaled final layer and PPO state are saved in `latest.pt`.
+
+PPO begins with 0.30 s, 0.70 s and 1.50 s trials at the easiest level. Each stage requires two successful validation sweeps over all eight actions before the duration increases. It then trains on full clips at three difficulty levels, rehearsing earlier levels and testing their retention. Grasp completion is tested at its authored deadline. Standalone evaluation and preview use full clips. Earlier runs resume their original curriculum.
 
 ## Launch from the Miranda checkout
 
-Run `python -m training` from the repository root. The dashboard resumes `training/runs/foundation/latest.pt` or starts a fresh foundation run from `training/initial.pt`. Reopening the dashboard attaches to an existing trainer for that directory. The background worker runs until the curriculum completes and continues after the preview closes. Its PID is printed on startup and its output goes to `trainer.log` in the run directory. Use **Stop training** below the loss chart to finish the current update, save it and exit the worker. **Start training** resumes the same run. Both controls work while playback is paused. A worker launched before these controls were installed stops at its last saved update.
+Run `python -m training` from the repository root. The dashboard resumes `training/runs/markers-deep/latest.pt` or starts marker pretraining in `training/runs/markers-deep`. Reopening the dashboard attaches to an existing trainer for that directory. The background worker runs until the curriculum completes and continues after the preview closes. Its PID is printed on startup and its output goes to `trainer.log` in the run directory. Use **Stop training** below the loss chart to finish the current update, save it and exit the worker. **Start training** resumes the same run. Both controls work while playback is paused. A worker launched before these controls were installed stops at its last saved update.
 
 The preview shows the current curriculum skill and level and checks for a newer actor every 30 seconds, including while paused. The chart tracks the last 120 updates and refreshes about once a second. New workers report the mean PPO loss used for backpropagation. Existing logs with only critic mean squared error are charted under that label. Use `python -m training --run PATH` for another run, or `python -m training watch --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
 
@@ -17,21 +31,20 @@ Use the Python environment in which Hotfish and CUDA-enabled PyTorch already wor
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -q
-python -m tests.probe initial.pt --backend cuda
-python -m miranda_motor train --run runs/foundation --from initial.pt --backend cuda \
+python -m miranda_motor train --run runs/markers-deep --backend cuda \
   --lanes 64 --steps 128 --updates 1000 --eval-every 25 --eval-lanes 8
 ```
 
-The probe runs one physical trial per skill at the easiest level and prints results even if some skills fail. The initial motion examples are only a starting point. Training does not require Blender or any legacy project imports. The body data come from the supplied Miranda dimensions, inertias and joint limits combined with the 162 bind landmarks extracted from `miranda.blend`.
+Training does not require Blender or any legacy project imports. The body data come from the supplied Miranda dimensions, inertias and joint limits combined with the 162 bind landmarks extracted from `miranda.blend`.
 
 `--backend cuda` requires shared CUDA buffers on the chosen Vulkan device. The default `auto` falls back to PyTorch on CPU and host copies. Hotfish still requires Vulkan. On an unfamiliar machine start with two lanes and short batches. Check the printed device and samples per second before a long run. I used 64 lanes as a starting configuration for the 4090. Throughput on that GPU remains unmeasured.
 
 Resume after interruption or after the requested update budget.
 
 ```bash
-python -m miranda_motor train --run runs/foundation --resume --backend cuda --updates 1000
-python -m miranda_motor evaluate runs/foundation/latest.pt --skill stand --level 1 --lanes 32 --seed 96021
-python -m miranda_motor preview runs/foundation/latest.pt --asset /path/to/miranda.blend --skill stand --level 0
+python -m miranda_motor train --run runs/markers-deep --resume --backend cuda --updates 1000
+python -m miranda_motor evaluate runs/markers-deep/latest.pt --skill stand --level 1 --lanes 32 --seed 96021
+python -m miranda_motor preview runs/markers-deep/latest.pt --asset /path/to/miranda.blend --skill stand --level 0
 ```
 
 Resume restores training settings, optimiser, actor, critic, random sampling state and curriculum. It starts fresh episodes. An interrupted simulator trajectory cannot be reproduced exactly. A new run refuses to overwrite a populated directory. Use `--from` for a fresh optimiser and course.
@@ -44,7 +57,7 @@ From the repository root in the training environment, run the two previews with 
 
 ```sh
 python -m training --myodyssey --skill walk --terrain steps --level 0 --seed 713
-python -m training preview training/runs/foundation/latest.pt --skill walk --terrain steps --level 0 --seed 713
+python -m training preview training/runs/markers-deep/latest.pt --skill walk --terrain steps --level 0 --seed 713
 ```
 
 The comparison accepts `stand` (default), `crouch`, `walk` and `run`. Both previews default to a flat floor. The optional steps are 3.5–7 cm high and perturb the same reference gait. The terminal prints elapsed simulated time, forward displacement and the task verdict at each reset.
@@ -60,7 +73,11 @@ python -m pip install --no-deps -r training/myodyssey_adapter/requirements.txt
 
 The preview uses `training/runs/myodyssey/myodyssey_policy.pt` if present. Otherwise it downloads the pinned terrain-capable release into the Hugging Face cache. For an offline checkpoint at another location, use `python -m training preview --myodyssey /path/to/myodyssey_policy.pt`. [Official weights](https://huggingface.co/BioDynamicsLab-NJIT/myodyssey-fullbody)
 
-## What learns
+## Legacy command-conditioned checkpoints
+
+The following sections describe the earlier command-conditioned actor and its bootstrap and transfer experiments. Loading a checkpoint from that architecture selects the corresponding trainer and simulator.
+
+### Earlier architecture
 
 There are 31 actuated hinges with 62 opposing virtual muscles. These are joint-space contractile pairs with approximate length and velocity curves. They do not model individual anatomical tendons, wrapping, biarticular moment arms or independently articulated fingers. Each hand has a wrist, a thumb pad and a coupled four-finger pad. Separate neck and skull boxes articulate at the neck base (pitch) and skull base (yaw). The initial manipulation task uses the left hand.
 
@@ -99,7 +116,7 @@ Each row runs at levels 0, 0.5 and 1 in order. The table lists physical goals. E
 
 The 90 g block is dynamic. Net pad loads and oriented-box separation approximate contact. See `Hotfish-Physics-Devnote.md` for exact pair reporting. A stable pinch on the pedestal is sufficient only for level zero. The isolated hand test uses a kinematic forearm to separate grip mechanics from whole-body learning.
 
-The course advances after two consecutive evaluation sweeps with at least 75% success on the current level, 62.5% on the hardest level of each preceding skill and no invalid physics states. A quarter of the training lanes normally rehearse prior skills, increasing to 45% after a regression. Fixed lane allocation prevents long successful trials from exhausting the practice budget for shorter attempts.
+The course advances after two consecutive evaluation sweeps with at least 75% success on the current level, 62.5% on every previously passed skill and difficulty and no invalid physics states. A quarter of the training lanes normally rehearse passed commands, including easier levels of the current skill. After a regression the share increases to 45%, with extra practice for the failing commands. When enough lanes are available each passed command has dedicated lanes. Smaller runs sample passed commands at episode resets.
 
 At the final stage roughly 60% of lanes sample earlier commands. The last two sweeps must each reach 75% **on every one of the 15 skill and difficulty combinations**. This is a candidate-selection threshold. For a stronger independent assessment, run larger fresh batches after selection.
 

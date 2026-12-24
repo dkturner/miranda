@@ -20,6 +20,7 @@ class Pairs:
         self.capacity = const(rig.caps)
         self.active = torch.zeros(*shape, 2, device=device)
         self.exc = torch.zeros_like(self.active)
+        self.pull = torch.zeros_like(self.active)
         self.reference = torch.zeros(*shape, device=device)
         self.last = torch.zeros(n, 3 * self.width, device=device)
         self.alpha = 1.0 - math.exp(-DT / INNER / 0.045)
@@ -62,37 +63,45 @@ class Pairs:
     def reset(self, ids, measured):
         self.active[ids] = 0.0
         self.exc[ids] = 0.0
+        self.pull[ids] = 0.0
         self.last[ids] = 0.0
         self.reference[ids] = measured
 
-    def set_target(self, raw, noise):
+    def targets(self, reference, raw, noise):
         # Independent policy channels. The pair mean controls the available
         # co-contraction. Zero common drive permits complete release.
         q, d, c = raw.chunk(3, dim=1)
         goal = (self.span * q).clamp(self.lo + 0.015, self.hi - 0.015)
-        delta = (goal - self.reference) * self.filter
-        self.reference.add_(delta.clamp(-self.rate * DT, self.rate * DT))
+        delta = (goal - reference) * self.filter
+        reference = reference + delta.clamp(-self.rate * DT, self.rate * DT)
         common = (0.5 + 0.5 * c).clamp(0.0, 1.0)
         difference = d.tanh() * torch.minimum(common, 1.0 - common) * 2
-        self.exc = (common[..., None] + 0.5 * difference[..., None] * self.sign + noise).clamp(
+        exc = (common[..., None] + 0.5 * difference[..., None] * self.sign + noise).clamp(
             0.0, 1.0
         )
+        return reference, exc
+
+    def set_target(self, raw, noise):
+        self.reference, self.exc = self.targets(self.reference, raw, noise)
         self.last.copy_(raw)
 
-    def forces(self, joint):
-        q, qd = joint.unbind(-1)
-        self.active.lerp_(self.exc, self.alpha)
+    def contraction(self, reference, active, q, qd):
         # A positive error stretches the positive-torque muscle. When
         # activation vanishes there is no reference-directed force.
-        strain = (self.reference - q) / self.stretch
+        strain = (reference - q) / self.stretch
         length = torch.exp(-((q - self.neutral) / 3.0).square())
         factor = 1.0 + 0.55 * strain.tanh()[..., None] * self.sign
         shortening = 1.0 - 0.32 * self.vscale[..., None] * (qd / 10.0).tanh()[..., None] * self.sign
-        pull = self.active * length[..., None] * factor * shortening
+        pull = active * length[..., None] * factor * shortening
         # Passive tissue at extreme travel only. Strength is independent of activation.
         excursion = q - self.neutral
         passive = -0.18 * torch.relu(excursion.abs() - 1.45).square() * excursion.sign()
         cmd = (pull[..., 0] - pull[..., 1] + passive).clamp(-1.0, 1.0)
         # Maintenance cost charges both opposing pulls, including static holds.
         watts = 0.4 * pull.sum(-1) * self.capacity
+        return cmd, watts, pull
+
+    def forces(self, joint):
+        self.active.lerp_(self.exc, self.alpha)
+        cmd, watts, self.pull = self.contraction(self.reference, self.active, *joint.unbind(-1))
         return cmd, watts

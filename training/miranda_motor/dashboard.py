@@ -53,14 +53,12 @@ def find_trainer(run):
 
 
 def start_worker(run, mode, backend):
-    command = [sys.executable, "-m", "training", "train" if mode == "base" else "tune",
+    command = [sys.executable, "-m", "training", "train" if mode in ("base", "markers") else "tune",
                "--run", str(run), "--backend", backend, "--until-complete"]
     if mode == "full":
         command.append("--full")
     if (run / "latest.pt").is_file():
         command.append("--resume")
-    else:
-        command.extend(("--from", str(HERE / "initial.pt")))
     detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
               if os.name == "nt" else {"start_new_session": True})
     with (run / "trainer.log").open("ab") as log:
@@ -105,15 +103,16 @@ class TrainingService:
         self.status = "Stopped"
 
     def _read_course(self):
-        from .course import Course
+        from .course import course_for
         import torch
         latest = self.run / "latest.pt"
         if latest.is_file():
             stat = latest.stat()
             stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if stamp != self.checkpoint_stamp:
-                course = Course()
-                course.__dict__.update(torch.load(latest, map_location="cpu", weights_only=True)["course"])
+                state = torch.load(latest, map_location="cpu", weights_only=True)["course"]
+                course = course_for(state["mode"])
+                course.restore(state)
                 self.mode, self.complete = course.mode, course.complete
                 self.checkpoint_stamp = stamp
         else:
@@ -190,7 +189,7 @@ def watch(args):
     run = Path(args.run).resolve()
     run.mkdir(parents=True, exist_ok=True)
     checkpoint = run / "latest.pt"
-    seed_actor = checkpoint if checkpoint.exists() else HERE / "initial.pt"
+    seed_actor = checkpoint if checkpoint.exists() else None
     preview(seed_actor, args.asset, None if args.skill is None else NAMES.index(args.skill),
             args.level, args.seed, watch_run=run, backend=args.backend)
 
@@ -225,7 +224,8 @@ class LossHistory:
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
-                metric = "loss" if "loss" in row else "value_mse"
+                metric = "marker_rmse_m" if row.get("phase") == "marker_pretrain" else (
+                    "loss" if "loss" in row else "value_mse")
                 if metric not in row or not math.isfinite(row[metric]):
                     continue
                 if metric != self.metric:
@@ -236,6 +236,7 @@ class LossHistory:
                 self.points.append(dict(step=row["update"], value=row[metric]))
 
     def bindings(self, label):
-        name = "Critic loss (MSE)" if self.metric == "value_mse" else "PPO loss"
+        name = {"marker_rmse_m": "Pretraining marker RMS (m)",
+                "value_mse": "Critic loss (MSE)"}.get(self.metric, "PPO loss")
         value = f"{name}   {self.points[-1]['value']:.4g}" if self.points else "Waiting for training loss"
         return dict(snapshot=label, metric=value, history=list(self.points))

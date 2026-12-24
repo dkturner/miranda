@@ -12,9 +12,11 @@ import torch
 from hotfish import direct
 
 from . import ppo
-from .course import NAMES, Course
+from .course import NAMES, course_for
 from .policy import N_ACTIONS, N_OBS, SCHEMA, Agent
 from .world import Simulator
+from .marker_policy import MarkerAgent, SCHEMA as MARKER_SCHEMA, N_OBS as MARKER_OBS
+from .marker_world import MarkerSimulator
 
 
 def save(data, path):
@@ -26,31 +28,41 @@ def save(data, path):
 
 
 def portable(agent, kind, **metadata):
-    return dict(schema=SCHEMA, actor=agent.actor.state_dict(), kind=kind, **metadata)
+    return dict(schema=MARKER_SCHEMA if isinstance(agent, MarkerAgent) else SCHEMA, actor=agent.actor.state_dict(), kind=kind, **metadata)
 
 
 def load(path, agent):
     data = torch.load(path, weights_only=True, map_location="cpu")
-    if data.get("schema") == "miranda-motor-1":
+    return restore_actor(data, agent)
+
+
+def checkpoint_agent(path):
+    data = torch.load(path, weights_only=True, map_location="cpu")
+    agent = MarkerAgent() if data.get("schema") == MARKER_SCHEMA else Agent()
+    return agent, restore_actor(data, agent)
+
+
+def simulator_for(agent):
+    return MarkerSimulator if isinstance(agent, MarkerAgent) else Simulator
+
+
+def restore_actor(data, agent):
+    if not isinstance(agent, MarkerAgent) and data.get("schema") == "miranda-motor-1":
         from .migration import upgrade_v1
 
         upgrade_v1(data, agent)
-    if data.get("schema") != SCHEMA:
+    if data.get("schema") != (MARKER_SCHEMA if isinstance(agent, MarkerAgent) else SCHEMA):
         raise ValueError("Incompatible checkpoint. This trainer uses its own rig and action order.")
     agent.actor.load_state_dict(data["actor"])
     return data
 
 
 def initialise(path, seed):
-    from .clips import initialise as fit
-
     if Path(path).exists():
         raise FileExistsError(path)
     torch.manual_seed(seed)
-    agent = Agent()
-    errors = fit(agent.actor)
-    save(portable(agent, "initial", seed=seed, fit_rmse=errors), path)
-    print(json.dumps(dict(path=str(path), worst_clip_raw_rmse=errors)), flush=True)
+    save(portable(MarkerAgent(), "initial", seed=seed), path)
+    print(path, flush=True)
 
 
 @torch.no_grad()
@@ -82,9 +94,12 @@ def evaluate(actor, env, skill, d, seed, energy):
                 reward_per_s=totals / secs,
                 power_proxy=joules / secs,
                 arm_hold_proxy=arms / secs,
-                **env.task.metrics(),
-                **env.extension.metrics(),
             )
+            if isinstance(env, MarkerSimulator):
+                measures["marker_error_m"] = env.error_sum / env.task.age
+                measures["clip_fraction"] = env.task.age / env.task.horizon
+            else:
+                measures.update(env.task.metrics(), **env.extension.metrics())
             for k, v in measures.items():
                 result[k] = torch.where(stop, v, result.get(k, torch.zeros_like(v)))
             live &= ~stop
@@ -104,9 +119,8 @@ def evaluate(actor, env, skill, d, seed, energy):
 
 
 def inference(checkpoint, device, skill, level, seed):
-    env = Simulator(device, 1, seed=seed)
-    model = Agent()
-    load(checkpoint, model)
+    model, _ = checkpoint_agent(checkpoint)
+    env = simulator_for(model)(device, 1, seed=seed)
     actor = model.actor.to(env.place).eval()
     env.seed(seed)
     env.reset([0], [skill], [level])
@@ -146,27 +160,162 @@ def phase_only(actor):
 def validate(args):
     dev = direct.Device()
     try:
-        agent = Agent()
-        load(args.checkpoint, agent)
-        env = Simulator(dev, args.lanes, args.backend, args.seed, args.noise)
+        agent, _ = checkpoint_agent(args.checkpoint)
+        marker = isinstance(agent, MarkerAgent)
+        env = simulator_for(agent)(dev, args.lanes, args.backend, args.seed, args.noise)
         actor = agent.actor.to(env.place).eval()
         variants = [("policy", actor)]
         if args.compare:
-            other = Agent()
-            load(args.compare, other)
+            other, _ = checkpoint_agent(args.compare)
+            if type(agent) is not type(other):
+                raise ValueError("Comparison requires matching observation layouts")
             variants.append(("comparison", other.actor.to(env.place).eval()))
         if args.phase_only:
+            if marker:
+                raise ValueError("The marker policy has no phase branch")
             variants.append(("phase_only", phase_only(actor)))
         for skill in (
-            range(6)
+            range(len(NAMES) if marker else 6)
             if args.skill == "all"
-            else (range(5) if args.skill == "base" else [NAMES.index(args.skill)])
+            else (range(len(NAMES) if marker else 5) if args.skill == "base" else [NAMES.index(args.skill)])
         ):
             for label, policy in variants:
                 row = evaluate(policy, env, skill, args.level, args.seed, args.energy)
                 print(json.dumps(dict(variant=label, **row)), flush=True)
     finally:
         dev.wait_idle()
+
+
+def write_progress(run, row):
+    line = json.dumps(row, allow_nan=False)
+    with (run / "train.jsonl").open("a", encoding="utf-8") as out:
+        print(line, file=out)
+    print(line, flush=True)
+
+
+def save_training(agent, optimizer, course, update, args, rng, env, path, **phase):
+    state = portable(agent, "resume", critic=agent.critic.state_dict(),
+                     optimizer=optimizer.state_dict(), course=vars(course), update=update,
+                     settings=vars(args), rng=rng.bit_generator.state,
+                     torch_rng=torch.get_rng_state(), **phase)
+    if env.shared:
+        state["cuda_rng"] = torch.cuda.get_rng_state(env.place)
+    save(state, path)
+
+
+def pretrain(agent, env, args, run, course, rng, stop, saved):
+    from .pretrain import MarkerWindows, DEFAULT_ENERGY_WEIGHT
+    if saved:
+        # Warm-ups created by the marker-only trainer keep their original objective.
+        args.pretrain_energy = saved["settings"].get("pretrain_energy", 0.)
+    elif args.pretrain_energy is None:
+        args.pretrain_energy = DEFAULT_ENERGY_WEIGHT
+    weight = args.pretrain_energy
+    windows = MarkerWindows(env)
+    actor = agent.actor
+    optimizer = torch.optim.Adam(actor.feedback.parameters(), lr=2e-4)
+    first = saved.get("pretrain_update", 0)
+    if first:
+        optimizer.load_state_dict(saved["optimizer"])
+    batch_size = min(128, max(16, env.n))
+    holdout = windows.sample(128, args.seed, validation=True)
+    @torch.no_grad()
+    def validate_actor():
+        terms = windows.terms(actor, holdout)
+        return dict(validation_objective=float(terms.objective(weight)),
+                    validation_rmse_m=float(terms.marker_mse.sqrt()),
+                    validation_holding_j=float(terms.holding_j), validation_work_j=float(terms.work_j),
+                    validation_power_kw=float(terms.mean_power_kw))
+
+    best = run / "pretrained.pt"
+    baseline = validate_actor()
+    if not saved:
+        save_training(agent, optimizer, course, 0, args, rng, env, run / "latest.pt",
+                      phase="marker_pretrain", pretrain_update=0)
+    best_score = float("inf")
+    if saved and best.is_file():
+        metadata = torch.load(best, weights_only=True, mmap=True, map_location="cpu")
+        if "validation_objective" in metadata:
+            best_score = metadata["validation_objective"]
+        elif weight == 0. and "validation_rmse_m" in metadata:
+            best_score = metadata["validation_rmse_m"] ** 2
+        del metadata
+
+    def consider(step, metrics):
+        nonlocal best_score
+        if metrics["validation_objective"] < best_score:
+            best_score = metrics["validation_objective"]
+            save(portable(agent, "pretrained", pretrain_update=step, pretrain_energy=weight, **metrics), best)
+
+    consider(first, baseline)
+    print(f"{len(windows.poses)} reference clips. Marker pretraining {first}/{args.pretrain_steps}. "
+          f"Held-out marker RMS {baseline['validation_rmse_m']:.5f} m, "
+          f"muscle power {baseline['validation_power_kw']:.3f} kW, energy weight {weight:g} m²/kW.", flush=True)
+    for step in range(first + 1, args.pretrain_steps + 1):
+        batch = windows.sample(batch_size, args.seed + step)
+        terms = windows.terms(actor, batch)
+        loss = terms.objective(weight)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(actor.feedback.parameters(), 1., error_if_nonfinite=True)
+        optimizer.step()
+        stopping = stop.exists()
+        if step == 1 or step % 64 == 0 or step == args.pretrain_steps or stopping:
+            metrics = validate_actor()
+            consider(step, metrics)
+            save_training(agent, optimizer, course, 0, args, rng, env, run / "latest.pt",
+                          phase="marker_pretrain", pretrain_update=step, best_validation_objective=best_score)
+            write_progress(run, dict(phase="marker_pretrain", update=step,
+                                     pretrain_energy=weight, objective=float(loss.detach()),
+                                     marker_rmse_m=float(terms.marker_mse.detach().sqrt()),
+                                     power_kw=float(terms.mean_power_kw.detach()), **metrics,
+                                     **({"initial_validation_rmse_m": baseline["validation_rmse_m"],
+                                         "initial_validation_power_kw": baseline["validation_power_kw"]} if step == 1 else {})))
+        if stopping:
+            return False
+    best_data = load(best, agent)
+    print(f"Selected supervised update {best_data['pretrain_update']} with held-out marker RMS {best_data['validation_rmse_m']:.5f} m.", flush=True)
+    return True
+
+
+@torch.no_grad()
+def calibrate_handoff(agent, device, args):
+    """Choose a final-layer scale on matched, full-physics starts across all skills."""
+    gains = (1., .4, .2, .1, .05, .025, .01)
+    skills = np.tile(np.arange(len(NAMES)), 2)
+    lanes = len(skills)
+    seed = args.seed + 17071
+    env = MarkerSimulator(device, lanes * len(gains), args.backend, seed, noise=0.)
+    for group in range(len(gains)):
+        # Same poses, objects and initial velocities for every candidate.
+        env.seed(seed)
+        env.reset(np.arange(lanes) + group * lanes, skills, np.zeros(lanes))
+    scale = env.origin.new_tensor(gains).repeat_interleave(lanes)[:, None]
+    live = torch.ones(env.n, device=env.place, dtype=torch.bool)
+    score = torch.zeros_like(scale[:, 0])
+    seconds = torch.zeros_like(score)
+    # Each lane earns the same PPO reward until its verdict, up to two seconds.
+    for _ in range(round(2 / env.dt)):
+        rate, failed, done, ok = env.step(scale * agent.actor(env.observe()))
+        score += live * ppo.reward(env, rate, failed, ok, args.energy)
+        seconds += live * env.dt
+        ended = failed | done
+        live &= ~ended
+        if not live.any():
+            break
+        reset = ended.nonzero().flatten().cpu().numpy()
+        if len(reset):
+            env.reset(reset, np.zeros(len(reset), int), np.zeros(len(reset)))
+    returns = score.reshape(-1, lanes).mean(1).tolist()
+    durations = seconds.reshape(-1, lanes).mean(1).tolist()
+    chosen = int(np.argmax(returns))
+    gain = gains[chosen]
+    head = agent.actor.feedback[-1]
+    head.weight.mul_(gain)
+    head.bias.mul_(gain)
+    return dict(gain=gain, trials_per_gain=lanes,
+                candidates=[dict(gain=g, mean_return=r, seconds=t)
+                            for g, r, t in zip(gains, returns, durations)])
 
 
 def train(args):
@@ -185,16 +334,19 @@ def _train(args, run, stop):
         raise FileExistsError("Use a new --run directory or supply --resume")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    agent = Agent()
-    mode = "base" if args.cmd == "train" else "full" if args.full else "adapter"
-    course = Course(mode)
+    source_path = latest if args.resume else args.source
+    agent, data = checkpoint_agent(source_path) if source_path else (MarkerAgent(), {})
+    marker = isinstance(agent, MarkerAgent)
+    if marker and args.cmd != "train":
+        raise ValueError("Use train for marker policies. All skills share one actor.")
+    mode = ("markers" if marker else "base") if args.cmd == "train" else "full" if args.full else "adapter"
+    course = course_for(mode)
     first = 0
     if args.resume:
-        data = load(latest, agent)
         if mode != data["course"]["mode"]:
             raise ValueError("Resume with the original mode")
         agent.critic.load_state_dict(data["critic"])
-        course.__dict__.update(data["course"])
+        course.restore(data["course"])
         first = data["update"]
         for k in (
             "seed",
@@ -214,20 +366,15 @@ def _train(args, run, stop):
             print("Curriculum already complete.")
             return
     elif args.source:
-        source = load(args.source, agent)
+        source = data
         print(f"Loaded {source['kind']} actor", flush=True)
         if mode == "adapter" and source["kind"] not in ("base", "reach"):
             print(
                 "Warning: the adapter cannot fix failed base skills. Use a validated base.pt for transfer.",
                 flush=True,
             )
-    elif mode != "base":
+    elif mode not in ("base", "markers"):
         raise ValueError("Use tune --from CHECKPOINT or --resume")
-    elif not args.blank:
-        from .clips import initialise as fit
-
-        print(json.dumps(dict(worst_clip_raw_rmse=fit(agent.actor))), flush=True)
-
     if mode == "adapter":
         agent.actor.transfer()
         if args.resume:
@@ -237,18 +384,54 @@ def _train(args, run, stop):
             agent.actor.adapt_std.copy_(agent.actor.logstd)
     dev = direct.Device()
     try:
-        env = Simulator(dev, args.lanes, args.backend, args.seed + first, args.noise)
-        if (env.inputs, env.actions) != (N_OBS, N_ACTIONS):
+        env = simulator_for(agent)(dev, args.lanes, args.backend, args.seed + first, args.noise)
+        if (env.inputs, env.actions) != (MARKER_OBS if marker else N_OBS, N_ACTIONS):
             raise ValueError("Schema mismatch")
         agent.to(env.place)
-        opt = ppo.optimizer(agent, args.lr)
+        warming = args.resume and data.get("phase") == "marker_pretrain"
         if args.resume:
-            opt.load_state_dict(data["optimizer"])
             torch.set_rng_state(data["torch_rng"])
             if env.shared and "cuda_rng" in data:
                 torch.cuda.set_rng_state(data["cuda_rng"], env.place)
+        if marker and not args.resume:
+            if args.pretrain_steps is None:
+                fresh = not args.source or data.get("kind") == "initial"
+                args.pretrain_steps = 4096 if fresh and not args.blank else 0
+        elif warming:
+            args.pretrain_steps = data["settings"]["pretrain_steps"]
+        elif getattr(args, "pretrain_steps", None):
+            raise ValueError("Marker pretraining requires a marker actor")
+        newly_pretrained = marker and (warming or not args.resume) and bool(args.pretrain_steps)
+        if newly_pretrained:
+            if not pretrain(agent, env, args, run, course, rng, stop, data if warming else {}):
+                return
+            print("Checking pretrained commands in full Hotfish trials.", flush=True)
+        if args.lr is None:
+            args.lr = 1e-6 if marker else 1e-5
+        opt = ppo.optimizer(agent, args.lr)
+        if args.resume and not warming:
+            opt.load_state_dict(data["optimizer"])
+        handoff = data.get("settings", {}).get("handoff") if args.resume and not warming else None
+        requested_handoff = getattr(args, "calibrate_handoff", False)
+        if requested_handoff and (not args.resume or not marker):
+            raise ValueError("--calibrate-handoff requires a resumed marker run")
+        if handoff is None and (newly_pretrained or requested_handoff or
+                                (not args.resume and data.get("kind") == "pretrained")):
+            handoff = calibrate_handoff(agent, dev, args)
+            if handoff["gain"] != 1.:
+                # A scaled head starts a new policy distribution. Keep critic moments.
+                for parameter in opt.param_groups[0]["params"]:
+                    opt.state.pop(parameter, None)
+            args.handoff = handoff
+            save_training(agent, opt, course, first, args, rng, env, latest)
+            write_progress(run, dict(phase="physical_handoff", update=first, **handoff))
+            if stop.exists():
+                return
+        args.handoff = handoff
         evaluator = None
         ids = np.arange(env.n)
+        if marker:
+            env.trial_ticks = course.trial_ticks
         env.reset(ids, *course.sample(env.n, rng))
         print(
             f"{mode}   {env.place}   {env.n} lanes   {env.inputs} inputs   {env.actions} outputs",
@@ -267,14 +450,17 @@ def _train(args, run, stop):
                 level=level,
                 stage=stage,
                 samples_s=env.n * args.steps / (time.monotonic() - start),
+                **({"trial_ticks": course.trial_ticks} if marker else {}),
                 **stats,
                 **train_info,
             )
             if step % args.eval_every == 0:
                 if evaluator is None:
-                    evaluator = Simulator(
+                    evaluator = simulator_for(agent)(
                         dev, args.eval_lanes, args.backend, args.seed + 100000, args.noise
                     )
+                if marker:
+                    evaluator.trial_ticks = course.trial_ticks
                 checks = [
                     evaluate(
                         agent.actor,
@@ -296,28 +482,14 @@ def _train(args, run, stop):
                         portable(agent, "stage", **info), run / f"pass-{stage:02}-{NAMES[skill]}.pt"
                     )
                     if course.complete:
-                        name = "base" if mode == "base" else "reach"
+                        name = "base" if mode in ("base", "markers") else "reach"
                         save(portable(agent, name, **info), run / (name + ".pt"))
                     else:
+                        if marker:
+                            env.trial_ticks = course.trial_ticks
                         env.reset(ids, *course.sample(env.n, rng))
-            ck = portable(
-                agent,
-                "resume",
-                critic=agent.critic.state_dict(),
-                optimizer=opt.state_dict(),
-                course=vars(course),
-                update=step,
-                settings=vars(args),
-                rng=rng.bit_generator.state,
-                torch_rng=torch.get_rng_state(),
-            )
-            if env.shared:
-                ck["cuda_rng"] = torch.cuda.get_rng_state(env.place)
-            save(ck, latest)
-            line = json.dumps(row, allow_nan=False)
-            with (run / "train.jsonl").open("a", encoding="utf-8") as out:
-                print(line, file=out)
-            print(line, flush=True)
+            save_training(agent, opt, course, step, args, rng, env, latest)
+            write_progress(run, row)
             if course.complete or stop.exists():
                 break
     finally:

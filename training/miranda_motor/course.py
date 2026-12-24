@@ -4,7 +4,7 @@ import numpy as np
 
 from .tasks import SKILLS
 
-NAMES = (*SKILLS, "reach")
+NAMES = (*SKILLS, "reach", "stairs", "look")
 LEVELS = (0.0, 0.5, 1.0)
 
 
@@ -17,6 +17,7 @@ class Course:
         self.streak = 0
         self.replay = 0.25
         self.best = -1.0e9
+        self.weak_commands = []
 
     @property
     def stages(self):
@@ -31,35 +32,53 @@ class Course:
         i = min(self.stage, self.stages - 1)
         return (i // 3 if self.mode == "base" else 5, LEVELS[i % 3])
 
+    def restore(self, state):
+        self.__dict__.update(state)
+        if "weak_commands" not in state:
+            # Earlier intermediate sweeps omitted levels. Require two fresh
+            # comparable sweeps while keeping the stage and all learned weights.
+            self.streak = 0
+            self.best = -1.0e9
+
     def checks(self):
-        skill, d = self.current
-        if self.stage == self.stages - 1:
-            # Final certification covers every command knot using ONE actor.
-            return [(skill, d)] + [
-                (i, l) for i in range(skill + 1) for l in LEVELS if (i, l) != (skill, d)
-            ]
-        return [(skill, d)] + [(i, 1.0) for i in range(skill)]
+        skill, level = self.current
+        prior = [(s, d) for s in range(skill + 1) for d in LEVELS
+                 if (s, d) < (skill, level)]
+        return [(skill, level), *prior]
 
     def sample(self, n, rng, ids=None):
-        # Reserve by lane, not by episode. A 20-tick fall and a 360-tick
-        # standing trial must not change the number of new-task samples.
-        ids = np.arange(n) if ids is None else np.asarray(ids)
-        skill, d = self.current
+        ids = np.arange(n) if ids is None else np.asarray(ids, dtype=int)
+        skill, level = self.current
         skills = np.full(len(ids), skill)
-        levels = np.full(len(ids), d)
-        if skill and self.mode != "adapter":
-            old = ids < min(n - 1, max(1, round(n * self.replay)))
-            skills[old] = rng.integers(0, skill, old.sum())
-            levels[old] = 1.0
-        if self.stage == self.stages - 1:
-            # Allocate dedicated lanes to every type of earlier episode,
-            # including the simple variants of the current task.
-            old = ids < min(n - 1, round(n * 0.6))
-            mix = self.checks()[1:]
-            if self.mode == "adapter":
-                mix = [(s, v) for s, v in mix if s == 5]
-            prior = np.asarray(mix)[rng.integers(0, len(mix), old.sum())]
-            skills[old], levels[old] = prior.T
+        levels = np.full(len(ids), level)
+        prior = self.checks()[1:]
+        if self.mode == "adapter":
+            # The base actor is frozen in adapter-only training.
+            prior = [cmd for cmd in prior if cmd[0] == skill]
+        if not prior:
+            return skills, levels
+
+        fraction = 0.60 if self.stage == self.stages - 1 else self.replay
+        slots = min(n - 1, max(1, round(n * fraction)))
+        replay = ids < slots if n > 1 else rng.random(len(ids)) < fraction
+        lanes = ids[replay]
+        if not len(lanes):
+            return skills, levels
+
+        weak = [cmd for cmd in prior if cmd in self.weak_commands]
+        # Keep a balanced set of dedicated lanes for all passed levels. Use the
+        # remaining lanes to give unsuccessful commands more practice.
+        coverage = slots if not weak else max(len(prior), (slots + 1) // 2)
+        if slots >= len(prior):
+            choices = np.array(prior)[lanes % len(prior)]
+            focus = lanes >= coverage
+        else:
+            # Too few lanes for fixed assignments: resample at episode reset.
+            choices = np.array(prior)[rng.integers(len(prior), size=len(lanes))]
+            focus = rng.random(len(lanes)) < 0.5
+        if weak and focus.any():
+            choices[focus] = np.array(weak)[rng.integers(len(weak), size=focus.sum())]
+        skills[replay], levels[replay] = choices.T
         return skills, levels
 
     def record(self, results):
@@ -68,9 +87,10 @@ class Course:
             raise ValueError("Wrong validation set")
         active = results[0]
         retained = min((r["success"] for r in results[1:]), default=1.0)
-        if self.mode != "adapter":
-            self.replay = 0.45 if retained < 0.625 else 0.25
         floor = 0.75 if self.stage == self.stages - 1 else 0.625
+        self.weak_commands = [cmd for cmd, result in zip(self.checks()[1:], results[1:], strict=True)
+                              if result["success"] < floor or result.get("invalid", 0) > 0]
+        self.replay = 0.45 if self.weak_commands else 0.25
         passed = (
             active["success"] >= 0.75
             and retained >= floor
@@ -83,6 +103,90 @@ class Course:
         advanced = self.streak >= 2
         if advanced:
             self.stage += 1
+            self.weak_commands = []
             self.streak = 0
             self.best = -1.0e9
         return improved, advanced
+
+
+class MarkerCourse(Course):
+    """Mix all animation families from the first update, then raise difficulty."""
+    def __init__(self):
+        super().__init__()
+        self.mode = "markers"
+        self.focus = 0
+        self.progressive = True
+
+    # Prefixes use the actual clip clock and physical target. Full trials at
+    # each level still gate mastery, including the final grasp and stance.
+    prefix_ticks = (18, 42, 90)
+
+    def restore(self, state):
+        super().restore(state)
+        self.progressive = state.get("progressive", False)
+
+    @property
+    def trial_ticks(self):
+        if self.progressive and self.stage < len(self.prefix_ticks):
+            return self.prefix_ticks[self.stage]
+        return None
+
+    @property
+    def level_index(self):
+        prefix_count = len(self.prefix_ticks) if self.progressive else 0
+        return min(max(self.stage-prefix_count, 0), len(LEVELS)-1)
+
+    @property
+    def stages(self):
+        return len(LEVELS) + (len(self.prefix_ticks) if self.progressive else 0)
+
+    @property
+    def current(self):
+        return self.focus, LEVELS[self.level_index]
+
+    def checks(self):
+        current = self.current
+        return [current] + [(s,d) for d in LEVELS[:self.level_index+1] for s in range(len(NAMES))
+                            if (s,d) != current]
+
+    def sample(self, n, rng, ids=None):
+        ids = np.arange(n) if ids is None else np.asarray(ids, dtype=int)
+        size = len(NAMES)
+        skills = ids % size if n >= size else rng.integers(size, size=len(ids))
+        level = self.current[1]
+        levels = np.full(len(ids), level)
+        if self.level_index:
+            # Each family keeps both current and rehearsal lanes when space permits.
+            groups = n // size
+            old = (ids // size < max(1, round(groups*self.replay))) if groups >= 2 else rng.random(len(ids)) < self.replay
+            levels[old] = rng.choice(LEVELS[:self.level_index], old.sum())
+            if self.weak_commands:
+                focus = old & (rng.random(len(ids)) < .5)
+                commands = np.array(self.weak_commands)[rng.integers(len(self.weak_commands), size=focus.sum())]
+                skills[focus], levels[focus] = commands.T
+        return skills, levels
+
+    def record(self, results):
+        checks = self.checks()
+        if self.complete or len(results) != len(checks):
+            raise ValueError("Wrong marker validation set")
+        scores = [r["success"] if not r.get("invalid", 0) else 0. for r in results]
+        self.weak_commands = [cmd for cmd, score in zip(checks, scores) if cmd[1] < self.current[1] and score < .75]
+        self.replay = .45 if self.weak_commands else .25
+        weakest = min((i for i, cmd in enumerate(checks) if cmd[1] == self.current[1]), key=scores.__getitem__)
+        self.focus = checks[weakest][0]
+        self.streak = self.streak + 1 if min(scores) >= .75 else 0
+        # Rank early candidates even while no lane can finish a whole clip.
+        tracking = [r["clip_fraction"] * np.exp(-r["marker_error_m"] / .08) for r in results]
+        score = min(scores) + np.mean(scores).item() + .1 * np.mean(tracking).item()
+        improved = score > self.best
+        self.best = max(self.best, score)
+        advanced = self.streak >= 2
+        if advanced:
+            self.stage += 1
+            self.streak, self.best, self.weak_commands = 0, -1.e9, []
+        return improved, advanced
+
+
+def course_for(mode):
+    return MarkerCourse() if mode == "markers" else Course(mode)

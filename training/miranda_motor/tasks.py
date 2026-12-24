@@ -169,6 +169,16 @@ class Tasks:
         # A bounded reward pulse per step. A running step without flight earns less.
         return strike.float() * torch.where(run & ~flight, 0.35, 1.0), single
 
+    def failed(self, s):
+        return (
+            s["invalid"].bool()
+            | s["ground_hit"].bool()
+            | (s["up"] < 0.45)
+            | (s["pelvis_up"] < 0.4)
+            | (s["height"] < self.height * torch.where(self.skill == CROUCH, 0.49, 0.64))
+            | ((self.skill == GRASP) & s["dropped"].bool())
+        )
+
     def step(self, s):
         """Return reward per second, failure, timeout, and completed-task success.
 
@@ -188,14 +198,7 @@ class Tasks:
         h["loaded_ticks"] += grounded.float()
         h["advance"] = fwd.clone()
         # No station or continuous-contact requirement is imposed during running.
-        failed = (
-            s["invalid"].bool()
-            | s["ground_hit"].bool()
-            | (s["up"] < 0.45)
-            | (s["pelvis_up"] < 0.4)
-            | (s["height"] < self.height * torch.where(crouch, 0.49, 0.64))
-            | (grasp & s["dropped"].bool())
-        )
+        failed = self.failed(s)
         strike, single = self._strikes(s)
         posture = (s["up"] > 0.85) & (s["pelvis_up"] > 0.77)
         upright = _match(1.0 - s["up"], 0.18) * _match(1.0 - s["pelvis_up"], 0.27)

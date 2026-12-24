@@ -37,14 +37,14 @@ def vertical(q):
 class Simulator:
     dt = DT
 
-    def __init__(self, device, n, backend="auto", seed=1, noise=0.005, terrain="flat"):
+    def __init__(self, device, n, backend="auto", seed=1, noise=0.005, terrain="flat", marker_stairs=False):
         self.device = device
         self.n = n
         self.place = compute_device(device, backend)
         self.shared = self.place.type == "cuda"
         self.seed(seed)
         self.noise = noise
-        self.rig = r = Rig(terrain=terrain)
+        self.rig = r = Rig(terrain=terrain, marker_stairs=marker_stairs)
         # Leave room for load-induced settling above the support. The free
         # object's bottom remains exactly flush with the physical tabletop.
         r.support[0][2] -= 0.015
@@ -135,7 +135,7 @@ class Simulator:
         self.reset(np.arange(self.n), np.zeros(self.n, dtype=int), np.zeros(self.n))
 
     @torch.no_grad()
-    def reset(self, indices, skills, levels):
+    def reset(self, indices, skills, levels, *, spawn_x=None):
         ids = np.array(indices, dtype=int)
         if not len(ids):
             return
@@ -164,6 +164,8 @@ class Simulator:
         omegas = []
         for k, lane in enumerate(ids):
             pos, quat, vel, omega = r.start(lean[k, 0], lean[k, 1] * 2.0)
+            if spawn_x is not None:
+                pos[:r.human, 0] += spawn_x[k]
             target = skills[k] == GRASP
             if not target:
                 loc[k] = (5.0, 2.0, FLOOR + r.sizes[r.object_id][2] * 0.5)
@@ -291,8 +293,8 @@ class Simulator:
         )
 
     @torch.no_grad()
-    def step(self, raw):
-        # One policy action can be held across several ticks by the runner.
+    def advance_physics(self, raw):
+        """Apply muscle commands for one control interval and refresh physical sensors."""
         p = self.pairs
         noise = torch.randn(p.exc.shape, generator=self.noise_rng, device=self.place) * self.noise
         p.set_target(raw, noise)
@@ -316,8 +318,12 @@ class Simulator:
         v = b[:, :3] * a[:, 3:] - a[:, :3] * b[:, 3:] + torch.linalg.cross(a[:, :3], b[:, :3])
         self.ang = v * (2.0 / DT) * torch.sign((a * b).sum(1, keepdim=True))
         self._sensors()
-        rate, fail, timeout, ok = self.task.step(self.state)
         effort = (cost.sum(1) + work).nan_to_num()
         self.last_energy = effort
         self.last_arm = cost[:, self.arm].sum(1)
+
+    @torch.no_grad()
+    def step(self, raw):
+        self.advance_physics(raw)
+        rate, fail, timeout, ok = self.task.step(self.state)
         return self.extension.step(self.poses, rate, fail, timeout, ok, DT)

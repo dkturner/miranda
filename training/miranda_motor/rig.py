@@ -12,7 +12,7 @@ FLOOR = -0.008931
 
 
 class Rig:
-    def __init__(self, with_hands=True, terrain="flat"):
+    def __init__(self, with_hands=True, terrain="flat", marker_stairs=False):
         self.terrain = []
         if terrain == "steps":
             # Low rectangular rises on the forward walking path, in metres.
@@ -20,6 +20,10 @@ class Rig:
                 self.terrain.append(((0., -front - depth/2, FLOOR + height/2), (1.4, depth, height)))
         elif terrain != "flat":
             raise ValueError(f"Unknown terrain {terrain}")
+        if marker_stairs:
+            from .marker_clips import STAIR_X, TREADS
+            for front, depth, height in TREADS:
+                self.terrain.append(((STAIR_X, -front-depth/2, FLOOR+height/2), (1.4, depth, height)))
         spec = json.loads((HOME / "miranda.json").read_text())
         self.bind = {
             k: np.array(v) for k, v in json.loads((HOME / "landmarks.json").read_text()).items()

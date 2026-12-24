@@ -56,19 +56,50 @@ class MotorTests(unittest.TestCase):
         good = dict(success=0.875, reward_per_s=0.8)
         bad = dict(success=0.5, reward_per_s=0.5)
         for _ in range(3):
-            self.assertFalse(c.record([good])[1])
-            self.assertTrue(c.record([good])[1])
+            self.assertFalse(c.record([good] * len(c.checks()))[1])
+            self.assertTrue(c.record([good] * len(c.checks()))[1])
         self.assertEqual(c.current, (1, 0.0))
         tasks, levels = c.sample(32, rng)
         self.assertEqual((tasks == 1).sum(), 24)
-        self.assertTrue((levels[tasks == 0] == 1.0).all())
+        self.assertEqual(set(levels[tasks == 0]), {0.0, 0.5, 1.0})
         self.assertEqual(c.sample(32, rng, [0, 9])[0].tolist(), [0, 1])
-        self.assertFalse(c.record([good, bad])[1])
+        self.assertFalse(c.record([good, bad, good, good])[1])
         self.assertEqual(c.streak, 0)
         for _ in range(24):
             c.record([good] * len(c.checks()))
         self.assertTrue(c.complete)
         self.assertTrue((Course("adapter").sample(10, rng)[0] == 5).all())
+
+    def test_walk_rehearses_and_protects_each_crouch_depth(self):
+        c = Course()
+        c.restore(dict(stage=6, streak=1, best=1.0))
+        self.assertEqual(c.streak, 0)
+        rng = np.random.default_rng(7)
+        shallow = (1, 0.0)
+        checks = c.checks()
+        self.assertEqual(set(checks[1:]), {(s, d) for s in (0, 1) for d in (0., .5, 1.)})
+        good = dict(success=1., reward_per_s=1.)
+        results = [good.copy() for _ in checks]
+        results[checks.index(shallow)]["success"] = 0.
+        for _ in range(2):
+            self.assertFalse(c.record(results)[1])
+        before = c.sample(64, rng)
+        counts = list(zip(*before))
+        self.assertEqual(set(counts), set(checks))
+        self.assertGreater(counts.count(shallow), counts.count((1, 1.)))
+        self.assertEqual(counts.count((2, 0.)), 35)
+        # Partial episode resets keep the reserved current-command lanes.
+        self.assertEqual(tuple(x.item() for x in c.sample(64, rng, [63])), (2, 0.))
+        for n in (1, 2):
+            seen = set()
+            for _ in range(200):
+                seen.update(zip(*c.sample(n, rng)))
+            self.assertEqual(seen, set(checks))
+        resumed = Course()
+        resumed.restore(vars(c))
+        self.assertEqual(resumed.weak_commands, [shallow])
+        self.assertFalse(c.record([good] * len(checks))[1])
+        self.assertTrue(c.record([good] * len(checks))[1])
 
     def test_base_requires_all_fifteen(self):
         c = Course()

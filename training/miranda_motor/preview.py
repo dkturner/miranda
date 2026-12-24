@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
 from hotfish import direct, geom, pyscene
 from scipy.spatial.transform import Rotation
 
@@ -14,6 +15,12 @@ from .transfer import RADIUS_M, REACH
 
 def _valid(poses):
     return np.isfinite(poses).all() and (np.linalg.norm(poses[:, 3:7], axis=1) > 0.5).all()
+
+
+def reach_goal(env):
+    if hasattr(env, "sites"):
+        return env.targets(env.task.horizon)[0, env.sites.names.index("hand.L")].detach().cpu().numpy()
+    return env.extension.target[0].detach().cpu().numpy()
 
 
 def export_motion(checkpoint, asset, skill, level, seed, output):
@@ -61,7 +68,7 @@ def export_motion(checkpoint, asset, skill, level, seed, output):
                 floor=FLOOR,
                 support=env.rig.support if skill == 4 else np.empty((0, 3)),
                 reach_target=(
-                    env.extension.target[0].detach().cpu().numpy()
+                    reach_goal(env)
                     if skill == REACH
                     else np.empty(0)
                 ),
@@ -216,10 +223,10 @@ class View:
 
 def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="auto", myodyssey=False, terrain="flat"):
     """Play the selected skill; a watched run publishes new actors every update."""
-    from .course import Course, NAMES
+    from .course import course_for, NAMES
     from .dashboard import LossHistory, REFRESH_SECONDS, TrainingService
-    from .policy import Agent
-    from .runner import load, policy_step, controller_step
+    from .marker_policy import MarkerAgent, SCHEMA as MARKER_SCHEMA
+    from .runner import load, policy_step, controller_step, simulator_for, checkpoint_agent
     from .world import Simulator
 
     if not Path(asset).is_file():
@@ -230,7 +237,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
         else:
             from ..myodyssey_adapter.controller import Controller, weights_path
         checkpoint = weights_path(checkpoint)
-    checkpoint = Path(checkpoint)
+    checkpoint = Path(checkpoint) if checkpoint is not None else None
     latest = watch_run / "latest.pt" if watch_run else checkpoint
     run = watch_run or checkpoint.parent
     follow = not myodyssey and (watch_run is not None or checkpoint.name == "latest.pt")
@@ -239,10 +246,20 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     requested = skill, level
 
     def command(data):
-        course = Course()
-        course.__dict__.update(data.get("course", {}))
+        state = data.get("course", {})
+        course = course_for(state.get("mode", "markers" if data.get("schema") == MARKER_SCHEMA else "base"))
+        if state:
+            course.restore(state)
         return tuple(current if override is None else override
                      for current, override in zip(course.current, requested))
+
+    def trial_ticks(data):
+        if watch_run is None or data.get("schema") != MARKER_SCHEMA or data.get("phase") == "marker_pretrain":
+            return None
+        course = course_for("markers")
+        if data.get("course"):
+            course.restore(data["course"])
+        return course.trial_ticks
 
     def stamp(path):
         stat = path.stat()
@@ -251,26 +268,31 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     loaded = stamp(checkpoint) if checkpoint == latest else None
     if myodyssey:
         data = {}
+    elif checkpoint is None:
+        torch.manual_seed(713)
+        agent, data = MarkerAgent(), {"schema": MARKER_SCHEMA}
     else:
-        agent = Agent()
-        data = load(checkpoint, agent)
+        agent, data = checkpoint_agent(checkpoint)
     skill, level = command(data)
     update = data.get("update", 0)
     label = f"Myodyssey on Miranda ({terrain})" if myodyssey else "Miranda"
     title = f"{label}  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
     window = direct.Window(title=title, width=1024, height=768)
     try:
-        env = Simulator(window, 1, seed=seed, terrain=terrain)
+        world = Simulator if myodyssey else simulator_for(agent)
+        env = world(window, 1, seed=seed, terrain=terrain)
         if myodyssey:
             controller = Controller(env, checkpoint, skill, level)
             action = controller_step(env, controller.action)
         else:
             action = policy_step(env, agent.actor.to(env.place).eval())
+        if watch_run and not myodyssey and isinstance(agent, MarkerAgent):
+            env.trial_ticks = trial_ticks(data)
         env.seed(seed)
         env.reset([0], [skill], [level])
         view = View(window, asset, env.rig, skill, chart=track)
         if skill == REACH:
-            view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+            view.goal = reach_goal(env).copy()
         service = TrainingService(run, backend) if track and (watch_run or (run / "latest.pt").is_file()) else None
         events = None
         if service:
@@ -293,12 +315,15 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     update = data["update"]
                     loaded = published
                     new_skill, new_level = command(data)
-                    if (new_skill, new_level) != (skill, level):
+                    horizon = trial_ticks(data)
+                    if (new_skill, new_level) != (skill, level) or horizon != getattr(env, "trial_ticks", None):
+                        if isinstance(agent, MarkerAgent):
+                            env.trial_ticks = horizon
                         skill, level = new_skill, new_level
                         view.set_skill(skill)
                         env.reset([0], [skill], [level])
                         if skill == REACH:
-                            view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+                            view.goal = reach_goal(env).copy()
                         restart_at = None
                         next_tick = now
                     next_history = 0.
@@ -307,7 +332,9 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 if service:
                     service.refresh()
                 history.poll()
-                bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  Model {update}")
+                progress = (f"Pretraining {data['pretrain_update']}/{data['settings']['pretrain_steps']}"
+                            if data.get("phase") == "marker_pretrain" else f"Model {update}")
+                bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}")
 
             for event in window.input_events():
                 key = event.data
@@ -329,7 +356,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
             if restart_at is not None and now >= restart_at and not paused:
                 env.reset([0], [skill], [level])
                 if skill == REACH:
-                    view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+                    view.goal = reach_goal(env).copy()
                 restart_at = view.focus = None
                 next_tick = now
             for _ in range(4):
