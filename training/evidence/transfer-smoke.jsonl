@@ -1,0 +1,1 @@
+{"update": 1, "skill": "reach", "level": 0.0, "stage": 0, "samples_s": 12.689384916082767, "current_fraction": 1.0, "reward_per_s": 0.6554995775222778, "episodes": 0, "falls": 0, "successes": 0, "invalid": 0, "power_proxy": 534.1162109375, "arm_hold_proxy": 33.90434646606445, "kl": 0.0028976912144571543, "actor_steps": 4, "value_mse": 0.0017215164843946695, "lr": 1e-05}

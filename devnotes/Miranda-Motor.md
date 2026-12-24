@@ -1,0 +1,120 @@
+# Miranda motor pretraining
+
+Train a single command-conditioned motor policy for Miranda. The first five skills share body feedback. A sixth task demonstrates how to add a capability without changing the original responses.
+
+**Start with `initial.pt`.** It contains the fitted movement examples and a trainable initial balance response. It has received no PPO updates. The trainer writes `base.pt` only after a single policy passes the entire physical test suite twice. The supplied files contain no such trained base. Keep any older Miranda code and runs in separate directories.
+
+## First run on the RTX 4090
+
+Use the Python environment in which Hotfish and CUDA-enabled PyTorch already work together. Run from the directory containing this file. The tested CPU environment used Python 3.12, PyTorch 2.10 and Hotfish 1.3.2. If using an unpublished Hotfish build, check compatibility before installing the pinned requirements.
+
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -q
+python -m tests.probe initial.pt --backend cuda
+python -m miranda_motor train --run runs/foundation --from initial.pt --backend cuda \
+  --lanes 64 --steps 128 --updates 1000 --eval-every 25 --eval-lanes 8
+```
+
+The probe runs one physical trial per skill at the easiest level and prints results even if some skills fail. The initial motion examples are only a starting point. Training does not require Blender or any legacy project imports. The body data come from the supplied Miranda dimensions, inertias and joint limits combined with the 162 bind landmarks extracted from `miranda.blend`.
+
+`--backend cuda` requires shared CUDA buffers on the chosen Vulkan device. The default `auto` falls back to PyTorch on CPU and host copies. Hotfish still requires Vulkan. On an unfamiliar machine start with two lanes and short batches. Check the printed device and samples per second before a long run. I used 64 lanes as a starting configuration for the 4090. Throughput on that GPU remains unmeasured.
+
+Resume after interruption or after the requested update budget.
+
+```bash
+python -m miranda_motor train --run runs/foundation --resume --backend cuda --updates 1000
+python -m miranda_motor evaluate runs/foundation/latest.pt --skill stand --level 1 --lanes 32 --seed 96021
+python -m miranda_motor preview runs/foundation/latest.pt --asset /path/to/miranda.blend --skill stand --level 0
+```
+
+Resume restores training settings, optimiser, actor, critic, random sampling state and curriculum. It starts fresh episodes. An interrupted simulator trajectory cannot be reproduced exactly. A new run refuses to overwrite a populated directory. Use `--from` for a fresh optimiser and course.
+
+## What learns
+
+There are 29 actuated hinges with 58 opposing virtual muscles. These are joint-space contractile pairs with approximate length and velocity curves. They do not model individual anatomical tendons, wrapping, biarticular moment arms or independently articulated fingers. Each hand has a wrist, a thumb pad and a coupled four-finger pad. The initial manipulation task uses the left hand.
+
+The 60 Hz policy receives 314 numbers. They include the task and clock, root and trunk orientation, velocities, centre of mass, angles and angular rates, filtered references, activations, previous action, sole loads, clearance and object observations. The final eight channels are reserved for the example extension. The policy produces 87 unconstrained Gaussian variables. PPO scores the sampled values before the muscle transform.
+
+| Action block | Effect |
+| --- | --- |
+| 0–28 | Equilibrium angle, scaled to joint range and filtered |
+| 29–57 | Signed differential recruitment, limited by available activation |
+| 58–86 | Common recruitment of both antagonists, including full release |
+
+For common activation `c` and signed drive `u`, the excitations are `c ± tanh(u) min(c,1−c)`. Both muscles are charged for holding tension. At equal activation around equilibrium, the active small-displacement stiffness scales approximately as `2 c × 0.55 × capacity × length_factor / stretch_width`. With both muscles off the active restoring torque vanishes. At full common activation there is no extra recruitment headroom. The test suite checks this trade-off and the sign of restoring torque.
+
+The policy sets excitation and equilibrium once per tick. Muscles integrate at 180 Hz and Hotfish takes eight substeps each time. Power and work are heuristic effort costs. The default `--energy 0.04` charges both active force and absolute joint work, integrated once. These values are unsuitable for metabolic estimates or comparison with the old trainer's penalty.
+
+### Bootstrap and physical learning
+
+1. Generate stand, crouch, walking, running and grasp trajectories offline. Estimate static loads, use approximate stance load sharing in gait and solve for muscle commands. A first pinch starts with an open hand around the block and a closing command. Later trials require reaching forward.
+2. Fit a linear layer on cosine features of normalised episode time at three difficulty settings. A separate station-feedback layer starts with nonzero ankle responses to displacement and speed. These weights are editable by PPO from the first update. The shared nonlinear feedback network initially contributes zero.
+3. Run the policy alone in the articulated simulator. No reference angles, target root motion, animation reward, grip constraint or standing controller are applied during PPO. The actor retains its learned time dependence and a gait clock. It can therefore exploit timing. To test feedback and robustness, use fresh seeds and vary noise. Test recovery separately from initial stability.
+4. PPO updates the shared state network, time-dependent command weights, station response and exploration scales. Value estimates bootstrap across rollout cuts. Falls and visible task deadlines end the return. Evaluation uses the mean action and the configured excitation noise.
+
+Regenerate the bootstrap with `python -m miranda_motor init --output rebuilt.pt`. For an ablation, train in another run directory with `--blank` and omit `--from`. This disables the offline fit and ankle response. Raw zero still gives 50% co-activation. A genuinely passive test requires common drive −1, zero noise and time for existing activation to decay.
+
+## Skill tests and promotion
+
+Each row runs at levels 0, 0.5 and 1 in order. The table lists physical goals. Exact tolerances and dense rewards are in `miranda_motor/tasks.py`.
+
+| Skill | From first to final level | What the verdict checks |
+| --- | --- | --- |
+| Stand | 1.5 to 6 seconds, widening initial tilt and lateral velocity | Stable fraction of episode, loaded feet, low drift, slow and upright finish |
+| Crouch | 8, 22 and 36 cm pelvis drop | Bilateral support, knees flexed, sustained low phase, distinct recovery and steady finish |
+| Walk | 0.30, 0.825 and 1.35 m/s | Forward speed, direction, bounded slip, advancing alternating strikes, little flight |
+| Run | 1.6, 2.4 and 3.2 m/s | Gait checks plus genuine flight followed by alternating landings |
+| Grasp | Pinch, then lifts of 10 and 14 cm | Opposing loads, object geometry, support clearance, stable grip through the final 0.12, 0.46 or 0.80 seconds |
+
+The 90 g block is dynamic. Net pad loads and oriented-box separation approximate contact. See `Hotfish-Physics-Devnote.md` for exact pair reporting. A stable pinch on the pedestal is sufficient only for level zero. The isolated hand test uses a kinematic forearm to separate grip mechanics from whole-body learning.
+
+The course advances after two consecutive evaluation sweeps with at least 75% success on the current level, 62.5% on the hardest level of each preceding skill and no invalid physics states. A quarter of the training lanes normally rehearse prior skills, increasing to 45% after a regression. Fixed lane allocation prevents long successful trials from exhausting the practice budget for shorter attempts.
+
+At the final stage roughly 60% of lanes sample earlier commands. The last two sweeps must each reach 75% **on every one of the 15 skill and difficulty combinations**. This is a candidate-selection threshold. For a stronger independent assessment, run larger fresh batches after selection.
+
+```bash
+for level in 0 0.5 1; do
+  python -m miranda_motor evaluate runs/foundation/base.pt --skill base --level "$level" --lanes 64 --seed 712349
+done
+```
+
+All skills start from the measured bind configuration with mild perturbations. This version tests discrete episodes. It does not establish continuous transitions such as walking into a crouch, stopping from a run, or carrying the block. Those are useful subsequent transfer tests.
+
+## Extending the base
+
+```bash
+python -m miranda_motor tune --from runs/foundation/base.pt --run runs/reach --backend cuda --updates 500
+python -m miranda_motor evaluate runs/reach/latest.pt --skill all --level 1 --lanes 32 --seed 83109
+```
+
+The example samples a fixed reachable point in world space, then discards the generating angles. The left palm must finish within 4 cm for 0.25 seconds while passing the standing test. The extension sees an enable flag, the target relative to the palm and pelvis, and a hold fraction. The default freezes the base and trains an additive network using shared features and the new goal. When disabled it contributes exactly zero. The optimiser test checks both the mean and standard deviation for all five original commands after a real update. A frozen base cannot repair a failing earlier skill.
+
+Use `tune --full` in a separate run to update the shared policy as well. It rehearses the original commands. Resume that run with `tune --full --resume`. For either mode the last sweep includes all 18 combinations. The output is `reach.pt`.
+
+For another action, start from the same validated base. Copy the pattern in `transfer.py` and define a physical target, a reset sampler, observable errors, a reward rate and an independent success test. Select the closest existing task command for the underlying movement. The included reach example uses stand. Route the new task in `world.py`, `course.py` and the viewer. For several extensions in one actor, assign separate gates and heads so a new adapter cannot overwrite a previous one. Change the schema and migrate weights explicitly if sensor order or the muscle map changes.
+
+## Measuring the contribution of PPO
+
+The short stand can pass at initialisation. Test an updated actor against the bootstrap on the same perturbations, then run the same trained command layer with all state feedback removed.
+
+```bash
+python -m miranda_motor evaluate runs/foundation/latest.pt --skill stand --level 1 \
+  --lanes 32 --seed 9201 --compare initial.pt --phase-only
+```
+
+The three JSON lines report the current policy, the comparison policy and the current actor with only its task and timing weights. The muscle physics, including intrinsic stiffness, still operates in that last condition. Compare success first, then stability, slip and effort at equal success. If the current policy and the timing-only run both pass, that trial has little power to distinguish reactive balance. If the initial and current policies are indistinguishable across fresh perturbations, there is no evidence yet that PPO improved that skill.
+
+## Diagnostics and files
+
+- `train.jsonl` records rollout speed, active task fraction, successful and failed episodes, invalid states, effort, actor updates, exact Gaussian KL and validation results. A high average reward can coexist with zero physical successes.
+- `latest.pt` resumes training. `best-NN.pt` is a candidate for a stage. `pass-NN-SKILL.pt` records the actor that cleared it. Only the final all-skill test writes `base.pt`.
+- If learning stalls, first compare `latest.pt` against `initial.pt` at identical seeds. For gait inspect steps, flight fraction, mean speed and slip. For grasp inspect peak lift and final continuous grip duration. Increasing effort cost alone can make stillness attractive.
+- The viewer uses the original Blender file. Space pauses, R restarts, V changes view, B shows physical boxes, G gives a closer view of the object or reach goal, and Escape exits.
+- `python -m tests.test_hands` runs the isolated physical grip fixture. The command below exports a numeric trajectory with world rigid poses and parent-relative Blender transforms. The exporter refuses to overwrite existing files.
+
+```bash
+python -m miranda_motor export initial.pt --asset /path/to/miranda.blend --skill stand --output example.npz
+```
+
+See `evidence/RESULTS.md` for the limited tests completed here and the remaining validation work.

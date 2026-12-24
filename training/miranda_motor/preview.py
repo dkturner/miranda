@@ -1,0 +1,256 @@
+"""Interactive Hotfish playback with the original Blender skin."""
+
+import time
+from pathlib import Path
+
+import numpy as np
+from hotfish import direct, geom, pyscene
+from scipy.spatial.transform import Rotation
+
+from .rig import FLOOR
+from .skin import Skin, headless_skeleton
+from .transfer import RADIUS_M, REACH
+
+
+def _valid(poses):
+    return np.isfinite(poses).all() and (np.linalg.norm(poses[:, 3:7], axis=1) > 0.5).all()
+
+
+def export_motion(checkpoint, asset, skill, level, seed, output):
+    """Save one complete episode, including its initial frame, as a numeric NPZ.
+
+    At each frame, bone_local has [translation xyz, rotation xyzw, scale xyz].
+    For column vectors compute world[i] = parent_world @ bone_parent_transforms[i]
+    @ local[i] using root_matrix as parent_world for each top-level bone.
+    bodies holds simulator poses (xyz + xyzw) directly in world coordinates.
+    """
+    from .runner import inference
+
+    path = Path(output)
+    if path.exists():
+        raise FileExistsError(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with headless_skeleton(asset) as (device, skeleton):
+        env, action = inference(checkpoint, device, skill, level, seed)
+        skin = Skin(env.rig, [skeleton])
+        names = skeleton.joint_names
+        poses, roots, locals_, rewards = [], [], [], []
+        result = {"reward": 0.0, "done": False}
+        while True:
+            frame = env.poses[0, : len(env.rig.names)].detach().cpu().numpy().copy()
+            if not _valid(frame):
+                raise ValueError(f"Invalid body pose in frame {len(poses)}")
+            poses.append(frame)
+            roots.append(np.asarray(skin.drive(frame), dtype=np.float32).T)
+            row = []
+            for i in range(len(names)):
+                pose = skeleton.joint_pose(i)
+                row.append([*pose.translation, *pose.rotation, *pose.scale])
+            locals_.append(np.asarray(row, dtype=np.float32))
+            rewards.append(float(result["reward"]))
+            if result["done"]:
+                break
+            result = action()
+
+        with path.open("xb") as stream:
+            np.savez_compressed(
+                stream,
+                bodies=poses,
+                body_names=env.rig.names,
+                body_sizes=env.rig.sizes,
+                floor=FLOOR,
+                support=env.rig.support if skill == 4 else np.empty((0, 3)),
+                reach_target=(
+                    env.extension.target[0].detach().cpu().numpy()
+                    if skill == REACH
+                    else np.empty(0)
+                ),
+                reach_radius=RADIUS_M if skill == REACH else 0.0,
+                root_matrix=roots,
+                bone_names=names,
+                bone_parents=skeleton.joint_parents,
+                bone_parent_transforms=np.asarray(skeleton.joint_parent_transforms).transpose(
+                    0, 2, 1
+                ),
+                bone_local=locals_,
+                reward=np.asarray(rewards, dtype=np.float32),
+                success=bool(result["success"]),
+                dt=env.dt,
+                skill=skill,
+                level=level,
+                seed=seed,
+            )
+        return len(poses)
+
+
+def _box(scene, size, center, color):
+    material = scene.add_material("pbr").set_param("baseColorFactor", (*color, 1.0))
+    shape = scene.add_apply().set(material).set(scene.add_transform().translate(*center))
+    shape.then(scene.add_mesh(geom.PolygonMesh.cuboid(*size)))
+    return shape
+
+
+def _matrix(pose):
+    world = np.eye(4)
+    world[:3, :3] = Rotation.from_quat(pose[3:7]).as_matrix()
+    world[:3, 3] = pose[:3]
+    return world.T.tolist()
+
+
+def _marker(scene, color):
+    """Six radial ticks mark the 4 cm tolerance without hiding the palm."""
+    marker = scene.add_parallel()
+    for axis in np.eye(3):
+        size = 0.006 + 0.014 * axis
+        for sign in (-1, 1):
+            center = sign * (RADIUS_M + 0.010) * axis
+            marker.add(_box(scene, size, center, color))
+    return marker
+
+
+class View:
+    def __init__(self, device, asset, rig, skill, target=None):
+        self.device = device
+        self.scene = scene = pyscene.Scene()
+        self.pass_ = device.add_render_pass() if target is None else device.add_render_pass(target)
+        self.target = target
+        subpass = self.pass_.add_subpass()
+        subpass.clear_color((0.044, 0.064, 0.088, 1))
+        lights = scene.add_parallel()
+        lights.add(
+            scene.add_light("Key", direction=(-0.5, 1, -0.7), color=(1, 0.92, 0.84), intensity=3.1)
+        )
+        lights.add(
+            scene.add_light("Fill", direction=(0.8, 0.4, -0.2), color=(0.8, 0.9, 1), intensity=1.4)
+        )
+        stage = scene.add_parallel()
+        stage.add(_box(scene, (32, 256, 0.04), (0, 0, FLOOR - 0.02), (0.14, 0.19, 0.215)))
+        # Metre markers make translational motion visible with the tracking camera.
+        for y in range(-10, 5):
+            stage.add(_box(scene, (6, 0.015, 0.001), (0, y, FLOOR + 0.0005), (0.29, 0.36, 0.39)))
+        for x in (-1.5, 1.5):
+            stage.add(_box(scene, (0.025, 200, 0.001), (x, 0, FLOOR + 0.0005), (0.22, 0.53, 0.53)))
+        nodes = [lights, stage, scene.load_blender(Path(asset))]
+        self.boxes = False
+        self.human = rig.human
+        for i in range(self.human):
+            color = (0.32, 0.63, 0.72) if rig.names[i].endswith(".L") else (0.36, 0.43, 0.54)
+            if rig.names[i].startswith("finger"):
+                color = (0.60, 0.93, 0.74)
+            nodes.append(_box(scene, rig.sizes[i], (0, 0, 0), color))
+        self.object_id = rig.object_id if skill == 4 else None
+        if self.object_id is not None:
+            center, size = rig.support
+            stage.add(_box(scene, size, center, (0.40, 0.47, 0.51)))
+            nodes.append(_box(scene, rig.sizes[self.object_id], (0, 0, 0), (0.94, 0.33, 0.04)))
+        self.goal = None
+        if skill == REACH:
+            self.palm = rig.names.index("wrist.L")
+            nodes.extend((_marker(scene, (1.0, 0.56, 0.04)), _marker(scene, (0.1, 0.97, 0.41))))
+        self.graph, self.light, self.stage, self.avatar, *self.props = scene.create_drawables(
+            device, nodes, subpass
+        )
+        self.skeletons = [self.graph.rig(2, i) for i in range(self.graph.rig_count(2))]
+        self.skin = Skin(rig, self.skeletons)
+        self.focus = None
+        self.side = skill in (2, 3)
+        self.closeup = False
+
+    def draw(self, poses):
+        poses = poses[: len(self.skin.centers)]
+        if not _valid(poses):
+            return
+        if not self.boxes:
+            matrix = self.skin.drive(poses)
+        target = poses[self.skin.pelvis, :3].astype(float)
+        target[2] = max(0.65, target[2] * 0.87)
+        offset = (4.0, -1.8, 0.45) if self.side else (1.75, -4.0, 0.58)
+        if self.closeup and self.object_id is not None:
+            target = poses[self.object_id, :3].astype(float)
+            offset = (1.0, -1.0, 0.6)
+        elif self.closeup and self.goal is not None:
+            target = self.goal
+            offset = (0.54, -0.75, 0.41)
+        self.focus = target if self.focus is None else 0.75 * self.focus + 0.25 * target
+        self.graph.camera(self.focus + offset, self.focus)
+        with direct.DrawScope(self.device) as frame:
+            if self.target is not None:
+                frame.render_pass(self.pass_)
+            if not self.boxes:
+                for skeleton in self.skeletons:
+                    skeleton.record(frame)
+            self.graph.prepare_projection(frame)
+            self.light.draw(frame)
+            self.stage.draw(frame)
+            if self.boxes:
+                for i in range(self.human):
+                    self.props[i].draw(frame, _matrix(poses[i]))
+            else:
+                self.avatar.draw(frame, matrix)
+            if self.object_id is not None:
+                self.props[-1].draw(frame, _matrix(poses[self.object_id]))
+            if self.goal is not None:
+                inside = np.linalg.norm(self.goal - poses[self.palm, :3]) <= RADIUS_M
+                world = np.eye(4)
+                world[:3, 3] = self.goal
+                self.props[-1 if inside else -2].draw(frame, world.T.tolist())
+
+
+def preview(checkpoint, asset, skill, level, seed):
+    """Play one fixed skill. Press B for the exact collision shapes."""
+    from .runner import inference
+
+    if not Path(asset).is_file():
+        raise FileNotFoundError(f"Preview requires the Blender asset at {asset}")
+    label = ("Stand", "Crouch", "Walk", "Run", "Grasp", "Reach")[skill]
+    title = f"Miranda  |  {label}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
+    window = direct.Window(title=title, width=1024, height=768)
+    try:
+        env, action = inference(checkpoint, window, skill, level, seed)
+        view = View(window, asset, env.rig, skill)
+        if skill == REACH:
+            view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+        paused = False
+        next_tick = time.monotonic()
+        restart_at = None
+        while not window.should_close():
+            now = time.monotonic()
+            window.poll_events()
+            for event in window.input_events():
+                key = event.data
+                if not isinstance(key, direct.KeyEvent) or key.action != direct.KeyAction.PRESS:
+                    continue
+                if key.key == direct.Key.ESCAPE:
+                    return
+                if key.key == direct.Key.SPACE:
+                    paused = not paused
+                    next_tick = now
+                if key.key == direct.Key.R:
+                    restart_at = now
+                if key.key == direct.Key.V:
+                    view.side = not view.side
+                if key.key == direct.Key.G:
+                    view.closeup = not view.closeup
+                if key.key == direct.Key.B:
+                    view.boxes = not view.boxes
+            if restart_at is not None and now >= restart_at and not paused:
+                env.reset([0], [skill], [level])
+                if skill == REACH:
+                    view.goal = env.extension.target[0].detach().cpu().numpy().copy()
+                restart_at = view.focus = None
+                next_tick = now
+            for _ in range(4):
+                if paused or restart_at is not None or now < next_tick:
+                    break
+                result = action()
+                next_tick += env.dt
+                if result["done"]:
+                    print(
+                        f"{label}    {result['tick'] * env.dt:.2f} s    success {bool(result['success'])}",
+                        flush=True,
+                    )
+                    restart_at = time.monotonic() + 0.55
+            view.draw(env.poses[0].detach().cpu().numpy())
+            time.sleep(max(0.0, 1 / 45 - (time.monotonic() - now)))
+    finally:
+        window.wait_idle()
