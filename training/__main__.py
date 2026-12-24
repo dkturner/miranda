@@ -6,5 +6,5 @@ from .miranda_motor.__main__ import main
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args or (args[0].startswith("-") and args[0] not in ("-h", "--help")):
-        args.insert(0, "watch")
+        args.insert(0, "preview" if "--myodyssey" in args else "watch")
     main(args)

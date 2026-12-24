@@ -115,9 +115,13 @@ def inference(checkpoint, device, skill, level, seed):
 
 
 def policy_step(env, actor):
+    return controller_step(env, lambda: actor(env.observe()))
+
+
+def controller_step(env, control):
     @torch.no_grad()
     def action():
-        raw = actor(env.observe())
+        raw = control()
         r, f, end, ok = env.step(raw)
         return dict(
             done=bool((f | end).item()),

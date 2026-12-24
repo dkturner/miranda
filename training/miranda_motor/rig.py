@@ -12,7 +12,14 @@ FLOOR = -0.008931
 
 
 class Rig:
-    def __init__(self, with_hands=True):
+    def __init__(self, with_hands=True, terrain="flat"):
+        self.terrain = []
+        if terrain == "steps":
+            # Low rectangular rises on the forward walking path, in metres.
+            for front, depth, height in ((0.32, 0.38, 0.035), (0.70, 0.48, 0.07), (1.18, 0.4, 0.035)):
+                self.terrain.append(((0., -front - depth/2, FLOOR + height/2), (1.4, depth, height)))
+        elif terrain != "flat":
+            raise ValueError(f"Unknown terrain {terrain}")
         spec = json.loads((HOME / "miranda.json").read_text())
         self.bind = {
             k: np.array(v) for k, v in json.loads((HOME / "landmarks.json").read_text()).items()
@@ -182,6 +189,8 @@ class Rig:
         m.add_static(
             ph.Plane(), position=(0.0, 0.0, FLOOR), contact=ph.ContactMaterial(friction=0.96)
         )
+        for center, size in self.terrain:
+            m.add_static(ph.Box(size), position=center, contact=ph.ContactMaterial(friction=0.96))
         seen = set()
         for j, (name, p, c) in enumerate(self.joints):
             hinge = m.add_joint(

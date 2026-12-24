@@ -130,6 +130,8 @@ class View:
             stage.add(_box(scene, (6, 0.015, 0.001), (0, y, FLOOR + 0.0005), (0.29, 0.36, 0.39)))
         for x in (-1.5, 1.5):
             stage.add(_box(scene, (0.025, 200, 0.001), (x, 0, FLOOR + 0.0005), (0.22, 0.53, 0.53)))
+        for center, size in rig.terrain:
+            stage.add(_box(scene, size, center, (0.44, 0.35, 0.25)))
         nodes = [lights, stage, scene.load_blender(Path(asset))]
         self.boxes = False
         self.human = rig.human
@@ -212,21 +214,27 @@ class View:
                 self.chart.draw(frame)
 
 
-def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background=None):
+def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background=None, myodyssey=False, terrain="flat"):
     """Play the selected skill; a watched run publishes new actors every update."""
     from .course import Course, NAMES
     from .dashboard import LossHistory, REFRESH_SECONDS
     from .policy import Agent
-    from .runner import load, policy_step
+    from .runner import load, policy_step, controller_step
     from .world import Simulator
 
     if not Path(asset).is_file():
         raise FileNotFoundError(f"Preview requires the Blender asset at {asset}")
+    if myodyssey:
+        if __package__ == "miranda_motor":
+            from myodyssey_adapter.controller import Controller, weights_path
+        else:
+            from ..myodyssey_adapter.controller import Controller, weights_path
+        checkpoint = weights_path(checkpoint)
     checkpoint = Path(checkpoint)
     latest = watch_run / "latest.pt" if watch_run else checkpoint
     run = watch_run or checkpoint.parent
-    follow = watch_run is not None or checkpoint.name == "latest.pt"
-    track = follow or (run / "train.jsonl").exists()
+    follow = not myodyssey and (watch_run is not None or checkpoint.name == "latest.pt")
+    track = not myodyssey and (follow or (run / "train.jsonl").exists())
     history = LossHistory(run) if track else None
     requested = skill, level
 
@@ -241,16 +249,23 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background
         return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     loaded = stamp(checkpoint) if checkpoint == latest else None
-    agent = Agent()
-    data = load(checkpoint, agent)
+    if myodyssey:
+        data = {}
+    else:
+        agent = Agent()
+        data = load(checkpoint, agent)
     skill, level = command(data)
     update = data.get("update", 0)
-    title = f"Miranda  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
+    label = f"Myodyssey on Miranda ({terrain})" if myodyssey else "Miranda"
+    title = f"{label}  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
     window = direct.Window(title=title, width=1024, height=768)
     try:
-        env = Simulator(window, 1, seed=seed)
-        actor = agent.actor.to(env.place).eval()
-        action = policy_step(env, actor)
+        env = Simulator(window, 1, seed=seed, terrain=terrain)
+        if myodyssey:
+            controller = Controller(env, checkpoint, skill, level)
+            action = controller_step(env, controller.action)
+        else:
+            action = policy_step(env, agent.actor.to(env.place).eval())
         env.seed(seed)
         env.reset([0], [skill], [level])
         view = View(window, asset, env.rig, skill, chart=track)
@@ -319,7 +334,8 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background
                 next_tick += env.dt
                 if result["done"]:
                     print(
-                        f"{NAMES[skill]}    {result['tick'] * env.dt:.2f} s    success {bool(result['success'])}",
+                        f"{label}  {NAMES[skill]}  {result['tick'] * env.dt:.2f} s  "
+                        f"forward {env.state['forward'].item():+.2f} m  success {bool(result['success'])}",
                         flush=True,
                     )
                     restart_at = time.monotonic() + 0.55

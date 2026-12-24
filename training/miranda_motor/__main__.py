@@ -9,7 +9,7 @@ from .course import LEVELS, NAMES
 
 
 def main(argv=None):
-    root = argparse.ArgumentParser(description="Miranda whole-body motor learning")
+    root = argparse.ArgumentParser(description="Miranda whole-body motor learning. Use python -m training --myodyssey for the comparison preview.")
     sub = root.add_subparsers(dest="cmd", required=True)
     here = Path(__file__).resolve().parents[1]
     watch = sub.add_parser("watch", help="resume background training and watch latest.pt (default via python -m training)")
@@ -64,7 +64,12 @@ def main(argv=None):
             p.add_argument("--energy", type=float, default=0.04)
             p.add_argument("--lr", type=float, default=1.0e-5)
         if cmd in ("preview", "export", "evaluate"):
-            p.add_argument("checkpoint")
+            if cmd == "preview":
+                p.add_argument("checkpoint", nargs="?", help="Miranda checkpoint or optional local Myodyssey weights")
+                p.add_argument("--myodyssey", action="store_true", help="preview the released Myodyssey policy on Miranda")
+                p.add_argument("--terrain", choices=("flat", "steps"), default="flat")
+            else:
+                p.add_argument("checkpoint")
             p.add_argument("--level", type=float, choices=LEVELS, default=0.0)
             p.add_argument(
                 "--skill",
@@ -72,7 +77,7 @@ def main(argv=None):
                 default="stand",
             )
         if cmd in ("preview", "export"):
-            p.add_argument("--asset", required=True)
+            p.add_argument("--asset", default=str(here.parent / "app/assets/miranda.blend"), required=cmd == "export")
     a = root.parse_args(argv)
     for key in ("updates", "steps", "eval_every", "eval_lanes", "epochs", "mini", "lanes", "lr"):
         if getattr(a, key, 1) <= 0:
@@ -102,7 +107,11 @@ def main(argv=None):
         if a.cmd == "export":
             export_motion(*params, a.output)
         else:
-            preview(*params)
+            if not a.myodyssey and not a.checkpoint:
+                root.error("preview requires a checkpoint or --myodyssey")
+            if a.myodyssey and a.skill not in ("stand", "crouch", "walk", "run"):
+                root.error("Myodyssey comparison supports stand, crouch, walk and run")
+            preview(*params, myodyssey=a.myodyssey, terrain=a.terrain)
 
 
 if __name__ == "__main__":

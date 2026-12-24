@@ -37,14 +37,14 @@ def vertical(q):
 class Simulator:
     dt = DT
 
-    def __init__(self, device, n, backend="auto", seed=1, noise=0.005):
+    def __init__(self, device, n, backend="auto", seed=1, noise=0.005, terrain="flat"):
         self.device = device
         self.n = n
         self.place = compute_device(device, backend)
         self.shared = self.place.type == "cuda"
         self.seed(seed)
         self.noise = noise
-        self.rig = r = Rig()
+        self.rig = r = Rig(terrain=terrain)
         # Leave room for load-induced settling above the support. The free
         # object's bottom remains exactly flush with the physical tabletop.
         r.support[0][2] -= 0.015
@@ -55,7 +55,7 @@ class Simulator:
             if hasattr(self.solver, "reserve_max_contacts"):
                 self.solver.reserve_max_contacts()
             else:
-                self.solver.reserve_contacts(8 * math.comb(len(r.names) + 2, 2))
+                self.solver.reserve_contacts(8 * math.comb(len(r.names) + 2 + len(r.terrain), 2))
         self.cmd = tensor.Tensor(
             device, (n, self.j), host_visible=not self.shared, cuda_shared=self.shared
         )
@@ -209,7 +209,13 @@ class Simulator:
         self.com_relative = (com * self.mass[None, :, None]).sum(1) / self.mass.sum() - xyz
         up = vertical(p[:, :, 3:])
         self.up = up[:, :2]
-        gap = pos[:, :, 2] - (up.abs() * self.half).sum(2) - FLOOR
+        bottom = pos[:, :, 2] - (up.abs() * self.half).sum(2)
+        gap = bottom - FLOOR
+        for center, size in r.terrain:
+            above = ((pos[:, :, 0] - center[0]).abs() <= size[0] / 2) & (
+                (pos[:, :, 1] - center[1]).abs() <= size[1] / 2)
+            ground_gap = bottom - (center[2] + size[2] / 2)
+            gap = torch.where(above, torch.minimum(gap, ground_gap), gap)
         foot_gap = gap[:, self.feet]
         self.load = torch.where(foot_gap < 0.018, self.force[:, self.feet, 2].clamp_min(0.0), 0.0)
         contact = self.load.sum(2) > 6.0

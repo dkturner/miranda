@@ -38,6 +38,28 @@ Resume restores training settings, optimiser, actor, critic, random sampling sta
 
 Version 1 motor checkpoints upgrade automatically when loaded for preview, evaluation, transfer or resume. Existing joint channels retain their weights and optimiser moments. The two new joints start with neutral mean commands. Resumed training writes version 2 at its next checkpoint.
 
+## Preview Myodyssey on Miranda
+
+From the repository root in the training environment, run the two previews with the same skill, terrain, difficulty and seed.
+
+```sh
+python -m training --myodyssey --skill walk --terrain steps --level 0 --seed 713
+python -m training preview training/runs/foundation/latest.pt --skill walk --terrain steps --level 0 --seed 713
+```
+
+The comparison accepts `stand` (default), `crouch`, `walk` and `run`. Both previews default to a flat floor. The optional steps are 3.5–7 cm high and perturb the same reference gait. The terminal prints elapsed simulated time, forward displacement and the task verdict at each reset.
+
+The sibling package `training/myodyssey_adapter` runs NJIT's released tracking policy and muscle geometry on CPU, with Miranda's usual Hotfish simulation and Blender skin. It uses Miranda's motion targets for six future reference frames and measures her live pelvis and hinge state. Source forward kinematics reconstructs the tracked body landmarks. The 11×11 heightmap samples the same boxes that Hotfish collides with. The adapter converts each of the 354 excitations into opposing pulls on Miranda's corresponding joints using learned moment arms, anatomical force capacity and a bind-pose joint mapping. Miranda's fingers, neck and head have no matching source actuators and receive no policy drive. This measures transfer to Miranda's body at her 60 Hz control rate. The authors' tracking scores use their own body, reference clips and a 100 Hz controller. [Myodyssey code and paper](https://github.com/NJITBioDynamics/myodyssey)
+
+On a fresh training environment, install the optional inference dependencies once:
+
+```sh
+python -m pip install mujoco huggingface_hub pyyaml
+python -m pip install --no-deps -r training/myodyssey_adapter/requirements.txt
+```
+
+The preview uses `training/runs/myodyssey/myodyssey_policy.pt` if present. Otherwise it downloads the pinned terrain-capable release into the Hugging Face cache. For an offline checkpoint at another location, use `python -m training preview --myodyssey /path/to/myodyssey_policy.pt`. [Official weights](https://huggingface.co/BioDynamicsLab-NJIT/myodyssey-fullbody)
+
 ## What learns
 
 There are 31 actuated hinges with 62 opposing virtual muscles. These are joint-space contractile pairs with approximate length and velocity curves. They do not model individual anatomical tendons, wrapping, biarticular moment arms or independently articulated fingers. Each hand has a wrist, a thumb pad and a coupled four-finger pad. Separate neck and skull boxes articulate at the neck base (pitch) and skull base (yaw). The initial manipulation task uses the left hand.

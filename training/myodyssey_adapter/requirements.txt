@@ -1,0 +1,2 @@
+myodyssey @ git+https://github.com/NJITBioDynamics/myodyssey.git@58dbad8e3bec8954e1e8c5637683e60c25390fec
+musclemimic-models==1.0.6
