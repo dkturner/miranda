@@ -173,13 +173,15 @@ def train(args):
     run = Path(args.run)
     from filelock import FileLock
     run.mkdir(exist_ok=True, parents=True)
-    with FileLock(run / ".trainer.lock", timeout=0):
-        _train(args, run)
+    from .dashboard import trainer_session
+    with FileLock(run / ".trainer.lock", timeout=0), trainer_session(run) as stop:
+        _train(args, run, stop)
 
 
-def _train(args, run):
+def _train(args, run, stop):
+    from .dashboard import CONTROL_DIR
     latest = run / "latest.pt"
-    if not args.resume and any(p.name not in (".trainer.lock", "trainer.log") for p in run.iterdir()):
+    if not args.resume and any(p.name not in (".trainer.lock", "trainer.log", CONTROL_DIR) for p in run.iterdir()):
         raise FileExistsError("Use a new --run directory or supply --resume")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
@@ -316,7 +318,7 @@ def _train(args, run):
             with (run / "train.jsonl").open("a", encoding="utf-8") as out:
                 print(line, file=out)
             print(line, flush=True)
-            if course.complete:
+            if course.complete or stop.exists():
                 break
     finally:
         dev.wait_idle()

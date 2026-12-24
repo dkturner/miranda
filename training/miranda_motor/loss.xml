@@ -1,5 +1,5 @@
 <canvas vsize="1024,768" scale="bestfit" stylesheet="loss.css">
-  <rectangle class="panel" position="16,16" size="310,190">
+  <rectangle class="panel" position="16,16" size="310,${panelHeight}">
     <text class="snapshot" position="12,8" size="286,24">${snapshot}</text>
     <text class="metric" position="12,34" size="286,24">${metric}</text>
     <plot position="10,63" size="286,119" data="${history}">
@@ -7,5 +7,10 @@
       <axis name="Y" source="${value}"/>
       <line class="loss" points="${step},${value}"/>
     </plot>
+    <rectangle visibility="${controls}" position="10,184" size="290,70">
+      <text class="status" position="2,0" size="286,22">${serviceStatus}</text>
+      <button position="0,26" size="140,38" onclick="${startTraining}" disabled="${startDisabled}">Start training</button>
+      <button position="148,26" size="140,38" onclick="${stopTraining}" disabled="${stopDisabled}">Stop training</button>
+    </rectangle>
   </rectangle>
 </canvas>

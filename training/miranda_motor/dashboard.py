@@ -4,6 +4,7 @@ import math
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from collections import deque
 from pathlib import Path
 
@@ -14,17 +15,26 @@ HERE = Path(__file__).resolve().parents[1]
 REFRESH_SECONDS = 30.
 
 
-def writer_active(run):
+def writer_locked(run):
     try:
         with FileLock(run / ".trainer.lock", timeout=0):
             pass
     except Timeout:
         return True
+    return False
+
+
+def find_trainer(run):
     # Trainers started before the per-run lock was introduced can still be
     # running during an upgrade. Resolve their --run relative to their own cwd.
-    for proc in psutil.process_iter(["name", "cmdline"]):
-        argv = proc.info["cmdline"] or []
-        if "python" not in (proc.info["name"] or "").lower() or "-m" not in argv:
+    for proc in psutil.process_iter(["name"]):
+        if "python" not in (proc.info["name"] or "").lower():
+            continue
+        try:
+            argv = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        if "-m" not in argv:
             continue
         args = argv[argv.index("-m") + 1:]
         if (len(args) < 2 or args[0] not in ("miranda_motor", "training", "training.miranda_motor")
@@ -36,14 +46,13 @@ def writer_active(run):
             if path is not None:
                 try:
                     if (Path(proc.cwd()) / path).resolve() == run:
-                        return True
+                        return proc
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-    return False
+    return None
 
 
-def start_worker(run, data, backend):
-    mode = data.get("course", {}).get("mode", "base")
+def start_worker(run, mode, backend):
     command = [sys.executable, "-m", "training", "train" if mode == "base" else "tune",
                "--run", str(run), "--backend", backend, "--until-complete"]
     if mode == "full":
@@ -61,6 +70,120 @@ def start_worker(run, data, backend):
     return child
 
 
+CONTROL_DIR = ".trainer-control"
+
+
+def session_path(run, proc):
+    # A request addressed to a previous process cannot stop its replacement.
+    return run / CONTROL_DIR / f"{proc.pid}-{round(proc.create_time() * 1_000_000)}"
+
+
+@contextmanager
+def trainer_session(run):
+    session = session_path(run, psutil.Process())
+    session.parent.mkdir(exist_ok=True)
+    session.touch(exist_ok=False)
+    stop = session.with_suffix(".stop")
+    try:
+        yield stop
+    finally:
+        session.unlink(missing_ok=True)
+        stop.unlink(missing_ok=True)
+
+
+class TrainingService:
+    def __init__(self, run, backend="auto"):
+        self.run = run.resolve()
+        self.backend = backend
+        self.child = None
+        self.process = None
+        self.stopping = None
+        self.error = None
+        self.checkpoint_stamp = None
+        self.mode = "base"
+        self.complete = False
+        self.status = "Stopped"
+
+    def _read_course(self):
+        from .course import Course
+        import torch
+        latest = self.run / "latest.pt"
+        if latest.is_file():
+            stat = latest.stat()
+            stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            if stamp != self.checkpoint_stamp:
+                course = Course()
+                course.__dict__.update(torch.load(latest, map_location="cpu", weights_only=True)["course"])
+                self.mode, self.complete = course.mode, course.complete
+                self.checkpoint_stamp = stamp
+        else:
+            self.mode, self.complete, self.checkpoint_stamp = "base", False, None
+
+    def refresh(self):
+        if self.child is not None and (code := self.child.poll()) is not None:
+            if code not in (0, 75) and self.stopping is None:
+                self.error = f"Trainer exited ({code}) · see trainer.log"
+            self.child = None
+        try:
+            if self.process is None or not self.process.is_running() or self.process.status() == psutil.STATUS_ZOMBIE:
+                self.process = find_trainer(self.run)
+            if self.process is not None:
+                session = session_path(self.run, self.process)
+                if self.process == self.stopping or session.with_suffix(".stop").exists():
+                    self.status = "Stopping…"
+                elif session.is_file():
+                    self.status = "Running"
+                elif self.child is not None:
+                    self.status = "Starting…"
+                else:
+                    self.status = "Running"
+                return
+        except psutil.NoSuchProcess:
+            self.process = None
+        if self.child is not None or writer_locked(self.run):
+            self.status = "Starting…"
+            return
+        self.stopping = None
+        self._read_course()
+        self.status = "Curriculum complete" if self.complete else self.error or "Stopped"
+
+    @property
+    def can_start(self):
+        return self.status == "Stopped" or (self.error is not None and self.status == self.error)
+
+    def start(self):
+        self.refresh()
+        if self.can_start:
+            try:
+                self.child = start_worker(self.run, self.mode, self.backend)
+                self.error = None
+                self.status = "Starting…"
+            except OSError as err:
+                self.status = self.error = f"Start failed · {err.strerror}"
+
+    def stop(self):
+        self.refresh()
+        if self.status != "Running":
+            return
+        proc = self.process
+        try:
+            session = session_path(self.run, proc)
+            if session.is_file():
+                session.rename(session.with_suffix(".stop"))
+            elif find_trainer(self.run) == proc:
+                # Pre-control trainers can resume from their last completed update.
+                proc.terminate()
+            else:
+                return
+            self.stopping = proc
+            self.status = "Stopping…"
+        except (psutil.NoSuchProcess, FileNotFoundError):
+            self.refresh()
+        except (psutil.AccessDenied, PermissionError):
+            self.error = "Permission denied stopping trainer"
+            print(self.error, file=sys.stderr, flush=True)
+
+
 def watch(args):
     from .preview import preview
     from .course import NAMES
@@ -68,21 +191,8 @@ def watch(args):
     run.mkdir(parents=True, exist_ok=True)
     checkpoint = run / "latest.pt"
     seed_actor = checkpoint if checkpoint.exists() else HERE / "initial.pt"
-
-    def background(data):
-        if data.get("course"):
-            from .course import Course
-            course = Course()
-            course.__dict__.update(data["course"])
-            if course.complete:
-                return None
-        if writer_active(run):
-            print(f"Attached to trainer for {run}", flush=True)
-            return None
-        return start_worker(run, data, args.backend)
-
     preview(seed_actor, args.asset, None if args.skill is None else NAMES.index(args.skill),
-            args.level, args.seed, watch_run=run, background=background)
+            args.level, args.seed, watch_run=run, backend=args.backend)
 
 
 class LossHistory:

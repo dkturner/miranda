@@ -168,7 +168,7 @@ class View:
         self.side = skill in (2, 3)
         self.closeup = False
 
-    def draw(self, poses, bindings=None):
+    def draw(self, poses, bindings=None, events=None):
         poses = poses[: len(self.skin.centers)]
         if not _valid(poses):
             return
@@ -192,7 +192,7 @@ class View:
                 for skeleton in self.skeletons:
                     skeleton.record(frame)
             if self.chart is not None:
-                self.chart.update(frame, bindings)
+                self.chart.update(frame, bindings, events)
             self.graph.prepare_projection(frame)
             self.light.draw(frame)
             self.stage.draw(frame)
@@ -214,10 +214,10 @@ class View:
                 self.chart.draw(frame)
 
 
-def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background=None, myodyssey=False, terrain="flat"):
+def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="auto", myodyssey=False, terrain="flat"):
     """Play the selected skill; a watched run publishes new actors every update."""
     from .course import Course, NAMES
-    from .dashboard import LossHistory, REFRESH_SECONDS
+    from .dashboard import LossHistory, REFRESH_SECONDS, TrainingService
     from .policy import Agent
     from .runner import load, policy_step, controller_step
     from .world import Simulator
@@ -271,7 +271,12 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background
         view = View(window, asset, env.rig, skill, chart=track)
         if skill == REACH:
             view.goal = env.extension.target[0].detach().cpu().numpy().copy()
-        worker = background(data) if background else None
+        service = TrainingService(run, backend) if track and (watch_run or (run / "latest.pt").is_file()) else None
+        events = None
+        if service:
+            events = {"startTraining": service.start, "stopTraining": service.stop}
+            if watch_run:
+                service.start()
         next_refresh = time.monotonic() + REFRESH_SECONDS
         next_history = 0.
         bindings = None
@@ -299,8 +304,8 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background
                     next_history = 0.
             if history is not None and now >= next_history:
                 next_history = now + 1.
-                if worker is not None and worker.poll() not in (None, 0, 75):
-                    raise RuntimeError(f"Background trainer exited with {worker.returncode}. See {run / 'trainer.log'}")
+                if service:
+                    service.refresh()
                 history.poll()
                 bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  Model {update}")
 
@@ -339,7 +344,12 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, background
                         flush=True,
                     )
                     restart_at = time.monotonic() + 0.55
-            view.draw(env.poses[0].detach().cpu().numpy(), bindings)
+            if bindings is not None:
+                bindings.update(panelHeight=260 if service else 190, controls=bool(service),
+                                serviceStatus=service.status if service else "",
+                                startDisabled=not (service and service.can_start),
+                                stopDisabled=not (service and service.status == "Running"))
+            view.draw(env.poses[0].detach().cpu().numpy(), bindings, events)
             time.sleep(max(0.0, 1 / 45 - (time.monotonic() - now)))
     finally:
         window.wait_idle()

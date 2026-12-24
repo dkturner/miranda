@@ -32,3 +32,38 @@ class HistoryTests(unittest.TestCase):
             replacement.replace(history.path)
             history.poll()
             self.assertEqual(list(history.points), [dict(step=1, value=-0.125)])
+
+
+class ServiceTests(unittest.TestCase):
+    def test_attached_stop_is_scoped_to_worker_and_run(self):
+        import psutil
+        from unittest.mock import patch
+        from miranda_motor.dashboard import TrainingService, trainer_session
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            other = run / "other"
+            other.mkdir()
+            with trainer_session(run) as stop, trainer_session(other) as other_stop:
+                proc = psutil.Process()
+                with patch.object(proc, "terminate", side_effect=AssertionError("expected cooperative stop")), \
+                     patch("miranda_motor.dashboard.find_trainer", return_value=proc), \
+                     patch("miranda_motor.dashboard.start_worker") as spawn:
+                    panel = TrainingService(run)
+                    panel.start()
+                    spawn.assert_not_called()
+                    panel.stop()
+                    self.assertTrue(stop.exists())
+                    self.assertFalse(other_stop.exists())
+                    self.assertEqual(panel.status, "Stopping…")
+                    panel.start()
+                    spawn.assert_not_called()
+            self.assertFalse(stop.exists())
+            with patch("miranda_motor.dashboard.find_trainer", return_value=None), \
+                 patch("miranda_motor.dashboard.start_worker") as spawn:
+                spawn.return_value.poll.return_value = None
+                panel = TrainingService(run)
+                panel.start()
+                panel.start()
+                # The child is starting and doesn't yet hold the writer lock.
+                spawn.assert_called_once_with(run.resolve(), "base", "auto")
