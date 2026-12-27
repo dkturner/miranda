@@ -137,6 +137,49 @@ class WalkingServiceTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_hud_reports_all_eight_success_rates_at_displayed_level(self):
+        import json
+        from miranda_motor.course import NAMES
+        from miranda_motor import dashboard
+        with tempfile.TemporaryDirectory() as directory:
+            history = LossHistory(Path(directory))
+            checks = [dict(skill=action, level=d, success=i / 8 if d == .5 else 1., marker_error_m=.05)
+                      for d in (.5, 0.) for i, action in enumerate(NAMES)]
+            history.path.write_text(json.dumps(dict(update=75, validation=checks)) + "\n")
+            history.poll()
+            hud = history.bindings("Walk", "walk", .5)
+            self.assertTrue(hud["showValidation"])
+            xml = Path(dashboard.__file__).with_name("loss.xml").read_text()
+            for action, rate in zip(NAMES, ("0%", "12.5%", "25%", "37.5%", "50%", "62.5%", "75%", "87.5%"), strict=True):
+                self.assertEqual(hud[action + "Rate"], rate)
+                self.assertIn("${" + action + "Rate}", xml)
+            self.assertEqual(history.bindings("Stand", "stand", 0.)["standRate"], "100%")
+            self.assertFalse(history.bindings("Specialist")["showValidation"])
+
+    def test_old_loss_cutoff_and_per_skill_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = LossHistory(Path(directory))
+            history.path.write_text(
+                '{"update":319,"actor_steps":1,"loss":0.0121,"supervised_updates":1,"supervised_loss":0.2017}\n'
+                '{"update":320,"actor_steps":0,"value_mse":0.014,"validation":['
+                '{"skill":"stand","level":0,"marker_error_m":0.033,"success":0.75},'
+                '{"skill":"walk","level":0,"marker_error_m":0.251,"success":0}]}\n')
+            history.poll()
+            stand = history.bindings("Stand", "stand", 0.)
+            self.assertEqual(stand["history"], [dict(step=319, value=.2017)])
+            self.assertIn("Gait supervision", stand["metric"])
+            self.assertIn("75% passed", stand["validationText"])
+            self.assertEqual(stand["walkRate"], "0%")
+            self.assertEqual(stand["runRate"], "—")
+            self.assertIn("25.1 cm", history.bindings("Walk", "walk", 0.)["validationText"])
+            self.assertFalse(history.bindings("Stand", "stand", .5)["showValidation"])
+            with history.path.open("a") as stream:
+                stream.write('{"update":321,"actor_steps":2,"actor_loss":0.32,"loss":0.33,'
+                             '"supervised_updates":2,"supervised_loss":0.31}\n')
+            history.poll()
+            self.assertEqual(list(history.points), [dict(step=321, value=.33)])
+            self.assertIn("Eval 320", history.bindings("Stand", "stand", 0.)["validationText"])
+
     def test_partial_records_and_transition_to_ppo_loss(self):
         with tempfile.TemporaryDirectory() as directory:
             history = LossHistory(Path(directory))

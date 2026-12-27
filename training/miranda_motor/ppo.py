@@ -107,9 +107,9 @@ def optimizer(agent, lr):
 def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervised_loss=None):
     obs, raw, old, adv, ret, mu, sigma = batch
     active = True
-    actor_steps = 0
+    actor_losses = []
     supervised = []
-    history = []
+    value_losses = []
     for _ in range(epochs):
         for idx in torch.randperm(len(obs), device=obs.device).split(mini):
             loss_v = (agent.value(obs[idx]) - ret[idx]).square().mean()
@@ -125,18 +125,19 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervise
                     active = float(kl) < 1.5 * kl_target
                 if active:
                     gain = torch.minimum(adv[idx] * ratio, adv[idx] * ratio.clamp(0.8, 1.2))
-                    loss = loss - gain.mean() - 0.0001 * dist.entropy().mean()
+                    actor_loss = -gain.mean() - 0.0001 * dist.entropy().mean()
                     if supervised_loss is not None:
                         auxiliary = supervised_loss(agent.actor)
-                        loss = loss + auxiliary
+                        actor_loss = actor_loss + auxiliary
                         supervised.append(auxiliary.detach())
-                    actor_steps += 1
+                    actor_losses.append(actor_loss.detach())
+                    loss = loss + actor_loss
             opt.zero_grad(set_to_none=True)
             loss.backward()
             for group in opt.param_groups:
                 torch.nn.utils.clip_grad_norm_(group["params"], 1.0, error_if_nonfinite=True)
             opt.step()
-            history.append(torch.stack((loss.detach(), loss_v.detach())))
+            value_losses.append(loss_v.detach())
     with torch.no_grad():
         prior = Independent(Normal(mu, sigma, validate_args=False), 1)
         kl = float(kl_divergence(prior, agent.actor.distribution(obs)).mean())
@@ -148,8 +149,13 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervise
                 lr * (0.67 if kl > kl_target * 1.5 else 1.16 if kl < kl_target * 0.5 else 1.0),
             ),
         )
-    loss, mse = torch.stack(history).mean(0).tolist()
-    stats = dict(kl=kl, actor_steps=actor_steps, loss=loss, value_mse=mse, lr=lr)
+    # The KL cutoff leaves the critic running. Skipped actor minibatches
+    # have no policy or supervision measurement and must not count as zeros.
+    mse = float(torch.stack(value_losses).mean())
+    stats = dict(kl=kl, actor_steps=len(actor_losses), critic_steps=len(value_losses), value_mse=mse, lr=lr)
+    if actor_losses:
+        stats["actor_loss"] = float(torch.stack(actor_losses).mean())
+        stats["loss"] = stats["actor_loss"] + 0.5 * mse
     if supervised_loss is not None:
         stats["supervised_updates"] = len(supervised)
         if supervised:

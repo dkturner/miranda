@@ -78,8 +78,8 @@ def main(argv=None):
             g.add_argument("--resume", action="store_true")
             if cmd == "train":
                 p.add_argument("--gait-supervision-every", type=int, metavar="UPDATES",
-                               help="Refresh recruitment and physical corrections every N PPO updates "
-                                    "(default: 32, or the saved interval on resume, 0 disables gait supervision including warm-up)")
+                               help="Refresh gait and standing examples every N PPO updates "
+                                    "(default: 32, or the saved interval on resume, 0 disables both and gait warm-up supervision)")
                 p.add_argument("--walk-launch", action="store_true",
                                help="Fit an optional walking-start candidate and test it in physics before PPO")
                 p.add_argument("--calibrate-handoff", action="store_true", help="Screen the current resumed marker actor again and apply its best additional gain")

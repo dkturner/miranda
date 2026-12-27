@@ -413,10 +413,14 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 history.poll()
                 progress = (f"Pretraining {data['pretrain_update']}/{data['settings']['pretrain_steps']}"
                             if data.get("phase") == "marker_pretrain" else f"Model {update}")
-                bindings.update(history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}"))
+                label = f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}"
+                bindings.update(history.bindings(label, None if specialist else NAMES[skill], level))
                 if specialist:
                     energy = read_energy(run, data.get("walk_energy", DEFAULT_WALK_ENERGY))
                 bindings.update(walking_hud(data, energy, bool(service)))
+                if bindings["showValidation"]:
+                    bindings["controlsY"] += 116
+                    bindings["panelHeight"] += 116
                 bindings["targetY"] = 24 + bindings["panelHeight"]
 
             for event in window.input_events():

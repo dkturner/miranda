@@ -9,5 +9,7 @@ button:hover { background: #446c67; }
 button:disabled { color: #93a3a3; background: #29373a; }
 .weight { color: #edf2ec; font-size: 16px; }
 .effort { color: #b8ddcb; font-size: 14px; }
+.rates { background: #1e3033; border-radius: 5px; }
+.rate { color: #8aded0; font-size: 14px; }
 checkbox { color: #edf2ec; font-size: 16px; }
 checkbox:checked { color: #8df6fa; background: #12636a; }

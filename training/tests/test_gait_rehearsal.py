@@ -83,10 +83,32 @@ class RehearsalTests(unittest.TestCase):
         batch = (x, target, log, torch.ones(6), torch.zeros(6))
         skipped = ppo.update(agent, opt, (*batch, target+10, std), epochs=1, supervised_loss=auxiliary)
         self.assertEqual(skipped["supervised_updates"], 0)
+        self.assertNotIn("loss", skipped)
         auxiliary.assert_not_called()
         ran = ppo.update(agent, opt, (*batch, target, std), epochs=1, supervised_loss=auxiliary)
         self.assertEqual(ran["supervised_updates"], 1)
         self.assertGreater(ran["supervised_loss"], 0.)
+
+    def test_critic_only_steps_do_not_dilute_actor_loss(self):
+        from torch.distributions import Independent, Normal
+
+        agent = Agent()
+        agent.actor.distribution = lambda x: Independent(Normal(agent.actor(x), torch.ones(9)), 1)
+        agent.value = lambda x: agent.critic(x).squeeze(1)
+        opt = ppo.optimizer(agent, 1.e-4)
+        x = torch.zeros(4, 2)
+        with torch.no_grad():
+            dist = agent.actor.distribution(x)
+            mu = dist.mean.clone()
+            mu[1:] += 10  # Only the first minibatch passes the KL check.
+            batch = (x, dist.mean, dist.log_prob(dist.mean), torch.zeros(4), torch.arange(4.), mu, dist.stddev)
+        with patch.object(torch, "randperm", return_value=torch.arange(4)):
+            stats = ppo.update(agent, opt, batch, epochs=1, mini=1,
+                               supervised_loss=lambda actor: torch.tensor(.35))
+        self.assertEqual((stats["actor_steps"], stats["critic_steps"]), (1, 4))
+        actor_loss = .35 - .0001 * float(dist.entropy().mean())
+        self.assertAlmostEqual(stats["actor_loss"], actor_loss, places=6)
+        self.assertAlmostEqual(stats["loss"], actor_loss + .5 * stats["value_mse"], places=6)
 
     def test_supervision_runs_at_interval_and_reprices_after_resume(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as mocks:

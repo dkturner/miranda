@@ -637,7 +637,13 @@ def _train(args, run, stop):
 
             if saved_gait.get("version") != RecruitmentReplay.version:
                 saved_gait = {}
-            gait_replay = RecruitmentReplay(env, saved_gait.get("examples"))
+            standing = saved_gait.get("standing")
+            seed_path = run / "standing-replay.pt"
+            if standing is None and saved_gait and seed_path.is_file():
+                # Bootstrap older shared runs from a previously verified actor.
+                # Subsequent resumes use only the checkpoint's own replay.
+                standing = torch.load(seed_path, map_location="cpu", weights_only=True)
+            gait_replay = RecruitmentReplay(env, saved_gait.get("examples"), standing)
             gait_update = saved_gait.get("update")
 
         evaluator = None
@@ -658,7 +664,8 @@ def _train(args, run, stop):
                                             completed - gait_update >= args.gait_supervision_every):
                 draw = args.seed + 93041 + completed
                 try:
-                    examples, gait_report = collect_shared_gait(agent.actor, env, args, draw, stop.exists)
+                    examples, gait_report = collect_shared_gait(
+                        agent.actor, env, args, draw, stop.exists, standing=gait_replay.standing, level=level)
                 except InterruptedError:
                     save_training(agent, opt, course, completed, args, rng, env, latest,
                                   gait_supervision=gait_replay.checkpoint(gait_update))
@@ -671,6 +678,7 @@ def _train(args, run, stop):
                                     supervised_loss=gait_replay.loss if gait_replay else None)
             if gait_replay is not None:
                 train_info["supervised_examples_in_replay"] = len(gait_replay)
+                train_info["standing_examples_in_replay"] = len(gait_replay.standing)
             if gait_report is not None:
                 train_info["gait_collection"] = gait_report
             row = dict(

@@ -7,6 +7,25 @@
       <axis name="Y" source="${value}"/>
       <line class="loss" points="${step},${value}"/>
     </plot>
+    <text class="effort" visibility="${showValidation}" position="12,184" size="286,22">${validationText}</text>
+    <rectangle class="rates" visibility="${showValidation}" position="10,207" size="290,88">
+      <text class="effort" position="8,4" size="70,20">Stand</text>
+      <text class="rate" position="82,4" size="60,20">${standRate}</text>
+      <text class="effort" position="8,24" size="70,20">Crouch</text>
+      <text class="rate" position="82,24" size="60,20">${crouchRate}</text>
+      <text class="effort" position="8,44" size="70,20">Walk</text>
+      <text class="rate" position="82,44" size="60,20">${walkRate}</text>
+      <text class="effort" position="8,64" size="70,20">Run</text>
+      <text class="rate" position="82,64" size="60,20">${runRate}</text>
+      <text class="effort" position="154,4" size="70,20">Grasp</text>
+      <text class="rate" position="228,4" size="60,20">${graspRate}</text>
+      <text class="effort" position="154,24" size="70,20">Reach</text>
+      <text class="rate" position="228,24" size="60,20">${reachRate}</text>
+      <text class="effort" position="154,44" size="70,20">Stairs</text>
+      <text class="rate" position="228,44" size="60,20">${stairsRate}</text>
+      <text class="effort" position="154,64" size="70,20">Look</text>
+      <text class="rate" position="228,64" size="60,20">${lookRate}</text>
+    </rectangle>
     <rectangle visibility="${walkControls}" position="10,184" size="290,${walkHeight}">
       <text class="weight" position="2,7" size="204,24">${energyText}</text>
       <button position="208,0" size="36,34" onclick="${lessEnergy}" disabled="${lessEnergyDisabled}">−</button>

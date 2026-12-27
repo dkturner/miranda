@@ -364,8 +364,8 @@ def reference_examples(env, stop):
     return torch.cat(observations), commands
 
 
-def collect_shared_gait(actor, rollout_env, args, seed, stop):
-    """Run the walking teacher independently of the mixed-skill rollout lanes."""
+def collect_shared_gait(actor, rollout_env, args, seed, stop, *, standing, level):
+    """Collect training examples independently of rollout and validation lanes."""
     from .marker_world import MarkerSimulator
 
     with torch.random.fork_rng(devices=[rollout_env.place] if rollout_env.shared else []):
@@ -373,6 +373,8 @@ def collect_shared_gait(actor, rollout_env, args, seed, stop):
         env = MarkerSimulator(rollout_env.device, lanes, args.backend, seed, args.noise)
         reference, commands = reference_examples(env, stop)
         examples, _, _, report = _gait_examples(actor, env, seed, stop=stop, energy=args.energy, plan=commands)
+        env.walk_motion = None
+        report["standing"] = standing.collect(actor, env, level, seed + 2**30, stop)
         report.update(recruitment_frames=len(reference), physical_replay_frames=0)
         if examples is None:
             return (reference, commands), report

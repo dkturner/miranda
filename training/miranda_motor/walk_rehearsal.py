@@ -3,6 +3,7 @@ import torch
 
 from .walk_launch import _action_error
 from .muscle import excitation
+from .standing_rehearsal import StandingReplay
 
 
 def leg_joints(rig):
@@ -63,13 +64,19 @@ class RecruitmentReplay(GaitReplay):
     """Teach both pulls and their signed difference through the deployed decoder."""
     version = 2
 
+    def __init__(self, env, saved=None, standing=None):
+        super().__init__(env, saved)
+        self.standing = StandingReplay(self.device, standing)
+
     def loss(self, actor):
         # PPO's joint log probability sums over actions. Sum over the
         # supervised joints too so recruitment survives gradient clipping.
-        return self.mean_loss(actor) * (len(self.channels) // 3)
+        gait = self.mean_loss(actor) * (len(self.channels) // 3)
+        return gait + self.standing.loss(actor) if self.standing else gait
 
     def checkpoint(self, update):
-        return dict(version=self.version, update=update, examples=self.examples)
+        return dict(version=self.version, update=update, examples=self.examples,
+                    standing=self.standing.levels)
 
     def mean_loss(self, actor):
         prediction, target = self.sample(actor)

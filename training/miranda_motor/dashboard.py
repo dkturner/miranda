@@ -215,6 +215,7 @@ class LossHistory:
         self.identity = None
         self.points = deque(maxlen=120)
         self.metric = None
+        self.validation = {}
 
     def poll(self):
         try:
@@ -228,6 +229,7 @@ class LossHistory:
                 self.offset = 0
                 self.points.clear()
                 self.metric = None
+                self.validation.clear()
                 self.identity = identity
             stream.seek(self.offset)
             for line in stream:
@@ -238,8 +240,21 @@ class LossHistory:
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
                     continue
+                if row.get("phase") == "marker_pretrain":
+                    self.validation.clear()
+                elif isinstance(row.get("validation"), list):
+                    self.validation = {
+                        (result["skill"], result["level"]): (row["update"], result)
+                        for result in row["validation"] if "marker_error_m" in result
+                    }
+                if row.get("actor_steps") == 0:
+                    continue
                 metric = "marker_rmse_m" if row.get("phase") == "marker_pretrain" else (
                     "loss" if "loss" in row else "value_mse")
+                # Older journals averaged the actor over critic-only steps too.
+                # Only the separately recorded supervision mean is comparable.
+                if metric == "loss" and "supervised_updates" in row and "actor_loss" not in row:
+                    metric = "supervised_loss"
                 if metric not in row or not math.isfinite(row[metric]):
                     continue
                 value = row[metric]
@@ -252,9 +267,24 @@ class LossHistory:
                     self.points.pop()
                 self.points.append(dict(step=row["update"], value=value))
 
-    def bindings(self, label):
+    def bindings(self, label, skill=None, level=None):
+        from .course import NAMES
+
         name = {"marker_rmse_m": "Pretraining marker RMS (m)",
+                "supervised_loss": "Gait supervision",
                 "combined_loss": "PPO + supervision",
                 "value_mse": "Critic loss (MSE)"}.get(self.metric, "PPO loss")
         value = f"{name}   {self.points[-1]['value']:.4g}" if self.points else "Waiting for training loss"
-        return dict(snapshot=label, metric=value, history=list(self.points))
+        rates = {}
+        for action in NAMES:
+            check = self.validation.get((action, level))
+            rates[action + "Rate"] = f"{100 * check[1]['success']:.4g}%" if check else "—"
+        validation = ""
+        if (skill, level) in self.validation:
+            step, result = self.validation[skill, level]
+            validation = (f"Eval {step}  ·  {rates[skill + 'Rate']} passed  ·  "
+                          f"{100 * result['marker_error_m']:.1f} cm mean")
+        elif skill is not None and any(d == level for _, d in self.validation):
+            validation = f"Validation success  ·  Level {level:g}"
+        return dict(snapshot=label, metric=value, history=list(self.points),
+                    showValidation=bool(validation), validationText=validation, **rates)
