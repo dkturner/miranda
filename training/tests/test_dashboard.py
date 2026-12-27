@@ -6,6 +6,30 @@ from pathlib import Path
 from miranda_motor.dashboard import LossHistory
 
 
+class TrackingCameraTests(unittest.TestCase):
+    def test_subject_motion_preserves_the_orbited_view(self):
+        from unittest.mock import Mock, patch
+        import numpy as np
+        from miranda_motor.preview import TrackingCamera
+
+        graph = Mock()
+        # A rotated view with a user pan and zoom, in Hotfish column order.
+        local = np.array([[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.],
+                          [.25, -.5, -3., 1.]])
+        graph.view.return_value = local.tolist()
+        camera = TrackingCamera(graph)
+        with patch("miranda_motor.preview.pyscene.OrbitControl") as control:
+            for focus in (np.zeros(3), np.array([2., -3., 1.]), np.zeros(3)):
+                camera.update(focus, (0., -4., 0.))
+                world_view = graph.camera.call_args.args[0]
+                np.testing.assert_allclose(np.r_[focus, 1.] @ world_view, local[3])
+            control.assert_called_once_with(graph, 4.)
+            control.return_value.frame.assert_not_called()
+            camera.update(focus, (2., 0., 0.), allow_input=False)
+            control.return_value.frame.assert_called_once_with((0., 0., 0.), 2.)
+            control.return_value.update.assert_called_with(allow_input=False)
+
+
 class TargetOverlayTests(unittest.TestCase):
     def test_overlay_projects_all_markers_and_only_marks_real_sites(self):
         from types import SimpleNamespace

@@ -4,6 +4,7 @@ import torch
 
 from .course import LEVELS, NAMES
 from .marker_clips import Landmarks, animation, animation_pose, grip_apertures, target_motion, LOOKAHEAD_TICKS, STAIRS, LOOK, STAIR_X
+from .marker_clips import SETTLE_TICKS, settled_ticks
 from .tasks import STAND, WALK, RUN, GRASP
 from .marker_reward import locomotion_rate, momentum_rate, tracking_rate
 from .walking_support import link_frames
@@ -50,6 +51,7 @@ class MarkerSimulator(Simulator):
         self.velocity_slot = 0
         self.impulse_start = torch.zeros_like(self.task.age)
         self.lookahead_ticks = self.lengths.new_tensor((1, *LOOKAHEAD_TICKS))
+        self.settle_offsets = torch.arange(SETTLE_TICKS + 1, device=self.place)
         self.lookahead_clips = self.clips[:, :, self.sites.lookahead_sites, :]
         self.command_skill = torch.zeros_like(self.task.skill)
         self.clip_ids = torch.zeros_like(self.task.skill)
@@ -111,11 +113,15 @@ class MarkerSimulator(Simulator):
         self.error_sum[ids] = self.pinch_hold[ids] = 0.
 
     def targets(self, tick):
-        tick = torch.minimum(tick, self.task.horizon)
-        xyz = self.clips[self.clip_ids, tick] + self.clip_shift[:, None]
+        return self.target_frames(tick[:, None])[:, 0]
+
+    def target_frames(self, ticks):
+        """Requested markers at one or more ticks per lane, including object offsets."""
+        tick = torch.minimum(ticks, self.task.horizon[:, None])
+        xyz = self.clips[self.clip_ids[:, None], tick] + self.clip_shift[:, None, None]
         blend = (tick * self.dt / .5).clamp(0, 1)
-        offset = self.hand_shift * (blend.square()*(3-2*blend))[:, None]
-        xyz[:, self.grasp_sites] += offset[:, None]
+        offset = self.hand_shift[:, None] * (blend.square()*(3-2*blend))[..., None]
+        xyz[:, :, self.grasp_sites] += offset[:, :, None]
         return xyz
 
     def upcoming_motion(self):
@@ -169,7 +175,9 @@ class MarkerSimulator(Simulator):
         previous.copy_(velocity)
         self.velocity_slot = (self.velocity_slot + 1) % self.impulse_ticks
         failed = self.task.failed(self.state)
-        target, actual = self.targets(self.task.age), self.positions()
+        frames = self.target_frames(self.task.age[:, None] - 1 + self.settle_offsets)
+        self.last_settled_energy = torch.where(settled_ticks(frames)[:, 0], self.last_energy, 0.)
+        target, actual = frames[:, 1], self.positions()
         if self.walk_motion is not None:
             self.last_upper_body_excess = self.walk_motion.measure(before, actual, self.clip_ids, self.task.age)
         dist = (target - actual).norm(dim=-1)

@@ -126,6 +126,34 @@ def _marker(scene, color):
     return marker
 
 
+class TrackingCamera:
+    """Orbit in coordinates relative to the moving subject."""
+    def __init__(self, graph):
+        self.graph = graph
+        self.orbit = None
+        self.preset = None
+
+    def update(self, focus, offset, *, allow_input=True):
+        if self.preset != offset:
+            self.graph.camera(offset, (0., 0., 0.))
+            distance = np.linalg.norm(offset)
+            if self.orbit is None:
+                self.orbit = pyscene.OrbitControl(self.graph, distance)
+            else:
+                # frame() ends an active drag, so only call it on a preset change.
+                self.orbit.frame((0., 0., 0.), distance)
+            self.preset = offset
+        else:
+            self.graph.camera(self.local_view)
+        self.orbit.update(allow_input=allow_input)
+        self.local_view = self.graph.view()
+        # Hotfish returns columns. Apply the world-to-subject translation
+        # only for rendering, keeping pan and zoom independent of tracking.
+        view = np.array(self.local_view)
+        view[3, :3] -= focus @ view[:3, :3]
+        self.graph.camera(view.tolist())
+
+
 class View:
     def __init__(self, device, asset, rig, skill, target=None, *, chart=False, sites=None):
         self.device = device
@@ -170,6 +198,7 @@ class View:
         )
         self.skeletons = [self.graph.rig(2, i) for i in range(self.graph.rig_count(2))]
         self.skin = Skin(rig, self.skeletons)
+        self.camera = TrackingCamera(self.graph) if isinstance(device, direct.Window) else None
         self.chart = None
         self.overlay = None
         if chart or sites is not None:
@@ -206,7 +235,10 @@ class View:
             target = self.goal
             offset = (0.54, -0.75, 0.41)
         self.focus = target if self.focus is None else 0.75 * self.focus + 0.25 * target
-        self.graph.camera(self.focus + offset, self.focus)
+        if self.camera is None:
+            self.graph.camera(self.focus + offset, self.focus)
+        else:
+            self.camera.update(self.focus, offset, allow_input=not self.device.mouse_buttons().left_pressed())
         with direct.DrawScope(self.device) as frame:
             if self.target is not None:
                 frame.render_pass(self.pass_)
@@ -306,7 +338,9 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     skill, level = command(data)
     update = data.get("update", 0)
     label = f"Myodyssey on Miranda ({terrain})" if myodyssey else "Miranda"
-    title = f"{label}  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  Space pause    R restart    V camera    G grip    B boxes    Esc exit"
+    title = (f"{label}  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  "
+             "Middle drag orbit    Shift+drag pan    Scroll zoom    Home recenter    "
+             "Space pause    R restart    V view    G grip    B boxes    Esc exit")
     window = direct.Window(title=title, width=1024, height=768)
     try:
         world = Simulator if myodyssey else simulator_for(agent)
@@ -398,6 +432,8 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     restart_at = now
                 if key.key == direct.Key.V:
                     view.side = not view.side
+                if key.key == direct.Key.HOME:
+                    view.camera.preset = None
                 if key.key == direct.Key.G:
                     view.closeup = not view.closeup
                 if key.key == direct.Key.B:

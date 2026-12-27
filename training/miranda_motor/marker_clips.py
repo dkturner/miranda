@@ -19,6 +19,8 @@ STAIR_X = 4.0
 MARKER_COUNT = 20
 LOOKAHEAD_TICKS = (round(.100 / DT), round(.250 / DT))
 LOOKAHEAD_NAMES = ("foot.L", "foot.R", "pelvis")
+SETTLE_TICKS = round(.1 / DT)
+STAND_LOWER_SECONDS = .8
 
 # Mean angles (rad) after four seconds under gravity with the torso fixed
 # and both arms fully released in Hotfish, clipped to the hinge limits.
@@ -26,6 +28,18 @@ RELAXED_ARM = {
     "shoulder01": .597, "upperarm01": .194, "lowerarm01": .150,
     "wrist": .067, "finger1-1": .340, "finger3-1": -.400,
 }
+
+
+def settled_ticks(targets):
+    """One flag per transition with 100 ms of stationary targets from its start.
+
+    Include the transition being scored. The remaining lookahead distinguishes
+    a hold from a brief pause. Clip endpoints repeat their last target.
+    """
+    delta = targets[:, 1:] - targets[:, :-1]
+    # Allow a micrometre of rounding error in world-space positions.
+    still = delta.square().sum(-1).amax(-1) <= 1.e-12
+    return still.unfold(1, SETTLE_TICKS, 1).all(-1)
 
 
 def target_motion(frames):
@@ -143,7 +157,7 @@ def animation_pose(rig, skill, level, *, balance=True):
         q[:, rig.index("head")] = np.arctan2(x, 1.0)
         q[:, rig.index("neck01")] = -np.arctan2(z, np.hypot(1.0, x))
     if skill == STAND:
-        blend = _smooth(t / .8)
+        blend = _smooth(t / STAND_LOWER_SECONDS)
         for side in (".L", ".R"):
             for joint, angle in RELAXED_ARM.items():
                 q[:, rig.index(joint + side)] = angle * blend

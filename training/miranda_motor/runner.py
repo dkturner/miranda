@@ -81,6 +81,7 @@ def evaluate(actor, env, skill, d, seed, energy, *, stand_commands=False, walk_o
     live = torch.ones(n, dtype=torch.bool, device=env.place)
     totals = torch.zeros(n, device=env.place)
     joules = totals.clone()
+    charged = totals.clone()
     arms = totals.clone()
     result = {}
     gait = isinstance(env, MarkerSimulator) and NAMES[skill] in ("walk", "run")
@@ -104,7 +105,8 @@ def evaluate(actor, env, skill, d, seed, energy, *, stand_commands=False, walk_o
         else:
             obs = env.observe()
         r, f, end, ok = env.step(actor(obs))
-        totals += ppo.reward(env, r, f, ok, energy) * live
+        totals += ppo.reward(env, r, f, ok, energy, walk_objective=walk_objective) * live
+        charged += ppo.charged_energy(env, walk_objective=walk_objective) * live
         joules += env.last_energy * live
         arms += env.last_arm * live
         if gait:
@@ -138,6 +140,7 @@ def evaluate(actor, env, skill, d, seed, energy, *, stand_commands=False, walk_o
                 seconds=secs,
                 reward_per_s=totals / secs,
                 power_proxy=joules / secs,
+                penalized_power_w=charged / secs,
                 arm_hold_proxy=arms / secs,
             )
             if isinstance(env, MarkerSimulator):
@@ -154,7 +157,7 @@ def evaluate(actor, env, skill, d, seed, energy, *, stand_commands=False, walk_o
                         mechanical_power_w=work_energy / secs,
                         holding_power_w=(joules-work_energy) / secs,
                         arm_power_w=arm_energy / secs,
-                        effort_cost_per_s=effort_cost_rate(joules/secs, excess_distance/secs, energy),
+                        effort_cost_per_s=effort_cost_rate(charged/secs, excess_distance/secs, energy),
                         two_touchdowns=(survived_steps >= 2).float(),
                         three_touchdowns=(survived_steps >= 3).float(),
                         four_touchdowns=(survived_steps >= 4).float(),
@@ -341,6 +344,7 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
         terms = windows.terms(controller, holdout)
         return dict(validation_objective=float(terms.objective(weight)),
                     validation_rmse_m=float(terms.marker_mse.sqrt()),
+                    validation_penalized_power_kw=float(terms.penalized_power_kw),
                     validation_holding_j=float(terms.holding_j), validation_work_j=float(terms.work_j),
                     validation_power_kw=float(terms.mean_power_kw))
 
@@ -437,7 +441,8 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
             write_progress(run, dict(phase="marker_pretrain", update=step, ppo_update=ppo_update,
                                      pretrain_energy=weight, objective=float(loss.detach()),
                                      marker_rmse_m=float(terms.marker_mse.detach().sqrt()),
-                                     power_kw=float(terms.mean_power_kw.detach()), **metrics,
+                                     power_kw=float(terms.mean_power_kw.detach()),
+                                     penalized_power_kw=float(terms.penalized_power_kw.detach()), **metrics,
                                      **({"initial_validation_rmse_m": baseline["validation_rmse_m"],
                                          "initial_validation_power_kw": baseline["validation_power_kw"]} if step == 1 else {})))
         if stopping:

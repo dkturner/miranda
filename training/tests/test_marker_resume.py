@@ -39,7 +39,7 @@ class Windows:
     def terms(self, actor, batch):
         loss = actor.feedback[0].weight.square().mean()
         return SimpleNamespace(objective=lambda weight: loss, marker_mse=loss,
-                               holding_j=loss, work_j=loss, mean_power_kw=loss)
+                               holding_j=loss, work_j=loss, mean_power_kw=loss, penalized_power_kw=loss)
 
 
 class ResumeTests(unittest.TestCase):

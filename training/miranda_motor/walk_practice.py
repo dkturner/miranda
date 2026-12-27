@@ -278,7 +278,7 @@ class WalkPractice:
             two_feet = env.state["contact"].all(1)
             drift = .17 * two_feet * (lateral_gap/.16).clamp_max(1.)
             walking_rate = tracking + form + placement - drift
-            reward = (ppo.reward(env, rate + walking*walking_rate, failed, ok, energy)
+            reward = (ppo.reward(env, rate + walking*walking_rate, failed, ok, energy, walk_objective=True)
                       + walking*(landing + passing + catch))
             walk = student & walking
             valid_motion = ~env.bad & torch.isfinite(env.last_upper_body_excess)

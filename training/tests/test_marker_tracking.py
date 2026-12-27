@@ -10,6 +10,34 @@ from miranda_motor.rig import Rig
 
 
 class MarkerTracking(unittest.TestCase):
+    def test_whole_pose_settles_after_arm_lowering_and_respects_grasp_offsets(self):
+        from types import SimpleNamespace
+        from miranda_motor.marker_clips import SETTLE_TICKS, settled_ticks
+        from miranda_motor.marker_world import MarkerSimulator
+        from miranda_motor.tasks import STAND
+
+        rig = Rig()
+        stand = torch.from_numpy(animation(rig, Landmarks(rig), STAND, 0.))
+        env = SimpleNamespace(clips=torch.stack((stand, stand[-1:].expand_as(stand))),
+                              clip_ids=torch.tensor([0, 1]), clip_shift=torch.zeros(2, 3),
+                              hand_shift=torch.tensor([[0., 0., 0.], [.1, 0., 0.]]),
+                              grasp_sites=[4, 16, 18], dt=1/60,
+                              task=SimpleNamespace(horizon=torch.tensor([90, 90])))
+        ticks = torch.arange(90 + SETTLE_TICKS).expand(2, -1)
+        mask = settled_ticks(MarkerSimulator.target_frames(env, ticks))
+        self.assertEqual(mask.shape, (2, 90))
+        torch.testing.assert_close(mask[0], torch.arange(90) >= 48)
+        torch.testing.assert_close(mask[1], torch.arange(90) >= 30)
+
+    def test_brief_pause_is_not_a_hold(self):
+        from miranda_motor.marker_clips import SETTLE_TICKS, settled_ticks
+
+        targets = torch.zeros(1, 2*SETTLE_TICKS + 1, MARKER_COUNT, 3)
+        targets[:, SETTLE_TICKS:, 0, 1] = .01
+        mask = settled_ticks(targets)
+        self.assertFalse(mask[0, :-1].any())
+        self.assertTrue(mask[0, -1])
+
     def test_standing_variants_settle_into_relaxed_arms(self):
         from miranda_motor.pretrain import animation_variants
         from miranda_motor.tasks import STAND
@@ -20,7 +48,8 @@ class MarkerTracking(unittest.TestCase):
             with self.subTest(clip=i):
                 arms = q[:, rig.arm_joints]
                 np.testing.assert_allclose(arms[0], 0.)
-                np.testing.assert_allclose(arms[len(q)*2//3:] - arms[-1], 0.)
+                # Even the randomized gaze settles before the final hold.
+                np.testing.assert_allclose(q[len(q)*2//3:] - q[-1], 0.)
                 pose = sites.forward(rig, q[-1:], root[-1:])[0]
                 for side in (".L", ".R"):
                     shoulder = pose[sites.names.index("shoulder" + side)]

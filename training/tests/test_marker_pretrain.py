@@ -166,6 +166,7 @@ class MarkerPretraining(unittest.TestCase):
     def test_energy_cost_reaches_actor_and_keeps_marker_units(self):
         windows = self.windows
         pose, velocity, targets, load = windows.sample(8, 81)
+        targets = targets[:, :1].expand_as(targets).clone()
         batch = pose, velocity, targets, load._replace(activation=torch.zeros_like(load.activation),
                                                        pull=torch.zeros_like(load.pull))
         raw = torch.zeros(93, requires_grad=True)
@@ -189,3 +190,11 @@ class MarkerPretraining(unittest.TestCase):
         delta = 1e-3 * grad / grad.norm()
         measured = weight * (terms(delta).mean_power_kw - terms(-delta).mean_power_kw) / .002
         torch.testing.assert_close(measured, grad.norm(), atol=2e-6, rtol=.05)
+
+        # One moving finger cancels both holding and work penalties for the
+        # entire body. Physical power and tracking error are still measured.
+        targets[:, :, -1, 0] += torch.arange(TARGET_FRAMES) * .001
+        moving = terms(raw.detach())
+        self.assertGreater(float(moving.mean_power_kw), 0.)
+        self.assertEqual(float(moving.penalized_power_kw), 0.)
+        torch.testing.assert_close(moving.objective(weight), moving.marker_mse)

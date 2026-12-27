@@ -7,12 +7,18 @@ from torch.distributions import Independent, Normal, kl_divergence
 from .muscle import DT
 
 
-def reward(env, rate, failed, ok, energy):
+def charged_energy(env, *, walk_objective=False):
+    # The separate walking specialist retains its continuous effort price.
+    joules = env.last_energy if walk_objective else getattr(env, "last_settled_energy", env.last_energy)
+    return joules.clamp(0, 5000).masked_fill(env.bad, 0.)
+
+
+def reward(env, rate, failed, ok, energy, *, walk_objective=False):
     # Integrate the rate once. Energy is already integrated by the muscle loop.
     utility = torch.where(failed, -torch.ones_like(rate), DT * rate + 0.5 * ok.float())
     # Valid fall ticks consumed muscle energy too. An invalid solver step has
     # no usable work measurement and already receives the terminal penalty.
-    joules = env.last_energy.clamp(0, 5000).masked_fill(env.bad, 0.)
+    joules = charged_energy(env, walk_objective=walk_objective)
     return utility - energy * joules / 1000
 
 
@@ -62,12 +68,13 @@ def collect(agent, env, course, rng, steps, energy):
                 env.bad,
                 dist.mean,
                 dist.stddev,
+                charged_energy(env),
             )
         )
         reset = ids[done.cpu().numpy()]
         if len(reset):
             env.reset(reset, *course.sample(env.n, rng, reset))
-    obs, raw, old, val, rew, done, fail, ok, joule, arms, bad, mean, std = [
+    obs, raw, old, val, rew, done, fail, ok, joule, arms, bad, mean, std, charged = [
         torch.stack(x) for x in zip(*buf)
     ]
     adv = advantages(rew, val, done, agent.value(env.observe()))
@@ -81,6 +88,7 @@ def collect(agent, env, course, rng, steps, energy):
         successes=int(ok.sum()),
         invalid=int(bad.sum()),
         power_proxy=float(joule.mean() / DT),
+        penalized_power_w=float(charged.mean() / DT),
         arm_hold_proxy=float(arms.mean() / DT),
     )
     return tuple(x.flatten(0, 1) for x in (obs, raw, old, adv, returns, mean, std)), stats

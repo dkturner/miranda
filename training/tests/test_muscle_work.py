@@ -35,3 +35,11 @@ class MuscleEnergyTests(unittest.TestCase):
                               bad=torch.tensor([False, False, True]))
         r = reward(env, torch.ones(3), torch.tensor([False, True, True]), torch.zeros(3), .5)
         torch.testing.assert_close(r, torch.tensor([DT-.04, -1.04, -1.]))
+
+    def test_shared_energy_price_only_applies_to_settled_lanes(self):
+        env = SimpleNamespace(last_energy=torch.full((3,), 80.),
+                              last_settled_energy=torch.tensor([0., 80., 0.]),
+                              bad=torch.zeros(3, dtype=torch.bool))
+        trial = env, torch.ones(3), torch.tensor([False, False, True]), torch.zeros(3), .5
+        torch.testing.assert_close(reward(*trial), torch.tensor([DT, DT-.04, -1.]))
+        torch.testing.assert_close(reward(*trial, walk_objective=True), torch.tensor([DT-.04, DT-.04, -1.04]))

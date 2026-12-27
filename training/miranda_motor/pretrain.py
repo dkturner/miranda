@@ -6,9 +6,11 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .course import LEVELS, NAMES
+from .gait import _smooth
 from .tasks import GRASP, STAND, WALK
 from .transfer import REACH
-from .marker_clips import animation_pose, grip_apertures, target_motion, LOOKAHEAD_TICKS, TREADS
+from .marker_clips import (animation_pose, grip_apertures, settled_ticks, target_motion,
+                           LOOKAHEAD_TICKS, STAND_LOWER_SECONDS, TREADS)
 from .rig import FLOOR
 from .marker_world import marker_observation
 from .muscle import DT, INNER
@@ -25,13 +27,18 @@ class WindowLoss(NamedTuple):
     marker_mse: torch.Tensor
     holding_j: torch.Tensor
     work_j: torch.Tensor
+    settled_j: torch.Tensor
 
     @property
     def mean_power_kw(self):
         return (self.holding_j + self.work_j) / (1000 * WINDOW * DT)
 
+    @property
+    def penalized_power_kw(self):
+        return self.settled_j / (1000 * WINDOW * DT)
+
     def objective(self, weight):
-        return self.marker_mse + weight * self.mean_power_kw
+        return self.marker_mse + weight * self.penalized_power_kw
 
 
 class InitialState(NamedTuple):
@@ -87,6 +94,11 @@ def animation_variants(rig, skill):
                 continue
             names.extend(name + side for name in ("shoulder01", "upperarm01", "lowerarm01"))
         for name in names:
+            if skill == STAND:
+                # A continuously wandering gaze would prevent the entire
+                # target pose from ever entering its resting phase.
+                q[:, rig.index(name)] += rng.uniform(-.24, .24) * _smooth(time * DT / STAND_LOWER_SECONDS)
+                continue
             wave = np.sin(2*np.pi*phase*rng.uniform(.4, 1.8) + rng.uniform(-np.pi, np.pi))
             amplitude = rng.uniform(.06, .24) * np.sin(np.pi*phase)**2
             q[:, rig.index(name)] += wave * amplitude
@@ -508,8 +520,7 @@ class MarkerWindows:
         pairs = self.pairs
         reference, active, pull, contacts = state.reference, state.activation, state.pull, state.contacts
         predicted = []
-        holding_j = q.new_zeros(len(q))
-        work_j = torch.zeros_like(holding_j)
+        holding, work = [], []
         preview_targets = targets[:, :, self.lookahead_sites, :]
         for tick in range(WINDOW + 1):
             rot, shift = self.frames(q)
@@ -534,6 +545,7 @@ class MarkerWindows:
             # Use the same excitation filter and force law as the live muscles.
             torque = 0.
             mean_pull = 0.
+            holding_j = 0.
             for _ in range(INNER):
                 active = torch.lerp(active, excitation, pairs.alpha)
                 command, watts, pull = pairs.contraction(reference, active, q, sensed_qd)
@@ -554,10 +566,11 @@ class MarkerWindows:
             base = (self.eye + (skew + .5 * (skew @ skew)) / denominator) @ base
             next_q = (q + DT * v[:, 6:]).clamp(pairs.lo, pairs.hi)
             # The reduced solver advances the joint once per control tick.
-            work_j = work_j + pairs.active_work(mean_pull, next_q - q).sum(1)
+            holding.append(holding_j)
+            work.append(pairs.active_work(mean_pull, next_q - q).sum(1))
             v = torch.cat((v[:,:6], torch.where((next_q <= pairs.lo) | (next_q >= pairs.hi), 0., v[:,6:])), 1)
             q = next_q
-        return torch.stack(predicted, 1), holding_j, work_j
+        return torch.stack(predicted, 1), torch.stack(holding, 1), torch.stack(work, 1)
 
     def predict(self, actor, batch):
         positions, _, _ = self.rollout(actor, batch)
@@ -570,7 +583,10 @@ class MarkerWindows:
         grip_error = grip_apertures(positions) - grip_apertures(labels)
         # Treat each hand opening as a further tracked Cartesian distance.
         distances = torch.cat((residual.square().sum(-1), grip_error.square()), dim=-1)
-        return WindowLoss(distances.mean(), holding_j.mean(), work_j.mean())
+        settled = settled_ticks(batch[2])[:, :WINDOW]
+        charged = torch.where(settled, holding_j + work_j, 0.)
+        return WindowLoss(distances.mean(), holding_j.sum(1).mean(), work_j.sum(1).mean(),
+                          charged.sum(1).mean())
 
     def loss(self, actor, batch, energy_weight=DEFAULT_ENERGY_WEIGHT):
         return self.terms(actor, batch).objective(energy_weight)

@@ -30,7 +30,8 @@ def _groups(env, seed):
 
 
 @torch.no_grad()
-def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, keep_anchors=False, plan=None):
+def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, keep_anchors=False,
+            plan=None, settled_only=False):
     ids = np.arange(env.n)
     env.seed(seed)
     for stride in (False, True):
@@ -117,7 +118,8 @@ def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, kee
         target = env.targets(env.task.age)
         error = (env.positions()[:,ref_sites] - target[:,ref_sites]).norm(dim=-1)
         slip = contact_slip(env.state, env.load.sum(2))
-        cost = effort_cost_rate(env.last_energy / env.dt, env.last_upper_body_excess, energy)
+        joules = env.last_settled_energy if settled_only else env.last_energy
+        cost = effort_cost_rate(joules / env.dt, env.last_upper_body_excess, energy)
         # Mean marker errors and pelvis speed are compared over the same 0.6s
         # physical window. A surviving correction can also rescue a failed control.
         rate = (8. * error[:,:2].mean(1) + 4. * error[:,2:4].mean(1) + 8. * error[:,4]
@@ -288,8 +290,10 @@ def _gait_examples(actor, env, seed, *, stop, energy, holdout=False, plan=None):
     widths = np.where((np.arange(env.n)//2) % 2 == 0, 24, 48)
     horizon = int(env.lengths[WALK*len(LEVELS)])
     start = np.minimum(start, horizon - widths - 12 - prefix)
-    baseline = _branch(actor, env, seed, start, prefix, widths, 0., energy, stop, keep_anchors=holdout)
-    alternatives = [_branch(actor, env, seed, start, prefix, widths, blend, energy, stop, plan=plan)
+    baseline = _branch(actor, env, seed, start, prefix, widths, 0., energy, stop, keep_anchors=holdout,
+                       settled_only=plan is not None)
+    alternatives = [_branch(actor, env, seed, start, prefix, widths, blend, energy, stop, plan=plan,
+                             settled_only=plan is not None)
                     for blend in (.25, .65)]
     winner = _select(baseline, alternatives)
     accepted = (winner >= 0).nonzero().flatten()
