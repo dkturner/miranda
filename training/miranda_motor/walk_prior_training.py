@@ -15,20 +15,42 @@ from .walk_cycle import CyclicStepTeacher
 from .walk_transfer import _support_state, transfer_segments
 
 
-def demonstration_mask(history, heading, lateral, dt, full_recoveries=None):
-    """Admit straight in-bounds states and independently validated weight transfers."""
+def demonstration_mask(history, heading, lateral, dt, *, pelvis_up, completed, recovery_lanes):
+    """Select commands whose observed physical outcome remains upright and supported."""
     _, transfers, _ = transfer_segments(history, dt)
-    live = history[:, :, 0].bool()
+    # A reset following the first fall supplies no observations for this trial.
+    live = history[:, :, 0].bool().cummin(0).values
+    height, torso_up = history[:, :, 5:7].unbind(2)
+    upright = live & (height >= .82) & (torso_up >= .82) & (pelvis_up >= .82)
+    # Inputs precede each recorded outcome by one tick. Both sides of the
+    # labelled action must be usable, including after a brief loss of posture.
+    pre_upright = torch.cat((torch.ones_like(upright[:1]), upright[:-1]))
+    loaded = history[:, :, 7:9].sum(2) >= .25
     straight = (heading.abs() <= np.deg2rad(35.)) & (lateral.abs() <= .20)
-    keep = live & (straight | transfers)
-    if full_recoveries is not None:
-        # Only surviving recovery rollouts can supply the sparse final second.
-        # Require an upright pelvis and a loaded sole on each extra frame.
-        last_second = torch.arange(len(live), device=live.device) >= round(3. / dt)
-        upright = (history[:, :, 5] >= .82) & (history[:, :, 6] >= .85)
-        loaded = history[:, :, 7:9].sum(2) >= .25
-        keep |= live & last_second[:, None] & full_recoveries & upright & loaded
-    return keep, transfers & live
+    nt = len(live)
+    hold = max(1, round(.18 / dt))
+    if nt <= hold:
+        empty = torch.zeros_like(live)
+        return empty, empty
+
+    # Require an actual follow-through. At a completed clip endpoint the last
+    # full observed window provides the evidence for the remaining few labels.
+    ticks = torch.arange(nt, device=live.device)
+    windows = (ticks + hold < nt)[:, None] | completed
+    start = ticks.clamp_max(nt - 1 - hold)
+    def window(field):
+        return field.unfold(0, hold + 1, 1)[start]
+    h = window(height)
+    supported = (window(loaded).float().mean(-1) >= .5)
+    settled = (window(upright).all(-1) & supported &
+               (h.amin(-1) >= h[..., 0] - .06))
+    # Independently verified transfers and the last second of complete
+    # recovery trials may be off the intended line. They still need to
+    # demonstrate a healthy physical outcome over the same window.
+    late_recovery = (ticks[:, None] * dt >= 3.) & completed & recovery_lanes & loaded
+    clean = pre_upright & upright & windows & settled
+    keep = clean & (window(straight).all(-1) | transfers | late_recovery)
+    return keep, keep & transfers
 
 
 @torch.no_grad()
@@ -39,7 +61,7 @@ def cycle_examples(env, seed, stop):
     env.reset(ids, np.full(env.n, WALK), np.zeros(env.n))
     live = torch.ones_like(env.task.age, dtype=torch.bool)
     steps = torch.zeros_like(env.task.step_count)
-    inputs, targets, history, heading, lateral = [], [], [], [], []
+    inputs, targets, history, heading, lateral, pelvis_up = [], [], [], [], [], []
     for tick in range(teacher.ticks):
         if stop():
             raise InterruptedError
@@ -54,6 +76,7 @@ def cycle_examples(env, seed, stop):
                                     env.state["forward"], env.target_forward(),
                                     env.state["height"] / env.rig.height, env.state["up"],
                                     *load.unbind(1), *overhang.unbind(1)), 1))
+        pelvis_up.append(env.state["pelvis_up"])
         heading.append(env.state["yaw"])
         lateral.append(env.state["lateral"])
         live = live & ~done
@@ -63,9 +86,10 @@ def cycle_examples(env, seed, stop):
         if len(ended):
             env.reset(ended, np.full(len(ended), WALK), np.zeros(len(ended)))
     history = torch.stack(history)
-    full_recoveries = teacher.recovery_lanes & history[-1, :, 0].bool() & (len(history) == teacher.ticks)
-    keep, transfers = demonstration_mask(history, torch.stack(heading), torch.stack(lateral),
-                                        env.dt, full_recoveries)
+    completed = history[-1, :, 0].bool() & (len(history) == teacher.ticks)
+    keep, transfers = demonstration_mask(history, torch.stack(heading), torch.stack(lateral), env.dt,
+                                        pelvis_up=torch.stack(pelvis_up), completed=completed,
+                                        recovery_lanes=teacher.recovery_lanes)
     return torch.stack(inputs)[keep], torch.stack(targets)[keep], keep.nonzero()[:,0], int(transfers.sum())
 
 

@@ -35,6 +35,8 @@ def main(argv=None):
                       help="Fit and tune a marker-conditioned muscle prior in real physics before PPO")
     walk.add_argument("--gait-search-every", type=int, default=32, metavar="UPDATES",
                       help="Repeat walking feedback search after this many PPO updates (0 for startup only)")
+    walk.add_argument("--gait-supervision-every", type=int, default=32, metavar="UPDATES",
+                      help="Fit gait corrections in physics on startup and every N walking updates; 0 disables fitting and replay")
     walk.add_argument("--imitation-rounds", type=int, default=0, metavar="N",
                       help="Refine the actor on physical teacher/student trajectories before PPO")
     walk.add_argument("--try-actor", metavar="FILE", action="append",
@@ -75,6 +77,9 @@ def main(argv=None):
             g.add_argument("--from", dest="source", help="Initial actor checkpoint")
             g.add_argument("--resume", action="store_true")
             if cmd == "train":
+                p.add_argument("--gait-supervision-every", type=int, metavar="UPDATES",
+                               help="Collect gait corrections for the shared marker actor every N PPO updates "
+                                    "(default: 32, or the saved interval on resume, 0 disables rehearsal)")
                 p.add_argument("--walk-launch", action="store_true",
                                help="Fit an optional walking-start candidate and test it in physics before PPO")
                 p.add_argument("--calibrate-handoff", action="store_true", help="Screen the current resumed marker actor again and apply its best additional gain")
@@ -129,6 +134,8 @@ def main(argv=None):
         root.error("--gait-search must be nonnegative")
     if getattr(a, "gait_search_every", 0) < 0:
         root.error("--gait-search-every must be nonnegative")
+    if (getattr(a, "gait_supervision_every", None) or 0) < 0:
+        root.error("--gait-supervision-every must be nonnegative")
     if a.cmd == "walk" and a.imitation_rounds < 0:
         root.error("--imitation-rounds must be nonnegative")
     if a.cmd == "walk" and a.demo_plan and a.demo_generations == 0:

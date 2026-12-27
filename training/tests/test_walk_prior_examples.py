@@ -18,13 +18,16 @@ class WalkingPriorExamples(unittest.TestCase):
         h[16:, 1, 1] = 3.
         h[:, 1, 2] = -1.
         h[:, 1, 8] = .8
+        h[:, 0, 7] = .8
         h[20:, 0, 0] = 0.
         y = torch.zeros(40, 3)
         y[:, 1] = .9
         l = torch.zeros_like(y)
         l[:, 2] = .4
-        keep, transfer = demonstration_mask(h, y, l, .05)
-        self.assertEqual(keep[:, 0].sum().item(), 20)
+        keep, transfer = demonstration_mask(h, y, l, .05, pelvis_up=torch.ones_like(y),
+                                            completed=torch.zeros(3, dtype=torch.bool),
+                                            recovery_lanes=torch.zeros(3, dtype=torch.bool))
+        self.assertEqual(keep[:, 0].sum().item(), 16)
         self.assertFalse(keep[:, 2].any())
         self.assertTrue(torch.equal(keep[:, 1], transfer[:, 1]))
         self.assertEqual(keep[:, 1].nonzero().flatten().tolist(), list(range(10, 25)))
@@ -35,11 +38,35 @@ class WalkingPriorExamples(unittest.TestCase):
         history[:, :, 5:8] = 1.
         history[7, 0, 7] = 0.
         far = torch.ones(8, 2)
-        selected, _ = demonstration_mask(history, far, far, .5, torch.tensor([True, False]))
+        endpoint = dict(pelvis_up=torch.ones(8, 2), completed=torch.ones(2, dtype=torch.bool),
+                        recovery_lanes=torch.tensor([True, False]))
+        selected, _ = demonstration_mask(history, far, far, .5, **endpoint)
         self.assertEqual(selected.nonzero().tolist(), [[6, 0]])
         history[6, 0, 6] = .3
-        selected, _ = demonstration_mask(history, far, far, .5, torch.tensor([True, False]))
+        selected, _ = demonstration_mask(history, far, far, .5, **endpoint)
         self.assertFalse(selected.any())
+
+    def test_rejects_onsets_of_pelvic_tilt_height_loss_and_flight_and_past_resets(self):
+        h = torch.zeros(16, 5, 11)
+        h[:, :, 0] = 1
+        h[:, :, 5:8] = 1
+        pelvis = torch.ones(16, 5)
+        pelvis[7, 0] = .55
+        h[7, 1, 5] = .88
+        h[5:10, 2, 7] = 0.
+        h[7, 3, 0] = 0.  # A physically reset lane appears upright again.
+        far = torch.zeros_like(pelvis)
+        keep, _ = demonstration_mask(h, far, far, .05, pelvis_up=pelvis,
+                                     completed=torch.tensor([False, False, False, False, True]),
+                                     recovery_lanes=torch.zeros(5, dtype=torch.bool))
+        self.assertFalse(keep[4:8, 0].any())
+        self.assertFalse(keep[8, 0])  # Command input still had the tilted pelvis.
+        self.assertFalse(keep[4, 1])
+        self.assertFalse(keep[4, 2])
+        self.assertFalse(keep[3:, 3].any())
+        self.assertTrue(keep[:-4, :3][0].all())
+        self.assertFalse(keep[-3:, :3].any())
+        self.assertTrue(keep[:, 4].all())
 
     def test_fits_both_physical_labels_and_reports_source_counts(self):
         x = torch.tensor([[1.], [2.]])

@@ -96,10 +96,11 @@ def optimizer(agent, lr):
     )
 
 
-def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025):
+def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervised_loss=None):
     obs, raw, old, adv, ret, mu, sigma = batch
     active = True
     actor_steps = 0
+    supervised = []
     history = []
     for _ in range(epochs):
         for idx in torch.randperm(len(obs), device=obs.device).split(mini):
@@ -117,6 +118,10 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025):
                 if active:
                     gain = torch.minimum(adv[idx] * ratio, adv[idx] * ratio.clamp(0.8, 1.2))
                     loss = loss - gain.mean() - 0.0001 * dist.entropy().mean()
+                    if supervised_loss is not None:
+                        auxiliary = supervised_loss(agent.actor)
+                        loss = loss + auxiliary
+                        supervised.append(auxiliary.detach())
                     actor_steps += 1
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -136,4 +141,9 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025):
             ),
         )
     loss, mse = torch.stack(history).mean(0).tolist()
-    return dict(kl=kl, actor_steps=actor_steps, loss=loss, value_mse=mse, lr=lr)
+    stats = dict(kl=kl, actor_steps=actor_steps, loss=loss, value_mse=mse, lr=lr)
+    if supervised_loss is not None:
+        stats["supervised_updates"] = len(supervised)
+        if supervised:
+            stats["supervised_loss"] = float(torch.stack(supervised).mean())
+    return stats

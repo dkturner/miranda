@@ -134,6 +134,15 @@ class TrainingService:
             if self.process is None or not self.process.is_running() or self.process.status() == psutil.STATUS_ZOMBIE:
                 self.process = find_trainer(self.run)
             if self.process is not None:
+                argv = self.process.cmdline()
+                if "-m" in argv and len(argv) > argv.index("-m") + 2:
+                    task = argv[argv.index("-m") + 2]
+                    if task == "walk" and self.mode != "walking":
+                        self.status = "Walking trainer is using this run"
+                        return
+                    if task in ("train", "tune") and self.mode == "walking":
+                        self.status = "Shared trainer is using this run"
+                        return
                 session = session_path(self.run, self.process)
                 if self.process == self.stopping or session.with_suffix(".stop").exists():
                     self.status = "Stopping…"
@@ -144,7 +153,7 @@ class TrainingService:
                 else:
                     self.status = "Running"
                 return
-        except psutil.NoSuchProcess:
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             self.process = None
         if self.child is not None or writer_locked(self.run):
             self.status = "Starting…"
@@ -195,17 +204,7 @@ def watch(args):
     from .course import NAMES
     run = Path(args.run).resolve()
     run.mkdir(parents=True, exist_ok=True)
-    proc = find_trainer(run)
-    walking = False
-    if proc is not None:
-        try:
-            argv = proc.cmdline()
-            walking = argv[argv.index("-m") + 2] == "walk"
-        except (ValueError, IndexError, psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-    checkpoint = run / ("walking.pt" if walking else "latest.pt")
-    skill = args.skill or ("walk" if walking else None)
-    preview(checkpoint, args.asset, NAMES.index(skill) if skill is not None else None,
+    preview(run / "latest.pt", args.asset, NAMES.index(args.skill) if args.skill is not None else None,
             args.level, args.seed, watch_run=run, backend=args.backend)
 
 

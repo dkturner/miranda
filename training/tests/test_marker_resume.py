@@ -43,6 +43,40 @@ class Windows:
 
 
 class ResumeTests(unittest.TestCase):
+    def test_shared_ppo_collects_and_resumes_gait_examples(self):
+        env = SimpleNamespace(inputs=N_OBS, actions=93, place=torch.device("cpu"), n=8,
+                              j=31, rig=SimpleNamespace(joints=[("foot.L",)] * 31), shared=False,
+                              lengths=torch.ones(24), reset=None)
+        examples = torch.ones(8, N_OBS), torch.zeros(8, 93)
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            run = Path(tmp)
+            reset = stack.enter_context(patch.object(env, "reset"))
+            stack.enter_context(patch.object(runner, "MarkerAgent", SmallAgent))
+            stack.enter_context(patch.object(runner.direct, "Device"))
+            stack.enter_context(patch.object(runner, "simulator_for", return_value=lambda *args: env))
+            study = stack.enter_context(patch("miranda_motor.walk_supervision.collect_shared_gait",
+                                              return_value=(examples, {"accepted_windows": 1})))
+            stack.enter_context(patch.object(ppo, "collect", return_value=(None, {})))
+            update = stack.enter_context(patch.object(ppo, "update", return_value={}))
+            command = ["train", "--run", tmp, "--updates", "1"]
+            main(command + ["--blank"])
+            self.assertEqual(set(reset.call_args.args[1]), set(range(8)))
+            self.assertIs(study.call_args.args[0], update.call_args.args[0].actor)
+            self.assertEqual(len(update.call_args.kwargs["supervised_loss"].__self__), 8)
+            main(command + ["--resume"])
+            study.assert_called_once()
+            self.assertEqual(len(update.call_args.kwargs["supervised_loss"].__self__), 8)
+            saved = torch.load(run / "latest.pt", weights_only=True)
+            self.assertEqual(saved["course"]["mode"], "markers")
+            self.assertEqual(saved["settings"]["gait_supervision_every"], 32)
+            self.assertEqual(saved["gait_supervision"]["update"], 0)
+            self.assertEqual(saved["update"], 2)
+            main(command + ["--resume", "--gait-supervision-every", "1"])
+            self.assertEqual(study.call_count, 2)
+            main(command + ["--resume", "--gait-supervision-every", "0"])
+            self.assertIsNone(update.call_args.kwargs["supervised_loss"])
+            self.assertFalse(any(run.glob("walking*.pt")))
+
     def test_ppo_warmup_stop_resume_and_continue_in_place(self):
         agent = SmallAgent()
         opt = ppo.optimizer(agent, 1e-6)
@@ -58,7 +92,7 @@ class ResumeTests(unittest.TestCase):
         env = SimpleNamespace(inputs=N_OBS, actions=93, place=torch.device("cpu"), n=8,
                               shared=False, device=None, lengths=torch.ones(24), reset=lambda *a: None)
 
-        def check_ppo(model, optimizer, *args):
+        def check_ppo(model, optimizer, *args, supervised_loss=None):
             self.assertFalse(any(p in optimizer.state for p in model.actor.parameters()))
             torch.testing.assert_close(optimizer.state[model.critic.weight]["exp_avg"], critic_moment)
             return {}
@@ -80,7 +114,7 @@ class ResumeTests(unittest.TestCase):
             stack.enter_context(patch.object(runner, "train", side_effect=lambda args: runner._train(args, run, stop)))
             command = ["train", "--resume", "--run", tmp, "--updates", "1"]
             stop.touch()
-            main(command + ["--pretrain-steps", "2"])
+            main(command + ["--pretrain-steps", "2", "--gait-supervision-every", "0"])
             saved = torch.load(latest, weights_only=True)
             self.assertEqual((saved["update"], saved["pretrain_update"]), (35, 1))
             self.assertEqual(saved["settings"]["pretrain_steps"], 2)

@@ -20,9 +20,11 @@ from .tasks import WALK
 from .walk_metrics import landing_tier, preserves_form, walking_score
 from .walk_practice import WalkPractice
 from .walk_settings import DEFAULT_WALK_ENERGY, read_energy, set_energy
+from .walk_rehearsal import GaitReplay
 
 
 VALIDATION_VERSION = 8
+GAIT_SUPERVISION_VERSION = 1
 
 
 @torch.no_grad()
@@ -158,6 +160,13 @@ def _train(args, run, stop, dev):
         if env.shared and "cuda_rng" in data:
             torch.cuda.set_rng_state(data["cuda_rng"], env.place)
         demo = data.get("demonstrations")
+    interval = getattr(args, "gait_supervision_every", 0)
+    supervised = data.get("gait_supervision", {}) if resume else {}
+    if interval and supervised.get("version") != GAIT_SUPERVISION_VERSION:
+        supervised = {}
+    replay_bank = GaitReplay(env, supervised.get("examples")) if interval else None
+    supervised_update = supervised.get("update")
+    supervised_price = supervised.get("energy")
     del data
 
     def checkpoint():
@@ -166,6 +175,11 @@ def _train(args, run, stop, dev):
                          launch_actor=launch.state_dict(), demonstrations=demo,
                          recovery=dict(misses=misses, comparison=[selection_seed, check_env.n, best["score"]]),
                          torch_rng=torch.get_rng_state())
+        if replay_bank is not None:
+            state["gait_supervision"] = dict(version=GAIT_SUPERVISION_VERSION, update=supervised_update,
+                                             energy=supervised_price, examples=replay_bank.examples)
+        elif supervised:
+            state["gait_supervision"] = supervised
         if env.shared:
             state["cuda_rng"] = torch.cuda.get_rng_state(env.place)
         save(state, current_path)
@@ -370,19 +384,68 @@ def _train(args, run, stop, dev):
         if candidate is not None:
             challenge(candidate, "walk_imitation_candidate")
         del start, candidate
+    def supervise_if_due():
+        nonlocal supervised_update, supervised_price
+        if replay_bank is None:
+            return False
+        if (supervised_update is not None and supervised_price == energy
+                and update - supervised_update < interval):
+            return False
+        from .walk_supervision import refine_gait
+        print(f"Supervising gait at walking update {update} with muscle cost {energy:g} points/kJ.", flush=True)
+        # Keep PPO's sampling stream independent of supervised collection/fitting.
+        devices = [env.place] if env.shared else []
+        with torch.random.fork_rng(devices=devices):
+            mentor, metadata = checkpoint_agent(best_path)
+            del metadata
+            draw = seed + 93041 + update
+            mentor.actor.to(env.place)
+            collection_env = env if env.n >= 4 else MarkerSimulator(dev, 8, args.backend, draw, noise)
+
+            def screen(actor):
+                # The selected checkpoint has already run these exact validation
+                # starts at this energy price. All fitted actors get fresh trials.
+                return best if actor is mentor.actor else measure(actor)
+
+            candidate, report, examples = refine_gait(mentor.actor, collection_env, draw, fit_steps=96,
+                                                      screen=screen, stop=stop.exists, energy=energy)
+        del mentor
+        if supervised_price != energy:
+            replay_bank.clear()
+        if examples is not None:
+            replay_bank.add(examples, draw)
+        supervised_update, supervised_price = update, energy
+        selected = candidate is not None and challenge(candidate, "walk_supervised_candidate")
+        checkpoint()
+        write_progress(run, dict(phase="walk_supervision", update=update, walk_energy=energy,
+                                 seed=draw, replay_examples=len(replay_bank), selected=selected, report=report))
+        return True
+
+    try:
+        supervise_if_due()
+    except InterruptedError:
+        return
     practice = WalkPractice(env, launch, seed + update)
     print(f"Walking specialist on {env.place}, {env.n} lanes, {env.inputs} inputs, starting at update {update}.", flush=True)
     last = None if args.updates is None else update + args.updates
     for next_update in count(update + 1):
         if stop.exists():
             break
-        if refresh_energy():
-            # Discard partial trials scored under the old price. Any checkpoint
-            # written while re-scoring still refers to the last completed update.
+        price_changed = refresh_energy()
+        try:
+            collected_examples = supervise_if_due()
+        except InterruptedError:
+            return
+        if price_changed or collected_examples:
+            # Supervision uses the rollout lanes for independent physical trials.
             practice = WalkPractice(env, launch, seed + next_update)
         update = next_update
         batch, stats = practice.collect(agent, args.steps, energy)
-        info = ppo.update(agent, opt, batch)
+        if replay_bank is not None and len(replay_bank):
+            info = ppo.update(agent, opt, batch, supervised_loss=replay_bank.loss)
+            info["supervised_examples_in_replay"] = len(replay_bank)
+        else:
+            info = ppo.update(agent, opt, batch)
         row = dict(phase="walk_ppo", update=update, walk_energy=energy, **stats, **info)
         if update % args.eval_every == 0 or update == last or stop.exists():
             summary = measure(agent.actor)

@@ -497,6 +497,14 @@ def _train(args, run, stop):
         raise ValueError("--calibrate-handoff requires a resumed marker run")
     course = course_for(mode)
     warming, newly_pretrained = plan_pretraining(args, data, marker)
+    saved_gait = {}
+    if marker:
+        if args.gait_supervision_every is None:
+            saved_settings = data.get("settings", {}) if args.resume else {}
+            args.gait_supervision_every = saved_settings.get("gait_supervision_every", 32)
+        # Recollect after a warm-up, handoff or launch changes the deployed policy.
+        if args.resume and not (newly_pretrained or requested_handoff or args.walk_launch_pending):
+            saved_gait = data.get("gait_supervision", {})
     first = 0
     if args.resume:
         if mode != data["course"]["mode"]:
@@ -595,6 +603,15 @@ def _train(args, run, stop):
                 return
             args.walk_launch_pending = False
             save_training(agent, opt, course, first, args, rng, env, latest)
+        gait_replay = None
+        gait_update = None
+        if marker and args.gait_supervision_every:
+            from .walk_rehearsal import GaitReplay
+            from .walk_supervision import collect_shared_gait
+
+            gait_replay = GaitReplay(env, saved_gait.get("examples"))
+            gait_update = saved_gait.get("update")
+
         evaluator = None
         ids = np.arange(env.n)
         env.reset(ids, *course.sample(env.n, rng))
@@ -607,8 +624,27 @@ def _train(args, run, stop):
             start = time.monotonic()
             skill, level = course.current
             stage = course.stage
+            completed = step - 1
+            gait_report = None
+            if gait_replay is not None and (gait_update is None or
+                                            completed - gait_update >= args.gait_supervision_every):
+                draw = args.seed + 93041 + completed
+                try:
+                    examples, gait_report = collect_shared_gait(agent.actor, env, args, draw, stop.exists)
+                except InterruptedError:
+                    save_training(agent, opt, course, completed, args, rng, env, latest,
+                                  gait_supervision=dict(update=gait_update, examples=gait_replay.examples))
+                    return
+                if examples is not None:
+                    gait_replay.add(examples, draw)
+                gait_update = completed
             batch, stats = ppo.collect(agent, env, course, rng, args.steps, args.energy)
-            train_info = ppo.update(agent, opt, batch, args.epochs, args.mini)
+            train_info = ppo.update(agent, opt, batch, args.epochs, args.mini,
+                                    supervised_loss=gait_replay.loss if gait_replay else None)
+            if gait_replay is not None:
+                train_info["supervised_examples_in_replay"] = len(gait_replay)
+            if gait_report is not None:
+                train_info["gait_collection"] = gait_report
             row = dict(
                 update=step,
                 skill=NAMES[skill],
@@ -651,7 +687,9 @@ def _train(args, run, stop):
                         save(portable(agent, name, **info), run / (name + ".pt"))
                     else:
                         env.reset(ids, *course.sample(env.n, rng))
-            save_training(agent, opt, course, step, args, rng, env, latest)
+            phase = {} if gait_replay is None else dict(
+                gait_supervision=dict(update=gait_update, examples=gait_replay.examples))
+            save_training(agent, opt, course, step, args, rng, env, latest, **phase)
             write_progress(run, row)
             if course.complete or stop.exists():
                 break

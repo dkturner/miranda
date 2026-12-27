@@ -4,6 +4,14 @@ These are engineering tests of the supplied code. A full 15-stage training run h
 
 ## Walking specialist
 
+### Supervised gait coverage
+
+The specialist journal through PPO update 1616 contained zero optional student-state imitation rounds. The earlier plan-based fit used 89 accepted physical gait frames and 2,880 rehearsal frames. Sixty-five complete refits of the walking prior were tried, and none displaced the incumbent through that route.
+
+On 16 matched level-zero starts from rest (seed 747931), the update-1432 actor made four distinct forward foot placements in 14 lanes, versus one lane for the advancing teacher. Average time upright was 2.68 s for the actor and 2.39 s for the teacher. Neither completed the four-second clip. Later animation frames and teacher actions therefore need physical verification before they can supervise this actor.
+
+An independent 32-lane collection using the mixed teacher compared label filters on identical physical trajectories at that seed. The previous filter admitted 4,142 frames, including 276 whose pelvis had an upright cosine below 0.82. Requiring an upright, supported follow-through retained 3,296 frames, including all 154 verified transfer frames and zero below that pelvis threshold. The number of accepted frames in successive seconds of the walk was 1,897, 1,341, 57 and one. Counts measure available teacher guidance, not an actor's ability to finish the walk.
+
 ### Walking effort and excess upper-body motion
 
 The specialist selected a calmer actor at update 84 after two matched walk-versus-stand comparisons. Two independent batches of 24 unassisted starts compared this actor with the previous champion on the RTX 4090. Both actors received the same level-zero four-second walk and 0.005 muscle noise in each batch (seeds 641377 and 997425). Both were measured with the corrected muscle-work calculation.
@@ -23,6 +31,10 @@ The specialist selected a calmer actor at update 84 after two matched walk-versu
 | Mean forward travel | 1.06 m | 0.95 m |
 
 Releasing some opposing muscle activation and damping commands using joint velocity reduced excess motion. The new actor still falls, and its speed varies more within each trial. These power estimates describe the simulator’s holding and work costs. Individual seed summaries and actor fingerprints are in `training/runs/markers-energy/walking-effort-comparison.json`. The accompanying `walking-effort-comparison.gif` shows both physical trajectories for lane zero of a separate single-lane seed (383121) with the same camera.
+
+At walking update 1618, the recurring supervisor compared 64 matched starts using the saved energy price of 0.30 points/kJ. Eleven of 32 short windows (0.4 s) and six of 32 longer windows (0.8 s) passed the comparison and the subsequent 0.2 s recovery. Three accepted windows came from rest and fourteen from mid-stride starts. Whole-window splitting produced 360 training frames and 192 validation frames. After the limit on command drift, held-out leg-command RMS error fell from 0.171 to 0.158 at full readout strength. The smaller readout changes tested in unassisted physics did not earn promotion. PPO rehearsed the 360 examples in all 28 actor minibatches of update 1619.
+
+A paired test on a frozen update-1432 champion held the rollout, optimizer state and minibatch order fixed and measured the effect of adding the supervised PPO loss for one update. On 24 independent physical starts, standard PPO reached four advancing placements in 17 trials and supervised PPO reached four in 16. Mean time upright increased from 2.55 to 2.59 s and windowed pace error increased from 0.33 to 0.47 m/s. Both completed zero four-second walks. A separate candidate using later repetitions of demonstrated stride data improved marker error on its first independent batch and passed the primary promotion seed, but lost on the confirmation seed. The existing champion stayed selected. The per-seed results and supervision settings are in `training/runs/markers-energy/walking-supervision-comparison.json`.
 
 ### From-rest comparison with the contact-timed training curriculum
 
