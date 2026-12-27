@@ -2,10 +2,25 @@ import unittest
 
 import torch
 
-from miranda_motor.marker_reward import tracking_rate, locomotion_rate
+from miranda_motor.marker_reward import tracking_rate, locomotion_rate, momentum_rate
 
 
 class MarkerRewardTests(unittest.TestCase):
+    def test_transfer_rewards_supported_launch_and_braking_on_both_axes(self):
+        state = dict(up=torch.ones(6), pelvis_up=torch.ones(6), contact=torch.ones(6, 2, dtype=torch.bool))
+        state["contact"][4] = False
+        state["pelvis_up"][5] = .2
+        target = torch.tensor([[.20, -.10]]).expand(6, -1)
+        actual = target * torch.tensor([1., 0., -1., 3., 1., 1.])[:, None]
+        score = momentum_rate(actual, target, actual, target, state)
+        self.assertGreater(score[0], 0)
+        self.assertLess(score[2], 0)
+        self.assertLess(score[3], 0)
+        torch.testing.assert_close(score[[1,4,5]], torch.zeros(3))
+        braking = momentum_rate(target, target, -actual, -target, state)
+        self.assertGreater(braking[0], braking[1])
+        self.assertGreater(braking[1], braking[2])
+
     def test_large_errors_remain_distinguishable(self):
         distances = torch.tensor([[0.], [.3], [.5], [1.0], [1.25]])
         score = tracking_rate(distances, torch.tensor([.07]))

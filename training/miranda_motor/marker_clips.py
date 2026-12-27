@@ -20,6 +20,13 @@ MARKER_COUNT = 20
 LOOKAHEAD_TICKS = (round(.100 / DT), round(.250 / DT))
 LOOKAHEAD_NAMES = ("foot.L", "foot.R", "pelvis")
 
+# Mean angles (rad) after four seconds under gravity with the torso fixed
+# and both arms fully released in Hotfish, clipped to the hinge limits.
+RELAXED_ARM = {
+    "shoulder01": .597, "upperarm01": .194, "lowerarm01": .150,
+    "wrist": .067, "finger1-1": .340, "finger3-1": -.400,
+}
+
 
 def target_motion(frames):
     """World-space displacements of requested sites from the next-tick target."""
@@ -135,7 +142,12 @@ def animation_pose(rig, skill, level, *, balance=True):
         z = (0.14 + 0.28*level)*np.sin(4*np.pi*phase)
         q[:, rig.index("head")] = np.arctan2(x, 1.0)
         q[:, rig.index("neck01")] = -np.arctan2(z, np.hypot(1.0, x))
-    if skill in (STAND, CROUCH, STAIRS, LOOK):
+    if skill == STAND:
+        blend = _smooth(t / .8)
+        for side in (".L", ".R"):
+            for joint, angle in RELAXED_ARM.items():
+                q[:, rig.index(joint + side)] = angle * blend
+    elif skill in (CROUCH, STAIRS, LOOK):
         for side in (".L", ".R"):
             q[:, rig.index("shoulder01" + side)] = 0.49*_smooth(t/0.8)
     lo, hi = np.asarray(rig.limits).T

@@ -6,6 +6,8 @@ import torch
 from torch.nn import functional as F
 
 from .course import LEVELS
+from .muscle import excitation, recruitment_command
+from .recruitment import walking_plan
 from .tasks import WALK
 from .walk_metrics import WalkingForm, contact_slip, effort_cost_rate, landing_tier, preserves_form
 from .walk_prior import WalkPrior
@@ -28,7 +30,7 @@ def _groups(env, seed):
 
 
 @torch.no_grad()
-def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, keep_anchors=False):
+def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, keep_anchors=False, plan=None):
     ids = np.arange(env.n)
     env.seed(seed)
     for stride in (False, True):
@@ -39,6 +41,8 @@ def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, kee
     env.enable_walk_motion()
     leg = leg_joints(env.rig)
     channels = leg + [i + env.j for i in leg]
+    if plan is not None:
+        channels += [i + 2*env.j for i in leg]
     if blend:
         # These are the very same balanced joint angles and velocities used
         # to construct the scored feet/knee/pelvis animation and stride resets.
@@ -78,16 +82,26 @@ def _branch(actor, env, seed, start, prefix, widths, blend, energy, stop, *, kee
             anchor_lanes.append(keep.nonzero().flatten())
         raw = actor(x)
         if blend:
-            # Keep the incumbent's upper-body balance and co-contraction. Only
-            # the leg references and opposing drive move toward the IK teacher.
             # Lead by three ticks to allow for activation and reference filtering.
             phase = (env.task.age + 3).clamp_max(len(angles)-1)
             target = angles[phase]
             angle, rate = env.joint[:,leg].unbind(-1)
             correction = (1.6*(target-angle) + .10*(rates[phase]-rate)).clamp(-.8,.8)
-            differential = raw[:, channels[len(leg):]] + correction
-            expert = torch.cat((target/span, differential), 1)
-            corrected = torch.lerp(raw[:, channels], expert, blend)
+            if plan is None:
+                differential = raw[:, channels[len(leg):]] + correction
+                expert = torch.cat((target/span, differential), 1)
+                corrected = torch.lerp(raw[:, channels], expert, blend)
+            else:
+                # The inverse solver already accounts for the activation lag.
+                # Blend in excitation space so unilateral targets don't saturate
+                # a partially assisted trial. Add feedback for physical drift.
+                index = env.task.age.clamp_max(len(plan)-1)
+                reference, drive, tension = raw[:, channels].chunk(3, 1)
+                goal, differential, common = plan[index][:, channels].chunk(3, 1)
+                desired = excitation(differential, common)
+                assisted = torch.lerp(excitation(drive, tension), desired, blend)
+                corrected = recruitment_command(torch.lerp(reference, goal, blend), assisted)
+                corrected[:, len(leg):2*len(leg)] += blend * correction
             raw[:, channels] = torch.where(teaching[:, None], corrected, raw[:, channels])
             # Slots outside this lane's interval must not overwrite a previous row.
             rows = teaching.nonzero().flatten()
@@ -262,18 +276,21 @@ def _fit_readout(actor, train, held, steps, stop, leg_channels=None, anchors=Non
     return (channels, weight, bias-weight@mean), report
 
 
-def _gait_examples(actor, env, seed, *, stop, energy, holdout=False):
+def _gait_examples(actor, env, seed, *, stop, energy, holdout=False, plan=None):
     """Collect verified corrections from the supplied actor and reference walk."""
     if env.n < 4:
         raise ValueError("Gait supervision needs at least four physical lanes")
     start, prefix = _groups(env, seed)
+    if plan is not None:
+        prefix[::12] = 0  # include the initial weight shift from rest
     # Alternate short step corrections and longer interventions at each type
     # of start, retaining a separate 0.20s of fully unassisted recovery.
     widths = np.where((np.arange(env.n)//2) % 2 == 0, 24, 48)
     horizon = int(env.lengths[WALK*len(LEVELS)])
     start = np.minimum(start, horizon - widths - 12 - prefix)
     baseline = _branch(actor, env, seed, start, prefix, widths, 0., energy, stop, keep_anchors=holdout)
-    alternatives = [_branch(actor, env, seed, start, prefix, widths, blend, energy, stop) for blend in (.25, .65)]
+    alternatives = [_branch(actor, env, seed, start, prefix, widths, blend, energy, stop, plan=plan)
+                    for blend in (.25, .65)]
     winner = _select(baseline, alternatives)
     accepted = (winner >= 0).nonzero().flatten()
     lanes = accepted.cpu().numpy()
@@ -314,6 +331,35 @@ def _gait_examples(actor, env, seed, *, stop, energy, holdout=False):
     return train, held, anchors, report
 
 
+@torch.no_grad()
+def reference_examples(env, stop):
+    """Reconstruct the actor's ordinary inputs along the solved IK trajectory."""
+    goal, active, desired, forces = (env.origin.new_tensor(a) for a in walking_plan())
+    commands = recruitment_command(goal / env.pairs.span, desired)
+    observations = []
+    for first in range(0, len(commands), env.n):
+        if stop():
+            raise InterruptedError
+        ticks = np.arange(first, min(len(commands), first + env.n))
+        ids = np.arange(len(ticks))
+        # The initial pose comes from a normal reset. Later states have the
+        # previous command's activation, reference and contact observations.
+        if first == 0:
+            env.reset([0], [WALK], [0.])
+        moving = ids[ticks > 0]
+        frames = ticks[moving]
+        if len(moving):
+            env.reset(moving, [WALK]*len(moving), [0.]*len(moving), stride_frames=frames)
+            pairs = env.pairs
+            pairs.reference[moving] = env.origin.new_tensor(env.stride_starts.angles[frames-1])
+            pairs.active[moving] = active[frames]
+            _, _, pull = pairs.contraction(pairs.reference, pairs.active, *env.joint.unbind(-1))
+            pairs.pull[moving] = pull[moving]
+            env.force[moving, :env.rig.human] = forces[frames-1]
+        observations.append(env.observe()[:len(ids)])
+    return torch.cat(observations), commands
+
+
 def collect_shared_gait(actor, rollout_env, args, seed, stop):
     """Run the walking teacher independently of the mixed-skill rollout lanes."""
     from .marker_world import MarkerSimulator
@@ -321,8 +367,18 @@ def collect_shared_gait(actor, rollout_env, args, seed, stop):
     with torch.random.fork_rng(devices=[rollout_env.place] if rollout_env.shared else []):
         lanes = min(64, max(8, rollout_env.n))
         env = MarkerSimulator(rollout_env.device, lanes, args.backend, seed, args.noise)
-        examples, _, _, report = _gait_examples(actor, env, seed, stop=stop, energy=args.energy)
-    return examples, report
+        reference, commands = reference_examples(env, stop)
+        examples, _, _, report = _gait_examples(actor, env, seed, stop=stop, energy=args.energy, plan=commands)
+        report.update(recruitment_frames=len(reference), physical_replay_frames=0)
+        if examples is None:
+            return (reference, commands), report
+        # Give exact inverse targets at least half the new replay slots.
+        count = min(len(examples[0]), len(reference))
+        rng = np.random.default_rng(seed)
+        sample = rng.choice(len(examples[0]), count, replace=False)
+        report["physical_replay_frames"] = count
+        return (torch.cat((reference, examples[0][sample])),
+                torch.cat((commands, examples[1][sample]))), report
 
 
 def refine_gait(actor, env, seed, *, fit_steps, screen, stop, energy):

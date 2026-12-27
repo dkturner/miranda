@@ -388,6 +388,21 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
               flush=True)
         return sampled
 
+    recruitment = None
+    if first < args.pretrain_steps and args.gait_supervision_every:
+        from .walk_rehearsal import RecruitmentReplay
+        from .walk_supervision import reference_examples
+
+        recruitment = RecruitmentReplay(env)
+        try:
+            observations, commands = reference_examples(env, stop.exists)
+            # Match the held-out segment used by differentiable marker training.
+            starts, counts = windows.starts[False]
+            clip = NAMES.index("walk") * windows.variants
+            train_ids = starts[clip, :int(counts[clip])]
+            recruitment.add((observations[train_ids], commands[train_ids]), args.seed)
+        except InterruptedError:
+            return False
     if first < args.pretrain_steps:
         refresh_starts(first, baseline)
     print(f"{len(windows.poses)} reference clips. Marker pretraining {first}/{args.pretrain_steps}. "
@@ -397,6 +412,10 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
         batch = windows.sample(batch_size, args.seed + step)
         terms = windows.terms(actor, batch)
         loss = terms.objective(weight)
+        if recruitment is not None:
+            recruitment_loss = recruitment.mean_loss(actor)
+            # Express the auxiliary objective on the scale of squared marker error.
+            loss = loss + .01 * recruitment_loss
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(actor.feedback.parameters(), 1., error_if_nonfinite=True)
@@ -406,6 +425,8 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
             # Physical selection has its own held-out starts. The surrogate
             # objective remains in the log for diagnosing train/physics gaps.
             metrics = check() if step % 128 == 0 or step == args.pretrain_steps or stopping else validate_actor()
+            if recruitment is not None:
+                metrics["recruitment_loss"] = float(recruitment_loss.detach())
             if "physical_validation" in metrics:
                 consider(step, metrics)
                 if step < args.pretrain_steps and not stopping:
@@ -606,10 +627,12 @@ def _train(args, run, stop):
         gait_replay = None
         gait_update = None
         if marker and args.gait_supervision_every:
-            from .walk_rehearsal import GaitReplay
+            from .walk_rehearsal import RecruitmentReplay
             from .walk_supervision import collect_shared_gait
 
-            gait_replay = GaitReplay(env, saved_gait.get("examples"))
+            if saved_gait.get("version") != RecruitmentReplay.version:
+                saved_gait = {}
+            gait_replay = RecruitmentReplay(env, saved_gait.get("examples"))
             gait_update = saved_gait.get("update")
 
         evaluator = None
@@ -633,7 +656,7 @@ def _train(args, run, stop):
                     examples, gait_report = collect_shared_gait(agent.actor, env, args, draw, stop.exists)
                 except InterruptedError:
                     save_training(agent, opt, course, completed, args, rng, env, latest,
-                                  gait_supervision=dict(update=gait_update, examples=gait_replay.examples))
+                                  gait_supervision=gait_replay.checkpoint(gait_update))
                     return
                 if examples is not None:
                     gait_replay.add(examples, draw)
@@ -688,7 +711,7 @@ def _train(args, run, stop):
                     else:
                         env.reset(ids, *course.sample(env.n, rng))
             phase = {} if gait_replay is None else dict(
-                gait_supervision=dict(update=gait_update, examples=gait_replay.examples))
+                gait_supervision=gait_replay.checkpoint(gait_update))
             save_training(agent, opt, course, step, args, rng, env, latest, **phase)
             write_progress(run, row)
             if course.complete or stop.exists():

@@ -6,7 +6,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from .course import LEVELS, NAMES
-from .tasks import GRASP, WALK
+from .tasks import GRASP, STAND, WALK
 from .transfer import REACH
 from .marker_clips import animation_pose, grip_apertures, target_motion, LOOKAHEAD_TICKS, TREADS
 from .rig import FLOOR
@@ -80,11 +80,10 @@ def animation_variants(rig, skill):
         q = q[left] + fraction * (q[right] - q[left])
         root = root[left] + fraction * (root[right] - root[left])
         phase = np.linspace(0, 1, len(q))
-        # Keep the reaching hand on its authored path and the soles on the
-        # terrain. Vary upper-body posture, arm swing and gaze independently.
+        # Keep standing arms relaxed and the reaching hand on its authored path.
         names = ["head", "neck01"]
         for side in (".L", ".R"):
-            if side == ".L" and skill in (GRASP, REACH):
+            if skill == STAND or (side == ".L" and skill in (GRASP, REACH)):
                 continue
             names.extend(name + side for name in ("shoulder01", "upperarm01", "lowerarm01"))
         for name in names:

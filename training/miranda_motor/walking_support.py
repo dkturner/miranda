@@ -54,21 +54,16 @@ def link_frames(rig, q, root):
     return origins, orientation
 
 
-def ground_support(rig, q, root, *, margin=0.):
-    """Horizontal change needed in centre of pressure, COM height and vertical load/mass.
-
-    Sum each link's inertial and gravity wrench about the floor. Project the
-    resulting centre of pressure onto the hull of sole corners within 3 mm of
-    the floor. A nonzero displacement is a necessary-condition failure for the
-    reference pose sequence, independently of its tracking controller.
-    """
+def link_dynamics(rig, q, root):
+    """Per-link inertial and gravity wrench about world zero and sole geometry."""
     origins, orientation = link_frames(rig, q, root)
     n, bodies = origins.shape[:2]
     com = origins + (orientation @ np.asarray(rig.com[:bodies])[..., None])[..., 0]
     mass = np.asarray(rig.masses[:bodies])
-    acceleration = np.gradient(np.gradient(com, DT, axis=0), DT, axis=0)
+    # Match the three-point second difference used by the pelvis correction.
+    acceleration = np.pad(np.diff(com, n=2, axis=0) / DT**2,
+                          ((1, 1), (0, 0), (0, 0)), mode="edge")
     forces = (acceleration + [0., 0., 9.81]) * mass[:, None]
-    load = forces[:, :, 2].sum(1)
 
     turning = orientation[2:] @ orientation[:-2].swapaxes(-1, -2)
     omega = Rotation.from_matrix(turning.reshape(-1, 3, 3)).as_rotvec().reshape(n-2, bodies, 3) / (2*DT)
@@ -76,20 +71,47 @@ def ground_support(rig, q, root, *, margin=0.):
     # Each link's principal inertia is diagonal in its own local frame.
     local_omega = (orientation.swapaxes(-1, -2) @ omega[..., None])[..., 0]
     spin = (orientation @ (np.asarray(rig.inertias[:bodies]) * local_omega)[..., None])[..., 0]
-    moment = (np.cross(com - [0., 0., FLOOR], forces) + np.gradient(spin, DT, axis=0)).sum(1)
-    pressure_point = np.column_stack((-moment[:, 1], moment[:, 0])) / load.clip(min=1.)[:, None]
-
+    moment = np.cross(com, forces) + np.gradient(spin, DT, axis=0)
     feet = rig.soles.flatten()
     signs = np.array(list(product((-1, 1), repeat=3)))
     local = .5 * np.asarray(rig.sizes)[feet, None] * signs
     corners = origins[:, feet, None, :] + np.einsum('nbij,bkj->nbki', orientation[:, feet], local)
+    return origins, orientation, com, forces, moment, corners
+
+
+def _launch_support(slabs, frame, gap):
+    """Move the load from right to left over the last five double-support ticks."""
+    feet = slabs.reshape(2, -1, 3)
+    if 9 <= frame <= 14:
+        left, right = (foot[foot[:, 2] <= FLOOR + gap] for foot in feet)
+        fraction = (frame - 9) / 5
+        # Convex combinations with fixed left/right normal loads.
+        return (fraction*left[:, None] + (1-fraction)*right[None]).reshape(-1, 3)
+    grounded = feet[feet[:, :, 2].min(1) <= FLOOR + 1.e-5]
+    return grounded[grounded[:, :, 2] <= FLOOR + gap]
+
+
+def ground_support(rig, q, root, *, margin=0., gap=.003, launch=False):
+    """Horizontal change needed in centre of pressure, COM height and vertical load/mass.
+
+    Sum each link's inertial and gravity wrench about the floor. Project the
+    resulting centre of pressure onto the hull of sole corners within the specified gap of
+    the floor. A nonzero displacement is a necessary-condition failure for the
+    reference pose sequence, independently of its tracking controller.
+    """
+    _, _, com, forces, moments, corners = link_dynamics(rig, q, root)
+    mass = np.asarray(rig.masses[:rig.human])
+    load = forces[:, :, 2].sum(1)
+    moment = moments.sum(1) - np.cross([0., 0., FLOOR], forces.sum(1))
+    pressure_point = np.column_stack((-moment[:, 1], moment[:, 0])) / load.clip(min=1.)[:, None]
     # With neither grounded corners nor a positive load there is no physical
     # centre of pressure. Report it as undefined to diagnostic callers.
-    correction = np.full((n, 2), np.nan)
+    correction = np.full((len(q), 2), np.nan)
     for frame, slabs in enumerate(corners):
-        points = slabs[slabs[..., 2] <= FLOOR + .003]
+        points = _launch_support(slabs, frame, gap) if launch else slabs[slabs[..., 2] <= FLOOR + gap]
+        inset = .24 if launch and frame >= 36 else margin
         if len(points) and load[frame] > 0:
-            correction[frame] = _toward_polygon(pressure_point[frame], points, margin)
+            correction[frame] = _toward_polygon(pressure_point[frame], points, inset)
     height = (com[:, :, 2] @ mass) / mass.sum() - FLOOR
     return correction, height, load / mass.sum()
 
@@ -102,9 +124,13 @@ def balance_walk(rig, q, root, clock, level):
             for side in (".L", ".R")]
     n = len(q)
     t = np.arange(n) * DT
-    decay = t * np.exp(-t/.15) * (1. - t/t[-1])
+    # The first walk starts from a wide bind stance. Allow time to transfer
+    # the load before narrowing the support polygon at toe-off.
+    launch = level == 0
+    gap, recovery, margin = (.001, .57, .16) if launch else (.003, .15, .18)
+    decay = t * np.exp(-t/recovery) * (1. - t/t[-1])
     for _ in range(8):
-        pressure_error, height, load = ground_support(rig, q, root, margin=.18)
+        pressure_error, height, load = ground_support(rig, q, root, margin=margin, gap=gap, launch=launch)
         if np.linalg.norm(pressure_error[3:-3], axis=1).max() < .005:
             break
         # Invert delta_pressure = delta_COM - height/load * delta_COM''.

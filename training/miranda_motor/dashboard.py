@@ -145,18 +145,18 @@ class TrainingService:
                         return
                 session = session_path(self.run, self.process)
                 if self.process == self.stopping or session.with_suffix(".stop").exists():
-                    self.status = "Stopping…"
+                    self.status = "Stopping..."
                 elif session.is_file():
                     self.status = "Running"
                 elif self.child is not None:
-                    self.status = "Starting…"
+                    self.status = "Starting..."
                 else:
                     self.status = "Running"
                 return
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             self.process = None
         if self.child is not None or writer_locked(self.run):
-            self.status = "Starting…"
+            self.status = "Starting..."
             return
         self.stopping = None
         self._read_course()
@@ -172,7 +172,7 @@ class TrainingService:
             try:
                 self.child = start_worker(self.run, self.mode, self.backend)
                 self.error = None
-                self.status = "Starting…"
+                self.status = "Starting..."
             except OSError as err:
                 self.status = self.error = f"Start failed · {err.strerror}"
 
@@ -191,7 +191,7 @@ class TrainingService:
             else:
                 return
             self.stopping = proc
-            self.status = "Stopping…"
+            self.status = "Stopping..."
         except (psutil.NoSuchProcess, FileNotFoundError):
             self.refresh()
         except (psutil.AccessDenied, PermissionError):
@@ -242,15 +242,19 @@ class LossHistory:
                     "loss" if "loss" in row else "value_mse")
                 if metric not in row or not math.isfinite(row[metric]):
                     continue
+                value = row[metric]
+                if metric == "loss" and "supervised_loss" in row:
+                    metric = "combined_loss"
                 if metric != self.metric:
                     self.points.clear()
                     self.metric = metric
                 while self.points and self.points[-1]["step"] >= row["update"]:
                     self.points.pop()
-                self.points.append(dict(step=row["update"], value=row[metric]))
+                self.points.append(dict(step=row["update"], value=value))
 
     def bindings(self, label):
         name = {"marker_rmse_m": "Pretraining marker RMS (m)",
+                "combined_loss": "PPO + supervision",
                 "value_mse": "Critic loss (MSE)"}.get(self.metric, "PPO loss")
         value = f"{name}   {self.points[-1]['value']:.4g}" if self.points else "Waiting for training loss"
         return dict(snapshot=label, metric=value, history=list(self.points))

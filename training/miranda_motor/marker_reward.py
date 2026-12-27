@@ -30,3 +30,16 @@ def locomotion_rate(rate, actual, target, pelvis_id, feet, state, strike, dt):
     # A strike is a discrete event; PPO integrates the resulting rate over dt.
     return (.65 * rate + .15 * leg_pose +
             .20 * torch.tanh(closing / .40) * support + (.06 / dt) * strike * upright)
+
+
+def momentum_rate(velocity, target_velocity, change, target_change, state):
+    """Reward matching horizontal COM momentum and impulse per kg over 200 ms."""
+    def improvement(value, target):
+        # Idle gets zero credit. Overshooting by more than the requested
+        # change is worse than staying still, including during braking.
+        return (torch.tanh((target.abs() - (value - target).abs()) / .12)).mean(1)
+
+    upright = ((torch.minimum(state["up"], state["pelvis_up"]) - .6) / .3).clamp(0, 1)
+    support = state["contact"].any(1) * upright
+    return support * (.12 * improvement(change, target_change) +
+                      .08 * improvement(velocity, target_velocity))

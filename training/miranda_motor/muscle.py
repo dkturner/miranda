@@ -10,6 +10,24 @@ SUBSTEPS = 8
 DT = 1 / HZ
 
 
+def excitation(drive, tension):
+    """Convert differential and common drive to positive and negative excitation."""
+    common = (.5 + .5 * tension).clamp(0., 1.)
+    differential = drive.tanh() * torch.minimum(common, 1. - common)
+    return torch.stack((common + differential, common - differential), dim=-1)
+
+
+def recruitment_command(reference, desired):
+    """Encode a solved antagonist pair in the actor's bounded command space."""
+    positive, negative = desired.unbind(-1)
+    common = (positive + negative) * .5
+    scale = torch.minimum(common, 1. - common)
+    fraction = (positive - negative) * .5 / scale.clamp_min(1.e-7)
+    # A fully unilateral command is the finite-precision limit of tanh.
+    drive = torch.atanh(fraction.clamp(-.999999, .999999))
+    return torch.cat((reference, drive, 2*common - 1), dim=1)
+
+
 class Pairs:
     def __init__(self, rig, n, device):
         const = lambda x: torch.as_tensor(x, dtype=torch.float32, device=device)
@@ -74,11 +92,7 @@ class Pairs:
         goal = (self.span * q).clamp(self.lo + 0.015, self.hi - 0.015)
         delta = (goal - reference) * self.filter
         reference = reference + delta.clamp(-self.rate * DT, self.rate * DT)
-        common = (0.5 + 0.5 * c).clamp(0.0, 1.0)
-        difference = d.tanh() * torch.minimum(common, 1.0 - common) * 2
-        exc = (common[..., None] + 0.5 * difference[..., None] * self.sign + noise).clamp(
-            0.0, 1.0
-        )
+        exc = (excitation(d, c) + noise).clamp(0., 1.)
         return reference, exc
 
     def set_target(self, raw, noise):

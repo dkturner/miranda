@@ -5,6 +5,7 @@ from torch.nn import functional as F
 from torch.distributions import Independent, Normal
 from .marker_clips import MARKER_COUNT, LOOKAHEAD_NAMES, LOOKAHEAD_TICKS
 from .policy import N_ACTIONS, network
+from .rig import Rig
 
 SCHEMA_V1 = "miranda-markers-1"
 SCHEMA_V2 = "miranda-markers-2"
@@ -35,6 +36,12 @@ class MarkerMotor(nn.Module):
             nn.Linear(1024, N_ACTIONS))
         nn.init.normal_(self.feedback[-1].weight, std=0.001)
         nn.init.zeros_(self.feedback[-1].bias)
+        # Near-release lets the arms hang. Keep enough co-contraction
+        # elsewhere to support the body during initial standing rollouts.
+        with torch.no_grad():
+            tension = self.feedback[-1].bias.chunk(3)[2]
+            tension.fill_(-.4)
+            tension[Rig().arm_joints] = -.95
         self.logstd = nn.Parameter(torch.tensor([0.08, 0.10, 0.12]).log().repeat_interleave(31))
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):

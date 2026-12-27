@@ -10,6 +10,40 @@ from miranda_motor.rig import Rig
 
 
 class MarkerTracking(unittest.TestCase):
+    def test_standing_variants_settle_into_relaxed_arms(self):
+        from miranda_motor.pretrain import animation_variants
+        from miranda_motor.tasks import STAND
+
+        rig = Rig()
+        sites = Landmarks(rig)
+        for i, (q, root) in enumerate(animation_variants(rig, STAND)):
+            with self.subTest(clip=i):
+                arms = q[:, rig.arm_joints]
+                np.testing.assert_allclose(arms[0], 0.)
+                np.testing.assert_allclose(arms[len(q)*2//3:] - arms[-1], 0.)
+                pose = sites.forward(rig, q[-1:], root[-1:])[0]
+                for side in (".L", ".R"):
+                    shoulder = pose[sites.names.index("shoulder" + side)]
+                    arm = pose[sites.names.index("elbow" + side)] - shoulder
+                    hand = pose[sites.names.index("hand" + side)] - shoulder
+                    angle = np.degrees(np.arctan2(np.linalg.norm(arm[:2]), -arm[2]))
+                    self.assertAlmostEqual(angle, 9.3, delta=1.)
+                    self.assertAlmostEqual(abs(hand[0]), .045, delta=.006)
+                    self.assertAlmostEqual(hand[2], -.66, delta=.01)
+
+    def test_initial_tension_leaves_arms_nearly_released(self):
+        from miranda_motor.muscle import excitation
+
+        rig = Rig()
+        actor = MarkerMotor()
+        reference, drive, tension = actor.feedback[-1].bias.detach().chunk(3)
+        self.assertEqual(torch.count_nonzero(reference).item(), 0)
+        self.assertEqual(torch.count_nonzero(drive).item(), 0)
+        expected = torch.full_like(tension, .30)
+        self.assertEqual(len(rig.arm_joints), 12)
+        expected[rig.arm_joints] = .025
+        torch.testing.assert_close(excitation(drive, tension), expected[:, None].expand(-1, 2))
+
     def test_bind_and_trajectories(self):
         rig = Rig()
         sites = Landmarks(rig)

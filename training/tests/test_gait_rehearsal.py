@@ -10,7 +10,7 @@ import torch
 from torch import nn
 
 from miranda_motor import ppo, runner, walk_training
-from miranda_motor.walk_rehearsal import GaitReplay
+from miranda_motor.walk_rehearsal import GaitReplay, RecruitmentReplay
 from miranda_motor.walk_settings import set_energy
 
 
@@ -45,6 +45,20 @@ class RehearsalTests(unittest.TestCase):
         torch.testing.assert_close(actor.bias.grad[[1,4,7]], torch.zeros(3))
         resumed.clear()
         self.assertEqual(len(resumed), 0)
+
+    def test_recruitment_trains_drive_and_tension_without_moving_arm_channels(self):
+        bank = RecruitmentReplay(environment())
+        actor = nn.Linear(2, 9)
+        nn.init.zeros_(actor.weight)
+        nn.init.zeros_(actor.bias)
+        target = torch.zeros(4, 9)
+        target[:, 3] = 1.    # positive drive at the first leg joint
+        target[:, 8] = -.8   # relax the other leg joint
+        bank.add((torch.zeros(4, 2), target), 1)
+        bank.loss(actor).backward()
+        self.assertLess(float(actor.bias.grad[3]), 0.)
+        self.assertGreater(float(actor.bias.grad[8]), 0.)
+        torch.testing.assert_close(actor.bias.grad[[1, 4, 7]], torch.zeros(3))
 
     def test_kl_cutoff_disables_supervised_actor_updates_too(self):
         from torch.distributions import Independent, Normal

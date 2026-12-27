@@ -23,6 +23,17 @@ def reach_goal(env):
     return env.extension.target[0].detach().cpu().numpy()
 
 
+def marker_summary(env):
+    """Show the two tracking measurements used for the single preview lane."""
+    if not hasattr(env, "error_sum"):
+        return ""
+    mean = (env.error_sum / env.task.age).item()
+    distance = (env.positions() - env.targets(env.task.age)).norm(dim=-1)[0]
+    worst, index = distance.max(0)
+    return (f"  mean error {100*mean:.1f} cm  "
+            f"final worst {env.sites.names[index.item()]} {100*worst.item():.1f} cm")
+
+
 def export_motion(checkpoint, asset, skill, level, seed, output):
     """Save one complete episode, including its initial frame, as a numeric NPZ.
 
@@ -116,7 +127,7 @@ def _marker(scene, color):
 
 
 class View:
-    def __init__(self, device, asset, rig, skill, target=None, *, chart=False):
+    def __init__(self, device, asset, rig, skill, target=None, *, chart=False, sites=None):
         self.device = device
         self.scene = scene = pyscene.Scene()
         self.pass_ = device.add_render_pass() if target is None else device.add_render_pass(target)
@@ -160,10 +171,14 @@ class View:
         self.skeletons = [self.graph.rig(2, i) for i in range(self.graph.rig_count(2))]
         self.skin = Skin(rig, self.skeletons)
         self.chart = None
-        if chart:
+        self.overlay = None
+        if chart or sites is not None:
             from hotfish import canvas
             document = canvas.Canvas.load(Path(__file__).with_name("loss.xml"))
             scene_end = self.pass_.get_subpass(self.pass_.subpass_count() - 1)
+            if sites is not None:
+                from .target_overlay import TargetOverlay
+                self.overlay = TargetOverlay(device, scene_end, sites.names)
             self.chart = canvas.CanvasRenderer(document, device, scene_end, self.pass_.add_subpass(),
                                                self.pass_.add_subpass())
         self.set_skill(skill)
@@ -175,7 +190,7 @@ class View:
         self.side = skill in (2, 3)
         self.closeup = False
 
-    def draw(self, poses, bindings=None, events=None):
+    def draw(self, poses, bindings=None, events=None, *, targets=None):
         poses = poses[: len(self.skin.centers)]
         if not _valid(poses):
             return
@@ -217,6 +232,8 @@ class View:
                 world[:3, 3] = self.goal
                 self.props[-1 if inside else -2].draw(frame, world.T.tolist())
 
+            if self.overlay is not None and bindings["showTargets"] and targets is not None:
+                self.overlay.draw(frame, self.graph, targets())
             if self.chart is not None:
                 self.chart.draw(frame)
 
@@ -301,7 +318,12 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
             action = policy_step(env, agent.actor.to(env.place).eval())
         env.seed(seed)
         env.reset([0], [skill], [level])
-        view = View(window, asset, env.rig, skill, chart=track)
+        sites = getattr(env, "sites", None)
+        view = View(window, asset, env.rig, skill, chart=track, sites=sites)
+
+        def current_targets():
+            return env.targets(env.task.age)[0].detach().cpu().numpy()
+
         if skill == REACH:
             view.goal = reach_goal(env).copy()
         service = TrainingService(run, backend, walking=specialist) if track and (watch_run or specialist or (run / "latest.pt").is_file()) else None
@@ -324,7 +346,10 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 service.start()
         next_refresh = time.monotonic() + REFRESH_SECONDS
         next_history = 0.
-        bindings = None
+        # The canvas writes the checkbox directly. Keep its value across
+        # journal refreshes, trial resets and checkpoint reloads.
+        bindings = dict(showChart=track, controls=bool(service), hasTargets=sites is not None, targetY=16,
+                        showTargets=False, panelHeight=0)
         paused = False
         next_tick = time.monotonic()
         restart_at = None
@@ -354,10 +379,11 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 history.poll()
                 progress = (f"Pretraining {data['pretrain_update']}/{data['settings']['pretrain_steps']}"
                             if data.get("phase") == "marker_pretrain" else f"Model {update}")
-                bindings = history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}")
+                bindings.update(history.bindings(f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}"))
                 if specialist:
                     energy = read_energy(run, data.get("walk_energy", DEFAULT_WALK_ENERGY))
                 bindings.update(walking_hud(data, energy, bool(service)))
+                bindings["targetY"] = 24 + bindings["panelHeight"]
 
             for event in window.input_events():
                 key = event.data
@@ -390,16 +416,15 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 if result["done"]:
                     print(
                         f"{label}  {NAMES[skill]}  {result['tick'] * env.dt:.2f} s  "
-                        f"forward {env.state['forward'].item():+.2f} m  success {bool(result['success'])}",
+                        f"forward {env.state['forward'].item():+.2f} m  success {bool(result['success'])}"
+                        f"{marker_summary(env)}",
                         flush=True,
                     )
                     restart_at = time.monotonic() + 0.55
-            if bindings is not None:
-                bindings.update(controls=bool(service),
-                                serviceStatus=service.status if service else "",
-                                startDisabled=not (service and service.can_start),
-                                stopDisabled=not (service and service.status == "Running"))
-            view.draw(env.poses[0].detach().cpu().numpy(), bindings, events)
+            if service:
+                bindings.update(serviceStatus=service.status, startDisabled=not service.can_start,
+                                stopDisabled=service.status != "Running")
+            view.draw(env.poses[0].detach().cpu().numpy(), bindings, events, targets=current_targets)
             time.sleep(max(0.0, 1 / 45 - (time.monotonic() - now)))
     finally:
         window.wait_idle()

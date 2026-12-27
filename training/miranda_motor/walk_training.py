@@ -23,8 +23,8 @@ from .walk_settings import DEFAULT_WALK_ENERGY, read_energy, set_energy
 from .walk_rehearsal import GaitReplay
 
 
-VALIDATION_VERSION = 8
-GAIT_SUPERVISION_VERSION = 1
+VALIDATION_VERSION = 9
+GAIT_SUPERVISION_VERSION = 2
 
 
 @torch.no_grad()

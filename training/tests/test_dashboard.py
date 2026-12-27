@@ -6,7 +6,64 @@ from pathlib import Path
 from miranda_motor.dashboard import LossHistory
 
 
+class TargetOverlayTests(unittest.TestCase):
+    def test_overlay_projects_all_markers_and_only_marks_real_sites(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import numpy as np
+        from miranda_motor.marker_clips import Landmarks
+        from miranda_motor.rig import Rig
+        from miranda_motor.target_overlay import TargetOverlay
+
+        sites = Landmarks(Rig())
+        overlay = TargetOverlay(Mock(), Mock(), sites.names)
+        self.assertEqual(set(overlay.edges.flatten()), set(range(len(sites.names) + 1)))
+        frame, graph = Mock(), Mock()
+        frame.render_target_size.return_value = SimpleNamespace(width=800, height=600)
+        graph.view.return_value = np.eye(4)
+        graph.view.return_value[3, 2] = 1.  # Put the soles in front of the near plane.
+        graph.projection.return_value = np.diag([1., -1., .25, 1.])
+        overlay.draw(frame, graph, sites.bind)
+        packed = frame.set_per_frame_data.call_args.args[-1]
+        lines = np.frombuffer(packed, np.float32).reshape(-1, 2, 2)
+        dots = lines[len(overlay.edges):]
+        expected = (sites.bind[:, :2] * [1, -1] + 1) * [400, 300]
+        np.testing.assert_allclose(dots[:, 0], expected, atol=.0001)
+        np.testing.assert_array_equal(dots[:, 0], dots[:, 1])
+        chest = expected[overlay.shoulders].mean(axis=0)
+        np.testing.assert_allclose(lines[:len(overlay.edges)],
+                                   np.vstack((expected, chest))[overlay.edges], atol=.0001)
+        frame.draw_vertices.assert_called_once_with(6 * len(lines))
+        graph.view.return_value[3, 2] = -5.
+        overlay.draw(frame, graph, sites.bind)
+        frame.draw_vertices.assert_called_once_with(6 * len(lines))
+
+
 class WalkingServiceTests(unittest.TestCase):
+    def test_supervised_updates_label_the_combined_objective(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = LossHistory(Path(directory))
+            history.path.write_text('{"update":1,"loss":0.01}\n'
+                                    '{"update":2,"loss":0.4408,"supervised_loss":0.4397}\n')
+            history.poll()
+            bindings = history.bindings("Stand")
+            self.assertEqual(bindings["history"], [dict(step=2, value=.4408)])
+            self.assertIn("PPO + supervision", bindings["metric"])
+
+    def test_preview_separates_clip_mean_from_final_worst_marker(self):
+        from types import SimpleNamespace
+        import torch
+        from miranda_motor.preview import marker_summary
+
+        env = SimpleNamespace(task=SimpleNamespace(age=torch.tensor([90])),
+                              error_sum=torch.tensor([4.5]),
+                              sites=SimpleNamespace(names=("pelvis", "finger_tip.R")),
+                              positions=lambda: torch.tensor([[[0., 0., 0.], [.3, .4, 0.]]]),
+                              targets=lambda tick: torch.zeros(1, 2, 3))
+        self.assertIn("mean error 5.0 cm", marker_summary(env))
+        self.assertIn("finger_tip.R 50.0 cm", marker_summary(env))
+        self.assertEqual(marker_summary(SimpleNamespace()), "")
+
     def test_default_dashboard_always_follows_shared_checkpoint(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -104,7 +161,7 @@ class ServiceTests(unittest.TestCase):
                     panel.stop()
                     self.assertTrue(stop.exists())
                     self.assertFalse(other_stop.exists())
-                    self.assertEqual(panel.status, "Stopping…")
+                    self.assertEqual(panel.status, "Stopping...")
                     panel.start()
                     spawn.assert_not_called()
             self.assertFalse(stop.exists())

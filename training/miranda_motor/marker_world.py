@@ -3,9 +3,10 @@ import numpy as np
 import torch
 
 from .course import LEVELS, NAMES
-from .marker_clips import Landmarks, animation, grip_apertures, target_motion, LOOKAHEAD_TICKS, STAIRS, LOOK, STAIR_X
+from .marker_clips import Landmarks, animation, animation_pose, grip_apertures, target_motion, LOOKAHEAD_TICKS, STAIRS, LOOK, STAIR_X
 from .tasks import STAND, WALK, RUN, GRASP
-from .marker_reward import locomotion_rate, tracking_rate
+from .marker_reward import locomotion_rate, momentum_rate, tracking_rate
+from .walking_support import link_frames
 from .transfer import REACH
 from .world import Simulator, rotate
 
@@ -34,6 +35,20 @@ class MarkerSimulator(Simulator):
         padded = np.stack([np.pad(c, ((0, lengths.max()+1-len(c)),(0,0),(0,0)), mode="edge") for c in clips])
         self.clips = torch.as_tensor(padded, device=self.place)
         self.lengths = torch.as_tensor(lengths, device=self.place)
+        self.target_velocity = self.clips.new_zeros((*self.clips.shape[:2], 2))
+        mass = np.asarray(self.rig.masses[:self.rig.human])
+        for skill in (WALK, RUN):
+            for index, level in enumerate(LEVELS):
+                clip = skill * len(LEVELS) + index
+                origins, rotation = link_frames(self.rig, *animation_pose(self.rig, skill, level))
+                centers = origins + (rotation @ np.asarray(self.rig.com[:self.rig.human])[..., None])[..., 0]
+                center = np.average(centers[:, :, :2], weights=mass, axis=1)
+                velocity = np.diff(center, axis=0) / self.dt
+                self.target_velocity[clip, 1:len(center)] = self.clips.new_tensor(velocity)
+        self.impulse_ticks = round(.2 / self.dt)
+        self.velocity_history = self.clips.new_zeros((self.impulse_ticks, self.n, 2))
+        self.velocity_slot = 0
+        self.impulse_start = torch.zeros_like(self.task.age)
         self.lookahead_ticks = self.lengths.new_tensor((1, *LOOKAHEAD_TICKS))
         self.lookahead_clips = self.clips[:, :, self.sites.lookahead_sites, :]
         self.command_skill = torch.zeros_like(self.task.skill)
@@ -84,6 +99,9 @@ class MarkerSimulator(Simulator):
             self.pairs.exc[ids] = .5
             _, _, pull = self.pairs.contraction(angles, self.pairs.active[ids], angles, rates)
             self.pairs.pull[ids] = pull
+        self.impulse_start[ids] = self.task.age[ids]
+        self.velocity_history[:, ids] = (self.vel[ids, :self.rig.human, :2] *
+                                         self.mass[None, :, None]).sum(1) / self.mass.sum()
         self.clip_shift[ids] = 0.
         self.clip_shift[ids, 0] = self.origin.new_tensor(dx)
         # Align the nominal grasp trajectory to the box actually spawned for this episode.
@@ -138,8 +156,18 @@ class MarkerSimulator(Simulator):
     @torch.no_grad()
     def step(self, raw):
         before = self.poses
+        before_com = before[:, 0, :2] + self.com_relative[:, :2]
         self.advance_physics(raw)
         self.task.age += 1
+        velocity = (self.poses[:, 0, :2] + self.com_relative[:, :2] - before_com) / self.dt
+        previous = self.velocity_history[self.velocity_slot]
+        age = torch.minimum(self.task.age, self.task.horizon)
+        start = torch.maximum(age - self.impulse_ticks, self.impulse_start)
+        target_velocity = self.target_velocity[self.clip_ids, age]
+        change = target_velocity - self.target_velocity[self.clip_ids, start]
+        transfer = momentum_rate(velocity, target_velocity, velocity - previous, change, self.state)
+        previous.copy_(velocity)
+        self.velocity_slot = (self.velocity_slot + 1) % self.impulse_ticks
         failed = self.task.failed(self.state)
         target, actual = self.targets(self.task.age), self.positions()
         if self.walk_motion is not None:
@@ -151,7 +179,7 @@ class MarkerSimulator(Simulator):
         strike, _ = self.task.update_foot_contacts(self.state)
         gait_rate = locomotion_rate(rate, actual, target, self.pelvis_site, self.foot_sites,
                                     self.state, strike, self.dt)
-        rate = torch.where(gait, gait_rate, rate)
+        rate = torch.where(gait, gait_rate + transfer, rate)
         # A hand centre alone cannot distinguish a closed grasp from an open hand.
         # Verify contact and actual object lift in physics for the grasp clips.
         grasp = self.command_skill == GRASP

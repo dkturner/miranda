@@ -92,6 +92,10 @@ class Rig:
             from . import hands
 
             hands.extend(self)
+        self.arm_joints = [
+            i for i, (name, *_) in enumerate(self.joints)
+            if name.startswith(("upperarm", "shoulder", "lowerarm", "wrist", "finger"))
+        ]
         self.human = self.object_id if self.object_id is not None else len(self.names)
         assert len(set(self.names)) == len(self.names)
         assert self.human == len(self.joints) + 1

@@ -102,14 +102,7 @@ class Simulator:
         self.nonfoot = torch.as_tensor(
             sorted(set(range(r.human)) - set(r.soles.flatten())), device=self.place
         )
-        self.arm = torch.as_tensor(
-            [
-                i
-                for i, (name, *_) in enumerate(r.joints)
-                if name.startswith(("upperarm", "shoulder", "lowerarm", "wrist", "finger"))
-            ],
-            device=self.place,
-        )
+        self.arm = torch.as_tensor(r.arm_joints, device=self.place)
         self.origin = T(np.zeros((n, 3)))
         self.obj_start = torch.zeros_like(self.origin)
         self.vel = T(np.zeros((n, len(r.names), 3)))

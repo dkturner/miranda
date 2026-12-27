@@ -2,6 +2,7 @@
 import torch
 
 from .walk_launch import _action_error
+from .muscle import excitation
 
 
 def leg_joints(rig):
@@ -48,8 +49,33 @@ class GaitReplay:
         else:
             self.examples = fresh
 
-    def loss(self, actor):
+    def sample(self, actor):
         x, y = self.examples
         ids = torch.randint(len(x), (min(96, len(x)),), device=self.device)
         prediction = actor(x[ids]).index_select(1, self.channels)
-        return .5 * _action_error(prediction, y[ids])
+        return prediction, y[ids]
+
+    def loss(self, actor):
+        return .5 * _action_error(*self.sample(actor))
+
+
+class RecruitmentReplay(GaitReplay):
+    """Teach both pulls and their signed difference through the deployed decoder."""
+    version = 2
+
+    def loss(self, actor):
+        # PPO's joint log probability sums over actions. Sum over the
+        # supervised joints too so recruitment survives gradient clipping.
+        return self.mean_loss(actor) * (len(self.channels) // 3)
+
+    def checkpoint(self, update):
+        return dict(version=self.version, update=update, examples=self.examples)
+
+    def mean_loss(self, actor):
+        prediction, target = self.sample(actor)
+        reference, drive, tension = prediction.chunk(3, dim=1)
+        goal, differential, common = target.chunk(3, dim=1)
+        error = excitation(drive, tension) - excitation(differential, common)
+        net = error[..., 0] - error[..., 1]
+        return (error.square().mean() + net.square().mean() +
+                .5 * (reference - goal).square().mean())

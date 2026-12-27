@@ -62,7 +62,8 @@ def _trajectory(elapsed, difficulty, running):
         sway = 0.016
     else:
         # At walking speeds the body is highest as it passes over the stance leg.
-        depth = 0.014 + (0.016 + 0.060 * d) * np.sin(angle) ** 2
+        # Extra clearance at long strides keeps the stance knee off its extension stop.
+        depth = 0.014 + .008*d**4 + (0.016 + 0.060 * d) * np.sin(angle) ** 2
         sway = 0.040 - 0.013 * d
     root = np.stack((blend * sway * np.cos(angle), -_distance(t, speed), -blend * depth), axis=1)
     return root, t, d, speed, hz, duty, angle, blend
@@ -138,6 +139,9 @@ def gait_targets(rig, elapsed, difficulty, running, *, pelvis_xy=None):
         n = np.floor(t * hz + shift)
         landing = (n - shift) / hz
         takeoff = np.maximum(landing + duty / hz, 0.0)
+        # Leave time to unload the right leg before the first slow swing.
+        if not running and side == -1:
+            takeoff += np.where((d == 0) & (landing < 0), 5./60, 0.)
         next_landing = (n + 1.0 - shift) / hz
         u = ((t - takeoff) / (next_landing - takeoff)).clip(0.0, 1.0)
         swing = _smooth(u)
