@@ -286,6 +286,7 @@ class SimpleWalker:
     """Control each leg with hip +/- and knee +/- activations in [0, 1].
 
     Leg order is front left, front right, back left, back right.
+    previous_activations holds the last control tick's clamped inputs.
     spring_forces holds the last applied tensions in N, in the same order.
     sensors averages the last control interval. sensor_samples preserves its
     individual substeps, including brief impacts. energy_j is the estimated
@@ -297,6 +298,7 @@ class SimpleWalker:
     def __init__(self, d: direct.Device, subpass: direct.Subpass | None = None) -> None:
         self.model = build_model()
         self.world = self.model.compile(d, contact_report=True)
+        self.previous_activations = (0.0,) * MUSCLE_COUNT
         self.spring_forces = (0.0,) * MUSCLE_COUNT
         self.sensors = Sensors.empty()
         self.sensor_samples: list[Sensors] = []
@@ -311,6 +313,7 @@ class SimpleWalker:
 
     def reset(self) -> None:
         self.world.reset()
+        self.previous_activations = (0.0,) * MUSCLE_COUNT
         self.spring_forces = (0.0,) * MUSCLE_COUNT
         self.sensors = Sensors.empty()
         self.sensor_samples = []
@@ -347,6 +350,7 @@ class SimpleWalker:
             acceleration = (new_velocity - velocity) / (DT / SUBSTEPS)
             velocity = new_velocity
             self.sensor_samples.append(read_sensors(self.world, acceleration, _LOWER, _FLOOR))
+        self.previous_activations = tuple(inputs)
         self.sensors = Sensors.average(self.sensor_samples)
         pulls = np.asarray(samples)
         power = pair_power(np.asarray(inputs[::2]), np.asarray(inputs[1::2]),

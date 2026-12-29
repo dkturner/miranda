@@ -4,6 +4,30 @@ Run `python -m training --simple` from the repository root. The walker starts at
 
 The eight activation plots show the inputs actually applied over the last stride. The energy plot shows estimated joules per control tick and the total over the displayed window. It uses simulated joint speeds and muscle tensions at each physics substep. The estimate combines gross muscle work and a squared activation cost for maintaining tension.
 
+## Neural policy
+
+`training.simple.nn.WalkerPolicy` is a feed-forward PyTorch policy. Its hidden layers are 1024 Swish, 1024 Swish, 1024 SwiGLU and 256 Swish. A sigmoid produces 16 muscle activations in the order accepted by `SimpleWalker.step`. The policy starts untrained. The preview still runs the IK controller.
+
+| Input slice | Signal | Units |
+| --- | --- | --- |
+| `0` | Command | Rest 0, walk 0.5, run 1 |
+| `1:17` | Last measured tension of each opposing muscle | N |
+| `17:25` | Hip and knee angles relative to rest | rad |
+| `25:41` | Activations applied on the preceding tick | 0 to 1 |
+| `41:53` | Four world-space pad force vectors, XYZ per pad | N |
+| `53:56` | Apparent gravity in the torso frame | m/s² |
+
+The network scales tensions by muscle capacity, pad forces by body weight and apparent gravity by standard gravity. The walker clears previous activations on reset. For a live control tick with a loaded CPU policy, use
+
+```python
+from training.simple.nn import WALK, live_observation
+
+inputs = live_observation(walker, WALK)
+walker.step(policy(inputs).tolist())
+```
+
+For differentiable training, pass the Hotfish input tensor and returned readings to `rollout_observations(command, activations, readings)`. The result has shape `(ticks, batch, 56)`. A row describes the state **after** its action was applied. Pair it with the next action for imitation. Keep the first observation of each episode separate so the previous action cannot leak across resets.
+
 ## Training data
 
 Use `from training.simple.ik import solve_gait` and call `gait = solve_gait()`. To export the default cycle to a new NumPy archive, run `python -m training.simple.ik trot.npz`.
