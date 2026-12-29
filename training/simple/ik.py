@@ -7,7 +7,7 @@ import numpy as np
 from hotfish import physics
 
 from .model import (
-    DT, SUBSTEPS, _FLOOR, _FLOOR_POSITION, _HIPS, _HIP_LIMITS, _HIP_REST,
+    DT, SUBSTEPS, _FLOOR, _FLOOR_POSITION, _FRICTION, _HIPS, _HIP_LIMITS, _HIP_REST,
     _HIP_TO_KNEE, _KNEE_LIMITS, _KNEE_REST, _LOWER_CENTER, _MAX_FORCE,
     _LOWER, _MOMENT_ARM, _SEGMENT_MASS, _TORSO_MASS, _UPPER, _UPPER_CENTER,
     _muscle_pair, _muscle_step, pair_power,
@@ -19,7 +19,6 @@ _EDGE = _LOWER.size[1] / 2
 _DISTAL = _LOWER.size[2]
 _SHIN = hypot(_EDGE, _DISTAL)
 _OFFSET = atan2(_EDGE, _DISTAL)
-_WEIGHT = -GRAVITY[2] * (_TORSO_MASS + 8 * _SEGMENT_MASS)
 _CAPACITY = np.array(_MAX_FORCE[:2])
 
 
@@ -51,7 +50,7 @@ def _moment(arm, force):
     return arm[..., 0]*force[..., 1] - arm[..., 1]*force[..., 0]
 
 
-def _torques(q, feet, load):
+def _torques(q, feet, support):
     """Planar Newton-Euler balance about each hinge for a level, translating torso."""
     hip = q[:, 0] + _HIP_REST
     shin = hip + q[:, 1] + _KNEE_REST
@@ -65,12 +64,22 @@ def _torques(q, feet, load):
     def force(center):
         return _SEGMENT_MASS * (_derivative(_derivative(center)) - GRAVITY[1:])
 
+    # Each diagonal carries two identical legs. The ground must also
+    # accelerate the swinging legs, even when torso height stays constant.
+    upper_force, lower_force = force(upper), force(lower)
+    leg_force = upper_force + lower_force
+    half_load = leg_force + np.roll(leg_force, len(q)//2, axis=0)
+    half_load[:, 1] -= _TORSO_MASS * GRAVITY[2]/2
+    if np.any(abs(half_load[:, 0]) > _FRICTION * half_load[:, 1]):
+        raise ValueError("Swing exceeds available ground traction. Allow more swing time.")
+    # Negative Y is forward. Only planted feet can push against the ground.
+    reaction = support[:, None] * half_load
     upper_spin = inertia(_UPPER) * _derivative(_derivative(hip))
     lower_spin = inertia(_LOWER) * _derivative(_derivative(shin))
-    h = (_moment(upper, force(upper)) + _moment(lower, force(lower))
-         + upper_spin + lower_spin - feet[:, 0]*load)
-    k = (_moment(lower - knee, force(lower)) + lower_spin
-         - (feet[:, 0] - knee[:, 0])*load)
+    h = (_moment(upper, upper_force) + _moment(lower, lower_force)
+         + upper_spin + lower_spin - _moment(feet, reaction))
+    k = (_moment(lower - knee, lower_force) + lower_spin
+         - _moment(feet - knee, reaction))
     return np.stack([h, k], axis=1)
 
 
@@ -121,6 +130,7 @@ class Gait:
     torques: np.ndarray
     activations: np.ndarray
     power: np.ndarray
+    support: np.ndarray
     speed: float
     height: float
 
@@ -128,6 +138,34 @@ class Gait:
     def energy_j(self) -> float:
         """Estimated energy for the reference cycle, before simulation."""
         return float(self.power.sum() * DT)
+
+    def controlled_activations(self, tick: int, world: physics.World) -> np.ndarray:
+        """Adjust the reference pulls for forward speed, heading and roll."""
+        torso = physics.RigidBody(0)
+        pose = world.pose(torso)
+        lateral, _, _, x, y, z, w = np.frombuffer(
+            pose.buffer.get_data(pose.offset, pose.byte_size), np.float32
+        ).tolist()
+        yaw = atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
+        velocity = world.rigid_velocity(torso)
+        # Hotfish may pad the linear velocity before the angular vector.
+        _, vy, *_, roll_rate, _ = np.frombuffer(
+            velocity.buffer.get_data(velocity.offset, velocity.byte_size), np.float32
+        ).tolist()
+        i = tick % len(self.activations)
+        # Increase backward push when moving too slowly. Transfer propulsion
+        # with the load so the suspended diagonal can complete its swing.
+        drive = np.clip(.02*(self.speed + vy), -.04, .04)
+        # Positive yaw turns toward +X. Push the left feet back to turn right.
+        # Bias the push as the torso rolls onto that side, before drift builds.
+        steer = np.clip(.16*lateral + .30*yaw + .06*roll_rate, -.06, .06)
+        clearance = self.feet[i, :, 1] + self.height
+        planted = np.clip(1 - clearance/.10, 0., 1.)
+        bias = steer * planted * np.array([1, -1, 1, -1])
+        bias += drive * self.support[i]
+        # A smaller knee correction keeps the pad near its planned height.
+        correction = bias[:, None] * np.array([1., -1., .25, -.25])
+        return np.clip(self.activations[i] + correction.ravel(), 0., 1.)
 
     def initial_state(self):
         """Rigid state in Hotfish rollout order, including the static floor."""
@@ -170,10 +208,10 @@ class Gait:
         world.step(DT/SUBSTEPS)
 
 
-def solve_gait(*, ticks=120, speed=.70, height=1.39, lift=.65, stance=.60, offset=-.18):
+def solve_gait(*, ticks=168, speed=.50, height=1.39, lift=.65, stance=.625, offset=-.14):
     """Plan a cycle moving along -Y with a level torso and no stance slip.
 
-    Speed is the reference speed in m/s. Height, lift and stance-centre
+    Speed is the reference speed in m/s. Height, nominal lift and stance-centre
     offset along Y are in metres. Stance is the planted fraction of a cycle.
     """
     if not np.isfinite([speed, height, lift, stance, offset]).all() or height <= lift or lift <= 0:
@@ -185,13 +223,18 @@ def solve_gait(*, ticks=120, speed=.70, height=1.39, lift=.65, stance=.60, offse
     stride = speed * ticks * DT
     y = offset + stride * (phase - stance/2 - u**3*(10 - 15*u + 6*u*u))
     z = -height + lift * (4*u*(1-u))**3
-    feet = np.stack([y, z], axis=1)
+    # Take the hip sweep from a level stride and the knee bend from the
+    # lifted target. Let the pad arc back as the knee folds, so the hip
+    # doesn't have to reverse sharply to hold the pad on a vertical path.
+    hip = inverse_kinematics(np.stack([y, np.full_like(z, -height)], axis=1))[:, 0] + _HIP_REST
+    knee = inverse_kinematics(np.stack([y, z], axis=1))[:, 1] + _KNEE_REST
+    feet = _down(hip, _HIP_TO_KNEE) + _down(hip + knee - _OFFSET, _SHIN)
     q = inverse_kinematics(feet)
     dq = _derivative(q)
     # Share weight continuously between the two diagonals during handover.
     s = np.clip(np.minimum(phase, stance - phase)/(stance - .5), 0, 1)
     support = s*s*(3 - 2*s)
-    torque = _torques(q, feet, _WEIGHT * support / 2)
+    torque = _torques(q, feet, support)
     inputs, power = _recruit(q, dq, torque, support, phase > stance)
 
     def diagonals(x):
@@ -201,7 +244,7 @@ def solve_gait(*, ticks=120, speed=.70, height=1.39, lift=.65, stance=.60, offse
     return Gait(diagonals(feet), diagonals(q).reshape(ticks, 8),
                 diagonals(dq).reshape(ticks, 8), diagonals(torque).reshape(ticks, 8),
                 diagonals(inputs).reshape(ticks, 16), diagonals(power).sum(axis=(1, 2)),
-                speed, height)
+                diagonals(support), speed, height)
 
 
 if __name__ == "__main__":

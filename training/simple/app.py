@@ -69,8 +69,8 @@ def main():
                     if abs(y) > _FLOOR.size[1]/2 - 3 or abs(x) > _FLOOR.size[0]/2 - 1 or z < -.65:
                         gait.start(walker.world)
                         history.samples.clear()
-                inputs = gait.activations[tick % ticks]
-                walker.step(inputs)
+                inputs = gait.controlled_activations(tick, walker.world)
+                walker.step(inputs.tolist())
                 history.samples.append((inputs, walker.energy_j))
                 tick += 1
                 remaining -= DT
