@@ -1,0 +1,9 @@
+.panel { background: #10212d; border-radius: 12px; }
+.chart { background: #192f3d; border-radius: 7px; }
+.title { color: #f4f8fc; font-size: 21px; }
+.label { color: #e7eff7; font-size: 15px; }
+.meta { color: #adc1d2; font-size: 14px; }
+axis { color: #9eb4c5; font-size: 11px; }
+.positive { color: #59e1cd; font-size: 15px; stroke-width: 2px; }
+.negative { color: #ffab75; font-size: 15px; stroke-width: 2px; }
+.energy { color: #dfb2ff; font-size: 16px; stroke-width: 2px; }

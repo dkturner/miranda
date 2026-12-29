@@ -1,0 +1,25 @@
+<canvas vsize="1280,800" scale="bestfit" stylesheet="gait.css">
+  <rectangle position="16,16" size="454,768" class="panel">
+    <text class="title" position="18,10" size="265,32">Muscle activation</text>
+    <text class="meta" position="316,16" size="130,22">${duration}</text>
+    <text class="positive" position="18,45" size="120,20">+ Positive</text>
+    <text class="negative" position="144,45" size="125,20">- Negative</text>
+    <text class="meta" position="316,45" size="120,20">Range   0 to 1</text>
+    <rectangle list-binding="${charts}" position="${x},${y}" size="210,123" class="chart">
+      <text class="label" position="10,4" size="196,22">${label}</text>
+      <plot position="3,27" size="204,94" data="${points}">
+        <axis name="X" source="${time}" label=""/>
+        <axis name="Y" source="${limit}" label=""/>
+        <line class="positive" points="${time},${positive}"/>
+        <line class="negative" points="${time},${negative}"/>
+      </plot>
+    </rectangle>
+    <text class="title" position="18,596" size="212,28">Est. energy cost</text>
+    <text class="energy" position="236,600" size="215,24">${energy}</text>
+    <plot position="12,628" size="430,131" data="${costs}">
+      <axis name="X" source="${time}" label="Time (s)"/>
+      <axis name="Y" source="${zero}" label="J / tick"/>
+      <line class="energy" points="${time},${cost}"/>
+    </plot>
+  </rectangle>
+</canvas>

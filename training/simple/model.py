@@ -2,10 +2,11 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import cos, sin
+from math import cos, pi, sin
 from struct import Struct, iter_unpack
 from typing import cast, overload
 
+import numpy as np
 from hotfish import direct, geom, linalg, physics, pyscene, tensor
 
 from .sensors import GRAVITY, Sensors, read_sensors, rollout_sensors, torso_velocity
@@ -14,7 +15,9 @@ from .sensors import GRAVITY, Sensors, read_sensors, rollout_sensors, torso_velo
 DT = 1 / 120
 SUBSTEPS = 4
 _TORSO = physics.Box([1.0, 3.0, 1.0])
-_SEGMENT = physics.Box([0.2, 0.2, 0.75])
+_UPPER = physics.Box([0.2, 0.2, 0.75])
+# The shin starts at the knee and ends at the original sole position.
+_LOWER = physics.Box([0.2, 0.2, 0.625])
 _FLOOR = physics.Box([4.0, 50.0, 0.2])
 _FLOOR_POSITION = [0.0, 0.0, -1.5]
 _FRICTION = 0.9
@@ -23,7 +26,11 @@ _HIP_REST = -0.75
 _KNEE_REST = 0.9
 _HIP_TO_KNEE = 1.0
 _UPPER_CENTER = 0.5
-_LOWER_CENTER = 0.25
+_LOWER_CENTER = _LOWER.size[2] / 2
+_HIP_LIMITS = [-0.85, 1.3]
+_KNEE_LIMITS = [-_KNEE_REST, pi - _KNEE_REST]
+_TORSO_MASS = 8.0
+_SEGMENT_MASS = 1.0
 _POSE = Struct("=7f")
 
 # Each hinge has a positive and negative pull, in that order. A muscle
@@ -47,7 +54,13 @@ def _unit(value: float) -> float: ...
 def _unit(value: tensor.Expr) -> tensor.Expr: ...
 
 
-def _unit(value: float | tensor.Expr):
+@overload
+def _unit(value: np.ndarray) -> np.ndarray: ...
+
+
+def _unit(value: float | tensor.Expr | np.ndarray):
+    if isinstance(value, np.ndarray):
+        return np.clip(value, 0.0, 1.0)
     if isinstance(value, tensor.Expr):
         return tensor.minimum(tensor.maximum(value, tensor.Expr(0.0)), tensor.Expr(1.0))
     return min(1.0, max(0.0, value))
@@ -71,6 +84,8 @@ def _muscle_pair(a, b, angle, speed, capacity):
     # muscle alone halves the restoring slope at full co-contraction.
     if isinstance(positive, tensor.Expr):
         scale = tensor.maximum(tensor.Expr(1.0), tensor.maximum(positive, negative))
+    elif isinstance(positive, np.ndarray):
+        scale = np.maximum(1.0, np.maximum(positive, negative))
     else:
         scale = max(1.0, positive, negative)
     positive = capacity * _unit(positive / scale)
@@ -88,6 +103,16 @@ def _muscle_step(activations: Sequence[float], joints: Sequence[tuple[float, flo
         forces.extend((positive, negative))
         commands.append(command)
     return commands, tuple(forces)
+
+
+def pair_power(a, b, positive, negative, speed, capacity):
+    """Estimated W per joint, including isometric effort and gross work.
+
+    The heat coefficient (0.4/s) is a tuning parameter. Both muscles pay
+    for activation and movement, even when their net torque is zero.
+    """
+    heat = 0.4 * capacity * _MOMENT_ARM * (a*a + b*b)
+    return heat + _MOMENT_ARM * abs(speed) * (positive + negative)
 
 
 def _joint_speeds(orientation: tensor.Expr, spin: tensor.Expr) -> tensor.Expr:
@@ -113,7 +138,7 @@ def build_model() -> physics.Model:
     motors apply the net torques from the sixteen muscle forces.
     """
     model = physics.Model(gravity=GRAVITY)
-    torso = model.add_rigid(_TORSO, mass=8.0)
+    torso = model.add_rigid(_TORSO, mass=_TORSO_MASS)
     settings = physics.JointSettings(
         stiffness=100_000, damping=200, angular_stiffness=4000, angular_damping=12
     )
@@ -121,10 +146,10 @@ def build_model() -> physics.Model:
 
     def segment(
         parent: physics.RigidBody, anchor: list[float], angle: float,
-        offset: float, limits: list[float], torque: float,
+        shape: physics.Box, offset: float, limits: list[float], torque: float,
     ) -> physics.RigidBody:
         pose = physics.Pose(_down(anchor, angle, offset), [sin(angle / 2), 0, 0, cos(angle / 2)])
-        body = model.add_rigid(_SEGMENT, mass=1.0, pose=pose, contact=grip)
+        body = model.add_rigid(shape, mass=_SEGMENT_MASS, pose=pose, contact=grip)
         hinge = model.add_joint(
             physics.JointType.HINGE, parent, body, anchor, axis=[1, 0, 0],
             limits=limits, settings=settings,
@@ -136,8 +161,8 @@ def build_model() -> physics.Model:
     for x, y in _HIPS:
         hip = [x, y, 0.0]
         knee = _down(hip, _HIP_REST, _HIP_TO_KNEE)
-        upper = segment(torso, hip, _HIP_REST, _UPPER_CENTER, [-0.85, 1.3], _HIP_TORQUE)
-        segment(upper, knee, _HIP_REST + _KNEE_REST, _LOWER_CENTER, [-0.9, 1.4], _KNEE_TORQUE)
+        upper = segment(torso, hip, _HIP_REST, _UPPER, _UPPER_CENTER, _HIP_LIMITS, _HIP_TORQUE)
+        segment(upper, knee, _HIP_REST + _KNEE_REST, _LOWER, _LOWER_CENTER, _KNEE_LIMITS, _KNEE_TORQUE)
 
     model.add_static(_FLOOR, position=_FLOOR_POSITION, contact=grip)
     return model
@@ -170,7 +195,7 @@ def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: i
     contact = physics.RigidContactSettings(stiffness=24_000, damping=100, slip_speed=0.4)
     after = model.rigid_step(*state, commands, dt=DT / SUBSTEPS, contact=contact)
     angles = model.joint_coordinates(after[0], after[1])
-    sensors = rollout_sensors(state, after, DT / SUBSTEPS, _SEGMENT, _FLOOR, _FRICTION, contact)
+    sensors = rollout_sensors(state, after, DT / SUBSTEPS, _LOWER, _FLOOR, _FRICTION, contact)
     return tensor.compile_rollout(d, state, activations, after, observations=(angles, forces, *sensors))
 
 
@@ -199,22 +224,51 @@ class BodyTransforms:
         return self.front_left, self.front_right, self.back_left, self.back_right
 
 
+def _joint_sphere(radius: float) -> geom.TriangleMesh:
+    """Shared visual mesh from evenly distributed points on a sphere."""
+    i = np.arange(768)
+    z = 1 - 2 * (i + 0.5) / len(i)
+    r = np.sqrt(1 - z*z)
+    azimuth = i * pi * (3 - np.sqrt(5))
+    points = np.column_stack((r*np.cos(azimuth), r*np.sin(azimuth), z))
+    mesh = geom.TriangleMesh.convex_hull((radius * points).tolist())
+    normals = np.asarray(mesh.positions) / radius
+    mesh.vertex_attributes.set("normal", geom.AttributeType.VEC3, normals.tolist())
+    return mesh
+
+
 def _build_scene(scene: pyscene.Scene) -> tuple[pyscene.Container, BodyTransforms]:
+    def matte(color):
+        surface = scene.add_material("pbr").set_param("roughnessFactor", .9)
+        return surface.set_param("metallicFactor", 0.).set_param("baseColorFactor", (*color, 1.))
+
     root = scene.add_container()
-    floor = scene.add_material()
-    floor.set_param("baseColorFactor", (0.2, 0.4, 0.8, 1.0))
+    floor = matte((.065, .12, .17))
     ground = scene.add_apply().set(floor).set(scene.add_transform().translate(*_FLOOR_POSITION))
     root.add(ground.then(scene.add_mesh(geom.PolygonMesh.cuboid(*_FLOOR.size))))
+    # Metre marks make forward travel visible under the tracking camera.
+    stripe = matte((.18, .30, .37))
+    mark = scene.add_mesh(geom.PolygonMesh.cuboid(_FLOOR.size[0], .012, .001))
+    half_track = int(_FLOOR.size[1]/2)
+    for y in range(1 - half_track, half_track):
+        line = scene.add_transform().translate(0, y, _FLOOR_POSITION[2] + _FLOOR.size[2]/2)
+        root.add(scene.add_apply().set(stripe).set(line).then(mark))
 
     torso = scene.add_transform()
-    body = scene.add_apply().set(torso)
+    shell = matte((.62, .77, .86))
+    body = scene.add_apply().set(torso).set(shell)
     body.then(scene.add_mesh(geom.PolygonMesh.cuboid(*_TORSO.size)))
     root.add(body)
 
     # Mesh centres are offsets from the pivots, outside the joint chain.
-    segment = scene.add_mesh(geom.PolygonMesh.cuboid(*_SEGMENT.size))
-    upper_box = scene.add_apply().set(scene.add_transform().translate(0, 0, -_UPPER_CENTER)).then(segment)
-    lower_box = scene.add_apply().set(scene.add_transform().translate(0, 0, -_LOWER_CENTER)).then(segment)
+    def link(shape, offset):
+        mesh = scene.add_mesh(geom.PolygonMesh.cuboid(*shape.size))
+        return scene.add_apply().set(scene.add_transform().translate(0, 0, -offset)).then(mesh)
+
+    limb_material = matte((.2, .56, .68))
+    upper_box = link(_UPPER, _UPPER_CENTER)
+    lower_box = link(_LOWER, _LOWER_CENTER)
+    joint = scene.add_apply().set(matte((.95, .52, .16))).then(scene.add_mesh(_joint_sphere(.175)))
     limbs = []
     for x, y in _HIPS:
         limb = LimbTransforms(scene.add_transform(), scene.add_transform())
@@ -222,9 +276,9 @@ def _build_scene(scene: pyscene.Scene) -> tuple[pyscene.Container, BodyTransform
         limbs.append(limb)
         hip = scene.add_apply().set(scene.add_transform().translate(x, y, 0)).set(limb.upper)
         knee = scene.add_apply().set(scene.add_transform().translate(0, 0, -_HIP_TO_KNEE)).set(limb.lower)
-        body.then(hip)
-        hip.then(upper_box).then(knee)
-        knee.then(lower_box)
+        body.then(hip.set(limb_material))
+        hip.then(joint).then(upper_box).then(knee)
+        knee.then(joint).then(lower_box)
     return root, BodyTransforms(torso, *limbs)
 
 
@@ -234,27 +288,33 @@ class SimpleWalker:
     Leg order is front left, front right, back left, back right.
     spring_forces holds the last applied tensions in N, in the same order.
     sensors averages the last control interval. sensor_samples preserves its
-    individual substeps, including brief impacts.
+    individual substeps, including brief impacts. energy_j is the estimated
+    energy spent during that interval, in joules.
     """
 
     action_count = MUSCLE_COUNT
 
-    def __init__(self, d: direct.Device) -> None:
+    def __init__(self, d: direct.Device, subpass: direct.Subpass | None = None) -> None:
         self.model = build_model()
         self.world = self.model.compile(d, contact_report=True)
         self.spring_forces = (0.0,) * MUSCLE_COUNT
         self.sensors = Sensors.empty()
         self.sensor_samples: list[Sensors] = []
+        self.energy_j = 0.0
 
         scene = pyscene.Scene()
         root, self._transforms = _build_scene(scene)
-        self.renderer, self._body = scene.create_drawables(d, [root])
+        lights = scene.add_parallel()
+        lights.add(scene.add_light("Key", direction=[-0.8, 1, -1.1], intensity=2.8))
+        lights.add(scene.add_light("Fill", direction=[0.7, -1, -0.5], intensity=1.6))
+        self.renderer, self._lights, self._body = scene.create_drawables(d, [lights, root], subpass)
 
     def reset(self) -> None:
         self.world.reset()
         self.spring_forces = (0.0,) * MUSCLE_COUNT
         self.sensors = Sensors.empty()
         self.sensor_samples = []
+        self.energy_j = 0.0
         self._sync_transforms()
 
     def joint_state(self) -> list[tuple[float, float]]:
@@ -262,16 +322,23 @@ class SimpleWalker:
         view = self.world.joint_tensor.view
         return list(iter_unpack("=2f", view.buffer.get_data(view.offset, view.byte_size)))
 
+    @property
+    def torso_position(self) -> list[float]:
+        return self._transforms.torso.matrix[3][:3]
+
     def step(self, activations: Sequence[float]) -> list[tuple[float, ...]]:
         """Advance one DT and return the applied forces for every substep."""
         if len(activations) != MUSCLE_COUNT:
             raise ValueError(f"Expected {MUSCLE_COUNT} muscle activations")
         inputs = [_unit(float(value)) for value in activations]
         samples = []
+        speeds = []
         self.sensor_samples = []
         velocity = torso_velocity(self.world)
         for _ in range(SUBSTEPS):
-            commands, forces = _muscle_step(inputs, self.joint_state())
+            joints = self.joint_state()
+            speeds.append([speed for _, speed in joints])
+            commands, forces = _muscle_step(inputs, joints)
             self.world.set_motor_commands(commands)
             self.world.step(DT / SUBSTEPS)
             self.spring_forces = forces
@@ -279,8 +346,12 @@ class SimpleWalker:
             new_velocity = torso_velocity(self.world)
             acceleration = (new_velocity - velocity) / (DT / SUBSTEPS)
             velocity = new_velocity
-            self.sensor_samples.append(read_sensors(self.world, acceleration, _SEGMENT, _FLOOR))
+            self.sensor_samples.append(read_sensors(self.world, acceleration, _LOWER, _FLOOR))
         self.sensors = Sensors.average(self.sensor_samples)
+        pulls = np.asarray(samples)
+        power = pair_power(np.asarray(inputs[::2]), np.asarray(inputs[1::2]),
+                           pulls[:, ::2], pulls[:, 1::2], np.asarray(speeds), np.asarray(_MAX_FORCE))
+        self.energy_j = float(power.sum() * (DT / SUBSTEPS))
         self._sync_transforms()
         return samples
 
@@ -296,4 +367,5 @@ class SimpleWalker:
             limb.set_angles(hip, knee)
 
     def draw(self, dc: direct.DrawContext) -> None:
+        self._lights.draw(dc)
         self._body.draw(dc)

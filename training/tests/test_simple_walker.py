@@ -20,9 +20,9 @@ class SimpleWalkerTests(unittest.TestCase):
         for i, (x, y) in enumerate(hips):
             upper, lower = poses[1 + 2*i:3 + 2*i]
             np.testing.assert_allclose(upper.position, [x, y - 0.5*sin(0.75), -0.5*cos(0.75)])
-            np.testing.assert_allclose(lower.position, [
-                x, y - sin(0.75) + 0.25*sin(0.15), -cos(0.75) - 0.25*cos(0.15),
-            ], atol=1e-6)
+            knee = np.array([x, y - sin(0.75), -cos(0.75)])
+            shin = np.array([0, sin(0.15), -cos(0.15)]) * 0.625
+            np.testing.assert_allclose(lower.position, knee + shin/2, atol=1e-6)
 
     @unittest.skipUnless(os.getenv("MIRANDA_TEST_HOTFISH"), "requires Vulkan")
     def test_motor_gradients_through_floor_contact(self):
