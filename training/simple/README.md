@@ -56,6 +56,52 @@ The default plan contains 72 recovery ticks followed by 36 ticks at fixed standi
 
 Run the five starting conditions with `MIRANDA_TEST_HOTFISH=1 python -m unittest -v tests.test_simple_recovery` from the `training` directory. This exercises the differentiable Hotfish solver. The live preview uses a different contact solver, so the same pulls can produce different settling times.
 
+## Randomized recovery starts
+
+`sample_starts` returns a batch of initial rigid states ready for the recovery optimizer. Use an integer seed to reproduce a batch, or pass the same `numpy.random.Generator` across calls for successive batches.
+
+```python
+from hotfish import direct
+from training.simple.recovery import RecoveryOptimizer
+from training.simple.starts import sample_starts
+
+batch = sample_starts(6, seed=81)
+device = direct.Device()
+try:
+    solver = RecoveryOptimizer(device, batch_size=len(batch.kind))
+    plan = solver.solve(batch.state, iterations=6)
+    print(batch.kind, plan.speed_rms, plan.pad_loads)
+finally:
+    device.wait_idle()
+```
+
+The default mix gives equal weight to six conditions. Each count is within one sample of its requested share. This is a starting distribution for coverage. Adjust it to the situations the walker encounters.
+
+| Kind | Default variation |
+| --- | --- |
+| `near_rest` | All pads down, torso lowered by 0–4 cm |
+| `crouch` | All pads down, torso lowered by 8–19 cm |
+| `single` | One pad lifted 5–30 cm, balanced across legs |
+| `diagonal` | Two opposing pads lifted independently 5–30 cm, balanced across diagonals |
+| `moving` | All pads down, sliding forward or backward at 0.10–0.55 m/s |
+| `gait` | Phases spread across the reference trot with limb velocities and spins preserved |
+
+Synthetic poses vary fore–aft pad placement by up to 7 cm per foot and torso pitch and roll by up to 2° each. They use the shallow torso drop except in `crouch`. The solver accounts for pad width when the torso rolls. Infeasible ranges can raise an IK error. The gait samples use the original gait geometry and motion.
+
+To focus on raised feet and crouches, supply relative weights and bounds in metres, m/s and radians. Omitted kinds then have zero weight.
+
+```python
+from training.simple.starts import StartRanges, sample_starts
+
+batch = sample_starts(
+    48, seed=42,
+    mix={"crouch": 2, "single": 1, "diagonal": 1},
+    ranges=StartRanges(crouch=(.10, .16), lift=(.05, .20), tilt=.025),
+)
+```
+
+`batch.lifts` records pad clearances in leg order. `batch.gait_tick` gives the source phase or −1 for synthetic starts. These are initial conditions only. A pad on the floor has zero clearance, and its actual load comes from simulation. Synthetic starts have no preceding muscle command or sensor history.
+
 ## Training data
 
 Use `from training.simple.ik import solve_gait` and call `gait = solve_gait()`. To export the default cycle to a new NumPy archive, run `python -m training.simple.ik trot.npz`.
