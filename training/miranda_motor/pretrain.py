@@ -380,11 +380,16 @@ class MarkerWindows:
         sensed[:, 6 + self.leg] += dv
         return sensed
 
-    def sample(self, batch, seed, *, validation=False):
+    def sample(self, batch, seed, *, validation=False, reference_level=None):
         gen = torch.Generator(device=self.device).manual_seed(seed)
         frames, counts = self.starts[validation]
         families = (torch.arange(batch, device=self.device) + seed) % len(NAMES)
         variants = torch.randint(self.variants, (batch,), device=self.device, generator=gen)
+        if reference_level is not None:
+            # Keep one complete set of current commands alongside varied clips.
+            # The joint trainer adds live samples separately, without replacing
+            # any of the balanced reference windows.
+            variants[:len(NAMES)] = LEVELS.index(reference_level)
         clips = families * self.variants + variants
         draw = torch.rand(batch, device=self.device, generator=gen)
         starts = frames[clips, (draw * counts[clips]).long()]
@@ -413,7 +418,7 @@ class MarkerWindows:
                              families == NAMES.index("stairs"), torch.zeros_like(targets[:, 0]))
         # Physical starts carry actual load distribution, pelvis motion,
         # motor activation and velocity, including pre-fall recovery states.
-        if validation in self.live:
+        if reference_level is None and validation in self.live:
             archives = [(self.live[validation], order[batch//2:3*batch//4])]
             if not validation and self.policy_starts is not None:
                 archives = [(self.live[False], order[batch//2:5*batch//8]),
@@ -590,3 +595,52 @@ class MarkerWindows:
 
     def loss(self, actor, batch, energy_weight=DEFAULT_ENERGY_WEIGHT):
         return self.terms(actor, batch).objective(energy_weight)
+
+
+class TrajectoryTeacher:
+    """Supervise every command and recovery from the current Hotfish rollout."""
+    def __init__(self, windows, seed, energy_weight):
+        self.windows = windows
+        self.seed = seed
+        self.energy_weight = energy_weight
+
+    def begin(self, update, level):
+        self.draw = self.seed + update * 1009
+        self.level = level
+        self.records = []
+        self.errors = []
+
+    @torch.no_grad()
+    def capture(self, env):
+        # Snapshot before the action. Dropping near-deadline starts prevents
+        # the reduced solver from rehearsing fictitious post-episode holds.
+        valid = env.task.age + WINDOW <= env.task.horizon
+        if valid.any():
+            self.records.append(self.windows.take_rows(self.windows.physical_window(env), valid))
+
+    def loss(self, actor):
+        w = self.windows
+        seed = self.draw + len(self.errors)
+        batch = w.sample(4 * len(NAMES), seed, reference_level=self.level)
+        if self.records:
+            if len(self.records) > 1:
+                self.records = [w.archive(self.records)]
+            live = self.records[0]
+            gen = torch.Generator(device=w.device).manual_seed(seed + 17011)
+            indices = torch.randperm(len(live[0]), generator=gen, device=w.device)[:len(batch[0])]
+            batch = w.archive([batch, w.take_rows(live, indices)])
+        terms = w.terms(actor, batch)
+        self.errors.append(terms.marker_mse.detach())
+        return terms.objective(self.energy_weight)
+
+    @torch.no_grad()
+    def metrics(self, actor):
+        if not self.errors:
+            return {}
+        # Use the same reference windows after each update so the plot is
+        # independent of the changing mix of live recovery states.
+        check = self.windows.sample(8 * len(NAMES), self.seed + 51991,
+                                    validation=True, reference_level=self.level)
+        return dict(trajectory_rmse_m=float(torch.stack(self.errors).mean().sqrt()),
+                    trajectory_check_m=float(self.windows.terms(actor, check).marker_mse.sqrt()),
+                    trajectory_live_starts=sum(len(record[0]) for record in self.records))

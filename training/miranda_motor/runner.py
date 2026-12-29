@@ -333,7 +333,10 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
     weight = args.pretrain_energy
     windows = MarkerWindows(env)
     actor = agent.actor
-    optimizer = torch.optim.Adam(actor.feedback.parameters(), lr=2e-4)
+    warmup_params = list(actor.feedback.parameters())
+    if getattr(actor, "balance", None) is not None:
+        warmup_params.extend(actor.balance.parameters())
+    optimizer = torch.optim.Adam(warmup_params, lr=2e-4)
     first = saved.get("pretrain_update", 0)
     if first:
         optimizer.load_state_dict(saved["optimizer"])
@@ -422,7 +425,7 @@ def pretrain(agent, env, args, run, course, rng, stop, saved, *, ppo_update, cri
             loss = loss + .01 * recruitment_loss
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(actor.feedback.parameters(), 1., error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(warmup_params, 1., error_if_nonfinite=True)
         optimizer.step()
         stopping = stop.exists()
         if step == 1 or step % 64 == 0 or step == args.pretrain_steps or stopping:
@@ -594,12 +597,14 @@ def _train(args, run, stop):
                 return
             print("Checking pretrained commands in full Hotfish trials.", flush=True)
         if args.lr is None:
-            args.lr = 1e-6 if marker else 1e-5
+            args.lr = 5e-8 if marker else 1e-5
+        if marker:
+            agent.actor.enable_balance()
         opt = ppo.optimizer(agent, args.lr)
         if newly_pretrained and critic_optimizer is not None:
-            opt.load_state_dict(critic_optimizer)
+            ppo.restore_optimizer(opt, critic_optimizer)
         elif args.resume and not newly_pretrained:
-            opt.load_state_dict(data["optimizer"])
+            ppo.restore_optimizer(opt, data["optimizer"])
         handoff = data.get("settings", {}).get("handoff") if args.resume and not newly_pretrained else None
         if requested_handoff or newly_pretrained or (not args.resume and data.get("kind") == "pretrained"):
             previous_handoff = handoff
@@ -609,7 +614,7 @@ def _train(args, run, stop):
             if handoff["gain"] != 1.:
                 course.recheck()
                 # A scaled head starts a new policy distribution. Keep critic moments.
-                for parameter in opt.param_groups[0]["params"]:
+                for parameter in ppo.actor_parameters(opt):
                     opt.state.pop(parameter, None)
             args.handoff = handoff
             save_training(agent, opt, course, first, args, rng, env, latest)
@@ -622,7 +627,7 @@ def _train(args, run, stop):
             save_training(agent, opt, course, first, args, rng, env, latest)
             if try_walk_launch(agent, dev, args, run, stop, first):
                 course.recheck()
-                for parameter in opt.param_groups[0]["params"]:
+                for parameter in ppo.actor_parameters(opt):
                     opt.state.pop(parameter, None)
                 args.handoff = None
             if stop.exists():
@@ -646,6 +651,28 @@ def _train(args, run, stop):
             gait_replay = RecruitmentReplay(env, saved_gait.get("examples"), standing)
             gait_update = saved_gait.get("update")
 
+        trajectory = None
+        if marker:
+            from .pretrain import DEFAULT_ENERGY_WEIGHT, MarkerWindows, TrajectoryTeacher
+
+            agent.actor.use_shared_exploration()
+            args.trajectory_version = 1
+            if args.resume and data["settings"].get("trajectory_version") != args.trajectory_version:
+                # Do not carry the previous noisy actor direction into a new
+                # objective. Keep the critic and step counter. Start smaller
+                # because the same action change now costs much more KL.
+                for parameter in ppo.actor_parameters(opt):
+                    opt.state.pop(parameter, None)
+                group = opt.param_groups[0]
+                group["lr"] = min(group["lr"], 5.e-8)
+            weight = args.pretrain_energy
+            if weight is None:
+                weight = data.get("settings", {}).get("trajectory_energy")
+            args.trajectory_energy = DEFAULT_ENERGY_WEIGHT if weight is None else weight
+            print("Calibrating trajectory supervision for all eight actions.", flush=True)
+            probe = simulator_for(agent)(dev, len(NAMES), args.backend, args.seed + 4193, args.noise)
+            trajectory = TrajectoryTeacher(MarkerWindows(probe), args.seed, args.trajectory_energy)
+            del probe
         evaluator = None
         ids = np.arange(env.n)
         env.reset(ids, *course.sample(env.n, rng))
@@ -673,8 +700,12 @@ def _train(args, run, stop):
                 if examples is not None:
                     gait_replay.add(examples, draw)
                 gait_update = completed
-            batch, stats = ppo.collect(agent, env, course, rng, args.steps, args.energy)
+            if trajectory is not None:
+                trajectory.begin(step, level)
+            batch, stats = ppo.collect(agent, env, course, rng, args.steps, args.energy,
+                                       trajectory=trajectory)
             train_info = ppo.update(agent, opt, batch, args.epochs, args.mini,
+                                    trajectory=trajectory,
                                     supervised_loss=gait_replay.loss if gait_replay else None)
             if gait_replay is not None:
                 train_info["supervised_examples_in_replay"] = len(gait_replay)

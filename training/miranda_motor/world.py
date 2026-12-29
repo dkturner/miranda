@@ -157,7 +157,7 @@ class Simulator:
         self.reset(np.arange(self.n), np.zeros(self.n, dtype=int), np.zeros(self.n))
 
     @torch.no_grad()
-    def reset(self, indices, skills, levels, *, spawn_x=None, body_start=None):
+    def reset(self, indices, skills, levels, *, spawn_x=None, body_start=None, same_start=False):
         ids = np.array(indices, dtype=int)
         if not len(ids):
             return
@@ -180,6 +180,8 @@ class Simulator:
         self.solver.reset(ids.tolist())
         scale = np.where(skills == GRASP, 0.0, 0.002 + 0.022 * levels)
         lean = self.rng.uniform(-1.0, 1.0, (len(ids), 2)) * scale[:, None]
+        if same_start:
+            lean[:] = lean[0]
         loc = hands.spawn(r, levels, self.rng)
         roots = []
         vels = []

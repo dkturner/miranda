@@ -38,10 +38,12 @@ def find_trainer(run):
             continue
         args = argv[argv.index("-m") + 1:]
         if (len(args) < 2 or args[0] not in ("miranda_motor", "training", "training.miranda_motor")
-                or args[1] not in ("train", "tune", "walk")):
+                or args[1] not in ("train", "tune", "walk", "imitate")):
             continue
         if not any(arg == "--run" or arg.startswith("--run=") for arg in args):
             if args[1] in ("train", "walk") and (HERE / "runs/markers-energy").resolve() == run:
+                return proc
+            if args[1] == "imitate" and (HERE / "runs/imitate-walk").resolve() == run:
                 return proc
         for i, arg in enumerate(args):
             path = arg[6:] if arg.startswith("--run=") else (
@@ -55,8 +57,8 @@ def find_trainer(run):
     return None
 
 
-def start_worker(run, mode, backend):
-    task = "walk" if mode == "walking" else ("train" if mode in ("base", "markers") else "tune")
+def start_worker(run, mode, backend, *, seed=713):
+    task = {"walking": "walk", "imitate": "imitate", "base": "train", "markers": "train"}.get(mode, "tune")
     command = [sys.executable, "-m", "training", task, "--run", str(run), "--backend", backend]
     if task != "walk":
         command.append("--until-complete")
@@ -64,6 +66,8 @@ def start_worker(run, mode, backend):
             command.append("--full")
         if (run / "latest.pt").is_file():
             command.append("--resume")
+        elif task == "imitate":
+            command.extend(["--seed", str(seed)])
     detach = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
               if os.name == "nt" else {"start_new_session": True})
     with (run / "trainer.log").open("ab") as log:
@@ -95,7 +99,7 @@ def trainer_session(run):
 
 
 class TrainingService:
-    def __init__(self, run, backend="auto", *, walking=False):
+    def __init__(self, run, backend="auto", *, walking=False, imitation=False, seed=713):
         self.run = run.resolve()
         self.backend = backend
         self.child = None
@@ -103,7 +107,8 @@ class TrainingService:
         self.stopping = None
         self.error = None
         self.checkpoint_stamp = None
-        self.mode = "walking" if walking else "base"
+        self.mode = "walking" if walking else "imitate" if imitation else "base"
+        self.seed = seed
         self.complete = False
         self.status = "Stopped"
 
@@ -111,19 +116,23 @@ class TrainingService:
         if self.mode == "walking":
             return
         from .course import course_for
-        import torch
+        from .imitate import KIND, STAGES
         latest = self.run / "latest.pt"
         if latest.is_file():
             stat = latest.stat()
             stamp = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if stamp != self.checkpoint_stamp:
-                state = torch.load(latest, map_location="cpu", weights_only=True)["course"]
-                course = course_for(state["mode"])
-                course.restore(state)
-                self.mode, self.complete = course.mode, course.complete
+                data = checkpoint_metadata(latest)
+                if data.get("kind") == KIND:
+                    self.mode, self.complete = "imitate", data["stage"] >= len(STAGES)
+                else:
+                    state = data["course"]
+                    course = course_for(state["mode"])
+                    course.restore(state)
+                    self.mode, self.complete = course.mode, course.complete
                 self.checkpoint_stamp = stamp
         else:
-            self.mode, self.complete, self.checkpoint_stamp = "base", False, None
+            self.complete, self.checkpoint_stamp = False, None
 
     def refresh(self):
         if self.child is not None and (code := self.child.poll()) is not None:
@@ -140,7 +149,10 @@ class TrainingService:
                     if task == "walk" and self.mode != "walking":
                         self.status = "Walking trainer is using this run"
                         return
-                    if task in ("train", "tune") and self.mode == "walking":
+                    if task == "imitate" and self.mode != "imitate":
+                        self.status = "Imitation trainer is using this run"
+                        return
+                    if task in ("train", "tune") and self.mode in ("walking", "imitate"):
                         self.status = "Shared trainer is using this run"
                         return
                 session = session_path(self.run, self.process)
@@ -160,7 +172,8 @@ class TrainingService:
             return
         self.stopping = None
         self._read_course()
-        self.status = "Curriculum complete" if self.complete else self.error or "Stopped"
+        complete = "Walk complete" if self.mode == "imitate" else "Curriculum complete"
+        self.status = complete if self.complete else self.error or "Stopped"
 
     @property
     def can_start(self):
@@ -170,7 +183,8 @@ class TrainingService:
         self.refresh()
         if self.can_start:
             try:
-                self.child = start_worker(self.run, self.mode, self.backend)
+                options = dict(seed=self.seed) if self.mode == "imitate" else {}
+                self.child = start_worker(self.run, self.mode, self.backend, **options)
                 self.error = None
                 self.status = "Starting..."
             except OSError as err:
@@ -199,13 +213,25 @@ class TrainingService:
             print(self.error, file=sys.stderr, flush=True)
 
 
+def checkpoint_metadata(path):
+    # Inspect the run type without allocating the actor and optimizer tensors.
+    import torch
+    return torch.load(path, map_location="meta", weights_only=True, mmap=True)
+
+
 def watch(args):
     from .preview import preview
     from .course import NAMES
+    from .imitate import KIND
     run = Path(args.run).resolve()
     run.mkdir(parents=True, exist_ok=True)
-    preview(run / "latest.pt", args.asset, NAMES.index(args.skill) if args.skill is not None else None,
-            args.level, args.seed, watch_run=run, backend=args.backend)
+    latest = run / "latest.pt"
+    imitation = not args.shared
+    if latest.is_file():
+        imitation = checkpoint_metadata(latest).get("kind") == KIND
+    checkpoint = run / "best.pt" if imitation else latest
+    preview(checkpoint, args.asset, NAMES.index(args.skill) if args.skill is not None else None,
+            args.level, args.seed, watch_run=run, backend=args.backend, imitation=imitation)
 
 
 class LossHistory:
@@ -216,6 +242,7 @@ class LossHistory:
         self.points = deque(maxlen=120)
         self.metric = None
         self.validation = {}
+        self.imitation = None
 
     def poll(self):
         try:
@@ -229,6 +256,7 @@ class LossHistory:
                 self.offset = 0
                 self.points.clear()
                 self.metric = None
+                self.imitation = None
                 self.validation.clear()
                 self.identity = identity
             stream.seek(self.offset)
@@ -251,6 +279,16 @@ class LossHistory:
                     continue
                 metric = "marker_rmse_m" if row.get("phase") == "marker_pretrain" else (
                     "loss" if "loss" in row else "value_mse")
+                if "trajectory_check_m" in row:
+                    metric = "trajectory_check_m"
+                if "avbd_after" in row and "predicted_after_m" in row:
+                    # Longer prefixes score different motion. Keep the graph
+                    # comparable when a physical milestone is reached.
+                    if not self.imitation or self.imitation["horizon"] != row["horizon"]:
+                        self.points.clear()
+                    self.imitation = row
+                    metric = "avbd_rms_m"
+                    row[metric] = row["avbd_after"]["rms_m"]
                 # Older journals averaged the actor over critic-only steps too.
                 # Only the separately recorded supervision mean is comparable.
                 if metric == "loss" and "supervised_updates" in row and "actor_loss" not in row:
@@ -271,6 +309,8 @@ class LossHistory:
         from .course import NAMES
 
         name = {"marker_rmse_m": "Pretraining marker RMS (m)",
+                "avbd_rms_m": "AVBD RMS (m)",
+                "trajectory_check_m": "Trajectory RMS (m)",
                 "supervised_loss": "Gait supervision",
                 "combined_loss": "PPO + supervision",
                 "value_mse": "Critic loss (MSE)"}.get(self.metric, "PPO loss")
@@ -286,5 +326,22 @@ class LossHistory:
                           f"{100 * result['marker_error_m']:.1f} cm mean")
         elif skill is not None and any(d == level for _, d in self.validation):
             validation = f"Validation success  ·  Level {level:g}"
+        progress = trial = ""
+        if self.imitation:
+            row = self.imitation
+            actual = row["avbd_after"]
+            progress = f"Update {row['update']}  ·  Predicted {100*row['predicted_after_m']:.2f} cm"
+            if row.get("rejected"):
+                progress = f"Update {row['update']}  ·  Rejected trial"
+            elif row.get("method") == "swing":
+                progress = f"Update {row['update']}  ·  Swing improved"
+            trial = f"Left load {actual['left_share']:.0%}  ·  Landings {actual['steps']}"
+            if row.get("window_ticks"):
+                status = "Rejected trial" if row.get("rejected") else "Accepted"
+                progress = f"Update {row['update']}  ·  {status}"
+                trial = f"Tick {actual['ticks']}  ·  Landings {actual['steps']}"
+            if actual["fell"]:
+                trial += "  ·  Fell"
         return dict(snapshot=label, metric=value, history=list(self.points),
+                    imitationProgress=progress, imitationTrial=trial,
                     showValidation=bool(validation), validationText=validation, **rates)

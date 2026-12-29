@@ -63,7 +63,7 @@ class MarkerSimulator(Simulator):
                                             .045,.045,.045,.045,.035,.035,.035,.035])
         super().restart()
 
-    def reset(self, indices, skills, levels, *, stride_frames=None):
+    def reset(self, indices, skills, levels, *, stride_frames=None, same_start=False):
         if not len(indices):
             return
         skills, levels = np.asarray(skills, dtype=int), np.asarray(levels)
@@ -83,7 +83,7 @@ class MarkerSimulator(Simulator):
             if np.any(frames <= 0) or np.any(frames >= len(self.stride_starts.angles)-1):
                 raise ValueError("Stride start frame outside the interior of the walking clip")
             body_start = self.stride_starts.states(frames)
-        super().reset(indices, physical, levels, spawn_x=dx, body_start=body_start)
+        super().reset(indices, physical, levels, spawn_x=dx, body_start=body_start, same_start=same_start)
         ids = torch.as_tensor(indices, device=self.place)
         self.command_skill[ids] = torch.as_tensor(skills, device=self.place)
         which = torch.as_tensor(skills*len(LEVELS) + np.searchsorted(LEVELS, levels), device=self.place)

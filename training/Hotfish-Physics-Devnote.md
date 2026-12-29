@@ -1,6 +1,6 @@
 # Hotfish physics requirements for Miranda
 
-The trainer runs with the Hotfish 1.3.2 Python package. I would prioritise one API addition before treating the grasp score as conclusive. A solver rewrite can wait.
+These notes were written for Hotfish 1.3.2. The trainer now uses Hotfish 1.4.0, which reports contact partners and surface points. Forces are still reported per body, so simultaneous contacts can leave individual pad loads ambiguous.
 
 ## 1. Expose which bodies touched
 

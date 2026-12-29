@@ -37,11 +37,13 @@ def advantages(rewards, values, done, tail, gamma=0.997, lam=0.975):
 
 
 @torch.no_grad()
-def collect(agent, env, course, rng, steps, energy):
+def collect(agent, env, course, rng, steps, energy, *, trajectory=None):
     buf = []
     current = []
     ids = np.arange(env.n)
-    for _ in range(steps):
+    for tick in range(steps):
+        if trajectory is not None and tick % 16 == 0:
+            trajectory.capture(env)
         skill, difficulty = course.current
         commands = (env.command_skill if hasattr(env, "command_skill") else
                     torch.where(env.extension.active, 5, env.task.skill))
@@ -95,37 +97,141 @@ def collect(agent, env, course, rng, steps, energy):
 
 
 def optimizer(agent, lr):
-    return torch.optim.Adam(
-        [
-            dict(params=[p for p in agent.actor.parameters() if p.requires_grad], lr=lr),
-            dict(params=agent.critic.parameters(), lr=6e-4),
-        ],
-        eps=1e-5,
-    )
+    # Keep the original actor/critic parameter order and Adam IDs. The small
+    # direct feedback layer needs a separate rate from the deep network.
+    actor, reflex = [], []
+    for name, p in agent.actor.named_parameters():
+        if p.requires_grad:
+            (reflex if name.startswith("balance.") else actor).append(p)
+    groups = [dict(params=actor, lr=lr), dict(params=agent.critic.parameters(), lr=6e-4)]
+    if reflex:
+        groups.append(dict(params=reflex, lr=1.e-4, name="balance"))
+    return torch.optim.Adam(groups, eps=1e-5)
 
 
-def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervised_loss=None):
-    obs, raw, old, adv, ret, mu, sigma = batch
+def restore_optimizer(opt, saved):
+    groups = saved["param_groups"]
+    if len(groups) == 2 and len(opt.param_groups) == 3:
+        # A pre-reflex checkpoint has no moments for the new group.
+        saved = dict(saved, param_groups=[*groups, opt.state_dict()["param_groups"][2]])
+    opt.load_state_dict(saved)
+
+
+def actor_parameters(opt):
+    return [p for i, group in enumerate(opt.param_groups) if i != 1 for p in group["params"]]
+
+
+def _policy_terms(actor, batch, idx):
+    obs, raw, old, adv, _, mu, sigma = batch
+    dist = actor.distribution(obs[idx])
+    log = dist.log_prob(raw[idx]) - old[idx]
+    ratio = log.clamp(-16.0, 16.0).exp()
+    with torch.no_grad():
+        prior = Independent(Normal(mu[idx], sigma[idx], validate_args=False), 1)
+        kl = kl_divergence(prior, dist).mean()
+    gain = torch.minimum(adv[idx] * ratio, adv[idx] * ratio.clamp(0.8, 1.2))
+    return -gain.mean() - 0.0001 * dist.entropy().mean(), kl
+
+
+def _joint_actor_step(agent, opt, batch, chunks, kl_target, trajectory, replay):
+    """One actor step over the whole rollout with a primary marker gradient."""
+    params = actor_parameters(opt)
+    opt.zero_grad(set_to_none=True)
+    policy = divergence = 0.
+    for idx in chunks:
+        # Weight by samples so a short last minibatch has the right influence.
+        weight = len(idx) / len(batch[0])
+        loss, kl = _policy_terms(agent.actor, batch, idx)
+        (loss * weight).backward()
+        policy = policy + weight * loss.detach()
+        divergence = divergence + weight * kl
+    if float(divergence) >= 1.5 * kl_target:
+        opt.zero_grad(set_to_none=True)
+        return None
+    policy_grad = [p.grad for p in params]
+    opt.zero_grad(set_to_none=True)
+    marker = trajectory.loss(agent.actor)
+    marker.backward()
+
+    def total_norm(grads):
+        return torch.stack([g.norm() for g in grads if g is not None]).norm()
+
+    primary_norm = total_norm([p.grad for p in params])
+
+    # Loss magnitudes say little about gradient size. Cap the two secondary
+    # gradients relative to the physical trajectory gradient before Adam.
+    def add(grads, fraction):
+        norm = total_norm(grads)
+        scale = (fraction * primary_norm / norm.clamp_min(1.e-12)).clamp_max(1.)
+        for p, g in zip(params, grads, strict=True):
+            if g is not None:
+                if p.grad is None:
+                    p.grad = g * scale
+                else:
+                    p.grad.add_(g * scale)
+        return scale
+
+    policy_scale = add(policy_grad, .20)
+    supervised = marker.detach()
+    if replay is not None:
+        targets = replay(agent.actor)
+        grads = torch.autograd.grad(targets, params, allow_unused=True)
+        supervised = supervised + add(grads, .40) * targets.detach()
+    torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+    opt.step()
+    return supervised, policy_scale * policy, policy_scale, primary_norm
+
+
+@torch.no_grad()
+def _measure_change(actor, batch, mini):
+    obs, _, _, _, _, mu, sigma = batch
+    total = 0.
+    for x, mean, std in zip(obs.split(mini), mu.split(mini), sigma.split(mini), strict=True):
+        prior = Independent(Normal(mean, std, validate_args=False), 1)
+        total = total + kl_divergence(prior, actor.distribution(x)).sum()
+    return float(total / len(obs))
+
+
+@torch.no_grad()
+def _limit_change(agent, batch, mini, before, target, kl):
+    # A pre-step cutoff alone cannot catch an oversized first Adam step.
+    # Shorten the parameter move while retaining the measured Adam moments.
+    fraction = 1.
+    for _ in range(8):
+        if kl <= 1.5 * target:
+            return kl, fraction
+        scale = (target / kl) ** .5 if np.isfinite(kl) else 0.
+        fraction *= scale
+        for p, start in zip(agent.actor.parameters(), before, strict=True):
+            if scale:
+                p.lerp_(start, 1. - scale)
+            else:
+                p.copy_(start)
+        kl = _measure_change(agent.actor, batch, mini)
+    for p, start in zip(agent.actor.parameters(), before, strict=True):
+        p.copy_(start)
+    return _measure_change(agent.actor, batch, mini), 0.
+
+
+def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervised_loss=None,
+           trajectory=None):
+    obs, _, _, _, ret, _, _ = batch
+    if trajectory is not None:
+        before = [p.detach().clone() for p in agent.actor.parameters()]
     active = True
     actor_losses = []
     supervised = []
     value_losses = []
+    joint_metrics = []
     for _ in range(epochs):
-        for idx in torch.randperm(len(obs), device=obs.device).split(mini):
+        chunks = torch.randperm(len(obs), device=obs.device).split(mini)
+        for idx in chunks:
             loss_v = (agent.value(obs[idx]) - ret[idx]).square().mean()
             loss = 0.5 * loss_v
-            if active:
-                dist = agent.actor.distribution(obs[idx])
-                log = dist.log_prob(raw[idx]) - old[idx]
-                ratio = log.clamp(-16.0, 16.0).exp()
-                with torch.no_grad():
-                    kl = kl_divergence(
-                        Independent(Normal(mu[idx], sigma[idx], validate_args=False), 1), dist
-                    ).mean()
-                    active = float(kl) < 1.5 * kl_target
+            if active and trajectory is None:
+                actor_loss, kl = _policy_terms(agent.actor, batch, idx)
+                active = float(kl) < 1.5 * kl_target
                 if active:
-                    gain = torch.minimum(adv[idx] * ratio, adv[idx] * ratio.clamp(0.8, 1.2))
-                    actor_loss = -gain.mean() - 0.0001 * dist.entropy().mean()
                     if supervised_loss is not None:
                         auxiliary = supervised_loss(agent.actor)
                         actor_loss = actor_loss + auxiliary
@@ -138,25 +244,40 @@ def update(agent, opt, batch, epochs=4, mini=1024, kl_target=0.025, *, supervise
                 torch.nn.utils.clip_grad_norm_(group["params"], 1.0, error_if_nonfinite=True)
             opt.step()
             value_losses.append(loss_v.detach())
-    with torch.no_grad():
-        prior = Independent(Normal(mu, sigma, validate_args=False), 1)
-        kl = float(kl_divergence(prior, agent.actor.distribution(obs)).mean())
-        lr = opt.param_groups[0]["lr"]
-        opt.param_groups[0]["lr"] = min(
-            1.0e-4,
-            max(
-                2.0e-7,
-                lr * (0.67 if kl > kl_target * 1.5 else 1.16 if kl < kl_target * 0.5 else 1.0),
-            ),
-        )
+        if active and trajectory is not None:
+            result = _joint_actor_step(agent, opt, batch, chunks, kl_target, trajectory, supervised_loss)
+            active = result is not None
+            if active:
+                targets, refinement, scale, norm = result
+                actor_losses.append(targets + refinement)
+                supervised.append(targets)
+                joint_metrics.append(torch.stack((scale, norm)))
+    kl = _measure_change(agent.actor, batch, mini)
+    fraction = 1.
+    if trajectory is not None:
+        kl, fraction = _limit_change(agent, batch, mini, before, kl_target, kl)
+    lr = opt.param_groups[0]["lr"]
+    factor = 0.67 if kl > kl_target * 1.5 or fraction < 1. else 1.16 if kl < kl_target * .5 else 1.
+    floor = 1.e-9 if trajectory is not None else 2.e-7
+    opt.param_groups[0]["lr"] = min(1.e-4, max(floor, lr * factor))
     # The KL cutoff leaves the critic running. Skipped actor minibatches
     # have no policy or supervision measurement and must not count as zeros.
     mse = float(torch.stack(value_losses).mean())
     stats = dict(kl=kl, actor_steps=len(actor_losses), critic_steps=len(value_losses), value_mse=mse, lr=lr)
+    if len(opt.param_groups) == 3:
+        group = opt.param_groups[2]
+        stats["balance_lr"] = group["lr"]
+        group["lr"] = min(3.e-4, max(1.e-7, group["lr"] * factor))
+        stats["balance_weight_norm"] = float(agent.actor.balance.reflex.detach().norm())
     if actor_losses:
         stats["actor_loss"] = float(torch.stack(actor_losses).mean())
         stats["loss"] = stats["actor_loss"] + 0.5 * mse
-    if supervised_loss is not None:
+    if joint_metrics:
+        stats["ppo_scale"], stats["trajectory_grad_norm"] = torch.stack(joint_metrics).mean(0).tolist()
+        stats["actor_batch_size"] = len(obs)
+        stats["actor_step_fraction"] = fraction
+        stats.update(trajectory.metrics(agent.actor))
+    if supervised_loss is not None or trajectory is not None:
         stats["supervised_updates"] = len(supervised)
         if supervised:
             stats["supervised_loss"] = float(torch.stack(supervised).mean())

@@ -40,6 +40,19 @@ class MarkerPretraining(unittest.TestCase):
                 return set((frames[clip, :counts[clip], None] + w.ticks).flatten().tolist())
             self.assertTrue(included(False).isdisjoint(included(True)))
 
+    def test_joint_reference_batch_includes_every_current_action(self):
+        w = self.windows
+        for level in LEVELS:
+            seed = 71
+            _, _, targets, _ = w.sample(32, seed, reference_level=level)
+            for i in range(len(NAMES)):
+                family = (i + seed) % len(NAMES)
+                clip = family * w.variants + LEVELS.index(level)
+                frames, counts = w.starts[False]
+                starts = frames[clip, :counts[clip]]
+                ticks = torch.minimum(starts[:, None] + w.ticks, w.clip_lengths[clip])
+                self.assertTrue((w.markers[clip, ticks] == targets[i]).flatten(1).all(1).any())
+
     def test_progressive_ppo_trains_then_rechecks_all_levels(self):
         course = MarkerCourse()
         for level in LEVELS:

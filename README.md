@@ -19,7 +19,7 @@ For the viewer, CMake reuses a local `llama-server` from the build directory or 
 
 ## Skeletal controller training
 
-Run `python -m training` in the 3.14 environment to resume motor training in the background and watch the latest actor with a live loss chart. [Training and checkpoint options](training/README.md)
+Run `python -m training` in the 3.14 environment to start or resume walk imitation in the background and watch the best actor with a live error chart. Use `python -m training --shared` for the eight-skill PPO dashboard. [Training and checkpoint options](training/README.md)
 
 ## Shared files
 

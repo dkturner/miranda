@@ -13,8 +13,20 @@ def main(argv=None):
     root = argparse.ArgumentParser(description="Miranda whole-body motor learning. Use python -m training --myodyssey for the comparison preview.")
     sub = root.add_subparsers(dest="cmd", required=True)
     here = Path(__file__).resolve().parents[1]
-    watch = sub.add_parser("watch", help="resume background training and watch latest.pt (default via python -m training)")
+    watch = sub.add_parser("watch", help="train and replay walk imitation (default via python -m training)")
     default_run = str(here / "runs/markers-energy")
+    imitation_run = str(here / "runs/imitate-walk")
+    imitate = sub.add_parser("imitate", help="fit one deterministic walk through Hotfish and check it in AVBD")
+    imitate.add_argument("--run", default=imitation_run)
+    imitate.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
+    imitate.add_argument("--seed", type=int, default=713, help="Fixed start and network seed (restored on resume)")
+    budget = imitate.add_mutually_exclusive_group()
+    budget.add_argument("--updates", type=int, default=100, help="Additional imitation updates")
+    budget.add_argument("--until-complete", action="store_true", help="Train until the whole walk passes or stopped")
+    imitate.add_argument("--lr", type=float, help="Step size (defaults 0.001 transfer, 0.01 landings, 0.03 full walk, or saved rate)")
+    start = imitate.add_mutually_exclusive_group()
+    start.add_argument("--from", dest="source", help="Start from a shared marker actor")
+    start.add_argument("--resume", action="store_true", help="Resume this imitation run")
     walk = sub.add_parser("walk", help="train or resume the walking specialist in the current run")
     walk.add_argument("--run", default=default_run)
     walk.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
@@ -43,7 +55,8 @@ def main(argv=None):
                       help="Validate a trained marker actor from rest before PPO (repeatable)")
     walk.add_argument("--demo-generations", type=int, default=None,
                       help="Search generations on this invocation (default: 8 once; 0 to skip)")
-    watch.add_argument("--run", default=default_run, help="Training run (default: %(default)s)")
+    watch.add_argument("--run", help="Run directory (default: training/runs/imitate-walk)")
+    watch.add_argument("--shared", action="store_true", help="Watch shared PPO training (default run: markers-energy)")
     watch.add_argument("--asset", default=str(here.parent / "app/assets/miranda.blend"))
     watch.add_argument("--backend", choices=("auto", "cpu", "cuda"), default="auto")
     watch.add_argument("--skill", choices=NAMES, help="Override the current curriculum skill")
@@ -118,13 +131,13 @@ def main(argv=None):
             p.add_argument(
                 "--skill",
                 choices=NAMES + (("all", "base") if cmd == "evaluate" else ()),
-                default="stand",
+                default=None if cmd == "preview" else "stand",
             )
         if cmd in ("preview", "export"):
             p.add_argument("--asset", default=str(here.parent / "app/assets/miranda.blend"), required=cmd == "export")
     a = root.parse_args(argv)
     for key in ("updates", "steps", "eval_every", "eval_lanes", "epochs", "mini", "lanes", "lr"):
-        if getattr(a, key, None) is not None and getattr(a, key) <= 0:
+        if getattr(a, key, None) is not None and not 0 < getattr(a, key) < math.inf:
             root.error(f"{key} must be positive")
     if getattr(a, "calibrate_handoff", False) and not a.resume:
         root.error("--calibrate-handoff requires --resume")
@@ -158,13 +171,18 @@ def main(argv=None):
 
     if a.cmd == "watch":
         from .dashboard import watch
+        if a.run is None:
+            a.run = default_run if a.shared else imitation_run
         watch(a)
     elif a.cmd == "init":
         runner.initialise(a.output, a.seed)
-    elif a.cmd in ("train", "tune", "walk"):
+    elif a.cmd in ("train", "tune", "walk", "imitate"):
         from filelock import Timeout
         try:
-            if a.cmd == "walk":
+            if a.cmd == "imitate":
+                from .imitate import train
+                train(a)
+            elif a.cmd == "walk":
                 from .walk_training import train_walk
                 train_walk(a)
             else:
@@ -176,13 +194,13 @@ def main(argv=None):
     else:
         from .preview import export_motion, preview
 
-        params = a.checkpoint, a.asset, NAMES.index(a.skill), a.level, a.seed
+        params = a.checkpoint, a.asset, NAMES.index(a.skill) if a.skill else None, a.level, a.seed
         if a.cmd == "export":
             export_motion(*params, a.output)
         else:
             if not a.myodyssey and not a.checkpoint:
                 root.error("preview requires a checkpoint or --myodyssey")
-            if a.myodyssey and a.skill not in ("stand", "crouch", "walk", "run"):
+            if a.myodyssey and a.skill not in (None, "stand", "crouch", "walk", "run"):
                 root.error("Myodyssey comparison supports stand, crouch, walk and run")
             preview(*params, myodyssey=a.myodyssey, terrain=a.terrain)
 

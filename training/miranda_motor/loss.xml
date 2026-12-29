@@ -7,6 +7,11 @@
       <axis name="Y" source="${value}"/>
       <line class="loss" points="${step},${value}"/>
     </plot>
+    <rectangle visibility="${showImitation}" position="10,184" size="290,78">
+      <text class="effort" position="2,0" size="286,22">${imitationProgress}</text>
+      <text class="effort" position="2,22" size="286,22">${imitationTrial}</text>
+      <checkbox position="2,45" size="276,28" checked="${fullWalk}">Replay full walk</checkbox>
+    </rectangle>
     <text class="effort" visibility="${showValidation}" position="12,184" size="286,22">${validationText}</text>
     <rectangle class="rates" visibility="${showValidation}" position="10,207" size="290,88">
       <text class="effort" position="8,4" size="70,20">Stand</text>

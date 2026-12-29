@@ -1,6 +1,12 @@
 # Miranda marker-tracking motor policy
 
-The default PPO actor tracks twenty moving landmarks on Miranda's physical rig at 60 Hz. Both feet, knees, hands, elbows and shoulders have individual targets. The pelvis and nose each have one. Each heel, forefoot, thumb pad and finger pad also has a target. The nose uses a point on the head rigid body between the two facial bind landmarks.
+Run `python -m training` from the repository root to train and replay **walk imitation**. The dashboard starts or resumes `training/runs/imitate-walk/latest.pt` and attaches if its worker is already running. The worker continues after the window closes. **Stop training** lets the current update finish and save. **Start training** resumes the same run. The worker exits when the full walk passes.
+
+The replay loops the current training stage from its saved seed with motor noise off. It picks up a new `best.pt` between trials. **Replay full walk** continues beyond the training stage until a fall or the end of the four-second clip. **Target skeleton** overlays the requested markers. The plot tracks the retained learner’s AVBD error and starts a new series when the horizon changes. **Rejected trial** means the trainer rolled back the proposed change. **Swing improved** means AVBD accepted a change to the leg motion. The replay label identifies the selected model, which can be older than the latest plotted update.
+
+Use `python -m training --shared` for the eight-skill PPO dashboard. Use `--run PATH` to choose another directory. Existing checkpoints identify their training mode.
+
+The shared PPO actor tracks twenty moving landmarks on Miranda's physical rig at 60 Hz. Both feet, knees, hands, elbows and shoulders have individual targets. The pelvis and nose each have one. Each heel, forefoot, thumb pad and finger pad also has a target. The nose uses a point on the head rigid body between the two facial bind landmarks.
 
 The actor has 402 inputs. Nine describe gravity and pelvis velocity, 62 describe joint angles and speeds, 155 describe muscle reference angles, activations and normalized opposing pulls, 96 describe contact forces on 32 bodies, 60 give each target's XYZ displacement from its body marker in the pelvis frame, and two give the signed target-minus-measured grip apertures in metres. The final 18 inputs give the future displacement of the left foot, right foot and pelvis relative to the next target, at 100 and 250 ms in the current pelvis frame. Lookahead clamps at the clip endpoint. The actor maps these through 2048 SiLU, 2048 SwiGLU, 2048 SiLU and 1024 SiLU layers to 93 muscle commands. A separate value network trains alongside it.
 
@@ -9,6 +15,46 @@ The trainer generates rig-limited reference clips for standing, crouching and re
 In the preview, check **Target skeleton** to see the current frame's targets over the character. Gold dots show the 20 scored markers and cyan lines connect them. The overlay starts off and stays in sync when you pause, reset, change the camera or switch to collision boxes.
 
 Drag with the middle mouse button to orbit, hold **Shift** while middle-dragging to pan, and scroll to zoom. The camera follows Miranda and keeps your adjustments across trial resets. **Home** restores the current view, **V** switches between front and side views, and **G** toggles a close-up for grasp or reach. Camera controls also work while paused.
+
+## Imitating one walk through Hotfish
+
+Use `imitate` for headless training on the same level-zero walk from one repeatable reset. If the dashboard has already created the run, stop its worker and use `--resume`. Run these commands from the repository root. The first command starts a fresh marker network in `training/runs/imitate-walk`. The second continues from its last update.
+
+```sh
+python -m training imitate --backend cuda --updates 100
+python -m training imitate --backend cuda --resume --updates 100
+python -m training evaluate training/runs/imitate-walk/best.pt --skill walk --level 0 --noise 0 --lanes 1 --seed 713
+python -m training preview training/runs/imitate-walk/best.pt --skill walk
+```
+
+The default backend is `auto`. CPU execution requires Vulkan and can take tens of seconds per update even at the shortest horizon. Use `--run PATH` for another experiment and `--from FILE` to initialize a fresh run from a shared marker checkpoint. The imitation trainer removes the optional balance layer, including its leg excitation floor. Hotfish's functional step does not expose AVBD contact impulses, so the actor ignores the contact input columns in both simulation and deployment. The actor retains marker errors, target lookahead, body motion and muscle feedback. The rollout has no PPO sampling, motor noise, energy cost or mixing of skills.
+
+Each update starts at the same seeded pose. PyTorch backpropagates through the policy, the opposing muscles and Hotfish's `rigid_step` using `tensor.compile_rollout`. The actor runs at 60 Hz with three muscle updates and 24 rigid substeps per tick. The loss averages whole-body and feet-plus-pelvis squared distances. This pose term, the lateral pelvis error squared and the error squared in right-versus-left foot height each carry one third of the weight. The last two terms measure the first mid-swing at tick 24. During weight transfer, Adam trains the feedback network through the whole prefix with a default learning rate of 0.001.
+
+For the first two landings, the trainer freezes the feedback network and learns bounded corrections to its outputs. The actor identifies the requested motion from foot and pelvis lookahead, so the same checkpoint works in training and replay. The corrections are specific to this clip. The trainer tries hip and knee flexion from the reference pose and seeded variations in leg support. If none improves the AVBD trial, Adam updates the corrections through Hotfish with a default learning rate of 0.01. Rejected Adam steps clear momentum and halve the learning rate down to one sixteenth of the starting rate.
+
+During the full walk, the trainer updates both the neural output layer and the corrections. It records the states from the retained AVBD replay up to the first fall or the end of the clip. Eight parallel eight-tick Hotfish simulations begin at those recorded poses, velocities and muscle states. Each gradient step minimizes mean squared marker distance across these short windows. The trainer normalizes each phase gradient separately and limits the neural output change across the recorded observations. The default step size is 0.03. Rejected steps vary the window starts and step size.
+
+Short windows can miss the transition to the next contact. At full-walk entry and periodically thereafter the trainer also tests leg and trunk reference changes in two batches of 256 AVBD lanes. The second batch refines the strongest proposal from the first. The lanes start with identical lean and include an unchanged control. The trainer fits each of the four strongest examples to the bounded phase corrections and tests them separately from the neural gradient update. It keeps the strongest candidate only if it improves an independent, single-lane replay from the original reset.
+
+Selection favors passing, survival, weight transfer and alternating landings starting with the right foot. For the full walk, ties are broken by total tracking error with a 60 cm penalty for each missing tick. This lets the actor improve posture even if the exact fall time changes slightly. The chart shows weighted AVBD RMS over the observed ticks. The HUD shows the reached tick and landing count.
+
+A pass requires surviving the prefix with weighted RMS error below 8 cm. At tick 24 the pelvis must be within 2 cm of the requested lateral displacement and the left foot must bear at least 65% of the measured foot load, with both feet together supporting at least a quarter of body weight. Later stages retain this check.
+
+| Prefix | Ticks | Additional AVBD requirement |
+| --- | ---: | --- |
+| Weight transfer | 24 | Initial load and displacement checks |
+| First landing | 42 | Right foot lands after an advancing swing |
+| Second landing | 78 | At least two alternating landings, right first |
+| Whole clip | 240 | At least six alternating landings, right first, and the ordinary walk pass |
+
+`latest.pt` resumes the learner, seed, stage and Adam moments. `best.pt` is the actor selected by AVBD at the current horizon. On resume the trainer rechecks an older best from the same seed and stage. If it performs better, training restores its weights, resets Adam and keeps the update number. A zero or non-finite gradient stops the worker without saving a bad update. Older full-walk checkpoints switch from Adam to normalized gradient steps automatically. A best prefix may still fail the full walk.
+
+In `train.jsonl`, `avbd_after` records the retained replay. Check `ticks`, `steps`, `mean_marker_m`, `rms_m` and `success` together. A rolled-back proposal has a separate `avbd_rejected` result. The journal distinguishes early `swing` and `gradient` updates from full-walk `window` and `example` trials. At the full horizon `predicted_before_m` and `predicted_after_m` refer only to the sampled windows. The functional solver uses smooth penalty contacts and can disagree with AVBD.
+
+For an optional finite-difference test on the physical rig, run `MIRANDA_TEST_HOTFISH=1 python -m unittest tests.test_imitate` from the training directory.
+
+The shared `train` command, dashboard and PPO walking specialist retain their existing workflows.
 
 ## Supervised marker pretraining
 
@@ -34,9 +80,31 @@ To check walking independently, run `python -m training evaluate training/runs/m
 
 PPO, validation and playback use each animation’s full duration starting at the easiest level. A fall or other physical failure can end a trial early. Two successful validation sweeps over all eight actions advance the difficulty. Later levels rehearse and retest earlier ones. Runs saved in the former short-trial stages resume at the first full-clip level.
 
-## Gait supervision during shared training
+## Trajectory supervision during shared training
 
-Run `python -m training` to cross-train one policy on all eight actions. The shared actor learns both the angle reference and the excitation of each opposing leg muscle. The loss compares positive and negative excitations after decoding the actor's common and differential drives. It also compares their signed difference, so equal opposing pulls incur an error when the joint needs net drive.
+After warm-up the shared actor continues to learn primarily from marker and grip trajectories. At startup the trainer calibrates the differentiable solver on eight separate Hotfish lanes. Every actor step uses 32 reference windows, four per action with at least one at the current difficulty, and up to 32 more windows from the current rollout. The latter start from recorded body motion, muscle activation and contacts. The actor predicts 18 successive commands under feedback in the reduced solver. Tracking error and energy after the whole target settles supply the primary gradient. The separate validation trials remain in Hotfish.
+
+The trainer samples action noise at 25% of the learned reference and differential drive standard deviations and 12.5% of the learned tension standard deviation. This gives initial standard deviations of 0.020, 0.025 and 0.015. The trainer uses that same distribution for sampling, PPO likelihoods and KL checks. Preview and validation continue to use the policy mean. Motor noise inside the simulator is unchanged.
+
+Each epoch accumulates the PPO actor gradient over the whole rollout, weighted by sample count, before one actor step. With 64 lanes and 128 ticks this gives 8,192 samples per step. The critic still updates on each minibatch. Before clipping and Adam, the trainer caps the PPO gradient at 20% of the trajectory gradient norm and combined gait and standing rehearsal at 40%. It measures the actual policy change over the rollout and shortens the update if it exceeds the KL limit. The first resume of an older run clears actor optimizer moments and caps the actor learning rate at 5e-8. It retains the policy, critic, curriculum and rehearsal data. Later resumes restore the new optimizer state.
+
+The journal records the live start count, training-window RMS error, fixed reference check, trajectory gradient norm, PPO multiplier, actor batch size and fraction of the proposed parameter change retained. The fixed check uses 64 repeatable windows at each curriculum level. Its distances include the two hand opening errors. These short reduced-physics predictions complement the full Hotfish trial results below the plot.
+
+## Gait and standing rehearsal
+
+Run `python -m training --shared` to cross-train one policy on all eight actions. The shared actor learns both the angle reference and the excitation of each opposing leg muscle. The loss compares positive and negative excitations after decoding the actor's common and differential drives. It also compares their signed difference, so equal opposing pulls incur an error when the joint needs net drive.
+
+### Shared balance layer
+
+After the initial supervised warm-up, shared marker training enables a balance layer for all eight actions. It starts with a bounded ankle correction based on pelvis tracking relative to the feet, forward velocity and upper-body lean error. Each leg starts with a minimum common excitation of 30% before exploration and simulator noise. Arm and shoulder commands pass through unchanged.
+
+The layer learns separate ankle pitch, ankle roll and minimum leg excitation adjustments for each side. It uses gravity, pelvis velocities, relative marker errors and the load on each foot. The 102 weights start at zero so the first rollout reproduces the fixed correction. The learned minimum can range from 15% to 45% per leg. PPO and trajectory supervision train these weights with the shared actor. The training journal records their learning rate (`balance_lr`) and weight norm (`balance_weight_norm`).
+
+The actor checkpoint stores the calibrated gains and learned weights. Previewing an older checkpoint preserves its original behaviour. Resuming shared training adds any missing balance parameters while retaining the existing optimizer history.
+
+The earlier Model 4045 experiment used fixed feedback. With the local experiment files present, preview the crouch from the repository root with `python -m training preview training/runs/balance-4045/balanced.pt --skill crouch`. Use `original.pt` in the same directory for the unassisted comparison. Both checkpoints are independent of the live training run.
+
+### Rehearsal schedule
 
 The introductory walk delays the first right swing by five ticks for weight transfer. Its IK pass adjusts the pelvis using planted sole geometry. A linear program then solves all 240 control ticks together with unilateral contact forces, a 1 mm sole tolerance, a friction polygon, joint torque caps, reference slew limits and the 45 ms activation response from rest. It minimizes total excitation. The solve assumes fixed joint angles and speeds within a tick. Training caches the solution in memory and checks corrections in Hotfish with the live actor.
 
@@ -61,7 +129,7 @@ python -m training walk --backend cuda --updates 32
 python -m training preview training/runs/markers-energy/walking.pt --skill walk
 ```
 
-The walking preview picks up newly selected `walking.pt` weights every 30 seconds. Its Start and Stop buttons control the walking specialist. The default dashboard follows the shared checkpoint and shows when a walking worker occupies the run directory. The first run starts from `walking-launch.pt`. Subsequent invocations resume `walking-practice.pt`, including the optimizer and the frozen launch actor. Omit `--updates` to continue until stopped. All checkpoints use the existing run folder. The general actor is trained separately by `python -m training train`. After two consecutive scheduled validation sweeps below the saved walking actor’s command-specific landing milestone, practice resumes from its validated weights and PPO state. Older actor-only checkpoints retain the current critic and restart the actor optimizer moments.
+The walking preview picks up newly selected `walking.pt` weights every 30 seconds. Its Start and Stop buttons control the walking specialist. The shared dashboard follows the shared checkpoint and shows when a walking worker occupies the run directory. The first run starts from `walking-launch.pt`. Subsequent invocations resume `walking-practice.pt`, including the optimizer and the frozen launch actor. Omit `--updates` to continue until stopped. All checkpoints use the existing run folder. The general actor is trained separately by `python -m training train`. After two consecutive scheduled validation sweeps below the saved walking actor’s command-specific landing milestone, practice resumes from its validated weights and PPO state. Older actor-only checkpoints retain the current critic and restart the actor optimizer moments.
 
 Six of every eight lanes train walking. Two start from rest under the learner. The others rotate through a first swing, a second swing or supported second or third landing, a verified right-foot launch, and a physical midstride reset. These later handovers require the feet to pass in order and the new foot to bear at least 25% of body weight for 50 ms. Failed teacher starts retry. Only learner decisions enter PPO. The other two lanes rehearse the remaining seven skills. Walking rewards include pelvis speed error, center-of-mass overhang adjusted for excess forward speed, lateral capture on the loaded soles, and control of the next weight transfer.
 
@@ -85,17 +153,17 @@ python -m training evaluate training/runs/markers-energy/walking.pt \
   --backend cuda --lanes 16 --seed 583917 --stand-control
 ```
 
-## Launch from the Miranda checkout
+## Shared PPO dashboard
 
-Run `python -m training` from the repository root. The dashboard resumes `training/runs/markers-energy/latest.pt` or starts marker pretraining in `training/runs/markers-energy`. For headless training, run `python -m training train --resume` from the repository root. To preview the supervised actor before its PPO handoff, run `python -m training preview training/runs/markers-energy/pretrained.pt`. Reopening the dashboard attaches to an existing trainer for that directory. The background worker runs until the curriculum completes and continues after the preview closes. Its PID is printed on startup and its output goes to `trainer.log` in the run directory. Use **Stop training** below the loss chart to finish the current update, save it and exit the worker. **Start training** resumes the same run. Both controls work while playback is paused. A worker launched before these controls were installed stops at its last saved update.
+Run `python -m training --shared` from the repository root. The dashboard resumes `training/runs/markers-energy/latest.pt` or starts marker pretraining in `training/runs/markers-energy`. For headless training, run `python -m training train --resume` from the repository root. To preview the supervised actor before its PPO handoff, run `python -m training preview training/runs/markers-energy/pretrained.pt`. Reopening the dashboard attaches to an existing trainer for that directory. The background worker runs until the curriculum completes and continues after the preview closes. Its PID is printed on startup and its output goes to `trainer.log` in the run directory. Use **Stop training** below the loss chart to finish the current update, save it and exit the worker. **Start training** resumes the same run. Both controls work while playback is paused. A worker launched before these controls were installed stops at its last saved update.
 
-The preview shows the current curriculum skill and level and checks for a newer actor every 30 seconds, including while paused. The chart tracks up to 120 updates and refreshes about once a second. **PPO + supervision** averages the policy and supervision terms over active actor steps and adds half the critic MSE across all minibatches. When PPO stops the actor early, the remaining critic steps contribute only to the critic mean. The chart skips updates with no actor steps. For older supervised journals that averaged over skipped steps, the chart shows **Gait supervision** until the first corrected update starts a new series.
+The preview shows the current curriculum skill and level and checks for a newer actor every 30 seconds, including while paused. The chart tracks up to 120 updates and refreshes about once a second. **Trajectory RMS (m)** shows the fixed reference check after each shared update. Earlier journals display their available loss metric until the new series begins. The chart skips updates with no actor steps.
 
-The loss covers a mixed training batch across skills. Below the chart, the HUD shows the validation update, pass rate and mean marker error for the displayed skill and a table of all eight success rates for that level. It refreshes after each validation sweep. A dash means a result is unavailable. At the end of each marker trial the terminal reports the mean tracking error over the clip and the worst final marker. Standing requires finishing without a fall, mean error below 8 cm and every final marker within 12 cm. Use `python -m training --run PATH` for another run, or `python -m training watch --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
+The loss covers a mixed training batch across skills. Below the chart, the HUD shows the validation update, pass rate and mean marker error for the displayed skill and a table of all eight success rates for that level. It refreshes after each validation sweep. A dash means a result is unavailable. At the end of each marker trial the terminal reports the mean tracking error over the clip and the worst final marker. Standing requires finishing without a fall, mean error below 8 cm and every final marker within 12 cm. Use `python -m training --shared --run PATH` for another shared run, or `python -m training watch --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
 
 ## First run on the RTX 4090
 
-Use the Python environment in which Hotfish and CUDA-enabled PyTorch already work together. Run from the directory containing this file. The tested CPU environment used Python 3.12, PyTorch 2.10 and Hotfish 1.3.2. If using an unpublished Hotfish build, check compatibility before installing the pinned requirements.
+Use the Python environment in which Hotfish and CUDA-enabled PyTorch already work together. Run from the directory containing this file. The training requirements pin Hotfish 1.4.0. The simple walker uses its contact reports to identify foot-pad contacts.
 
 ```bash
 python -m pip install -r requirements.txt

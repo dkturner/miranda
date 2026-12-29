@@ -21,6 +21,8 @@ class SmallAgent(MarkerAgent):
         nn.Module.__init__(self)
         self.actor = nn.Module()
         self.actor.feedback = nn.Sequential(nn.Linear(N_OBS, 4), nn.Linear(4, 93))
+        self.actor.use_shared_exploration = lambda: None
+        self.actor.enable_balance = lambda: None
         self.critic = nn.Linear(N_OBS, 1)
 
 
@@ -52,6 +54,7 @@ class ResumeTests(unittest.TestCase):
             run = Path(tmp)
             reset = stack.enter_context(patch.object(env, "reset"))
             stack.enter_context(patch.object(runner, "MarkerAgent", SmallAgent))
+            stack.enter_context(patch("miranda_motor.pretrain.MarkerWindows", Windows))
             stack.enter_context(patch.object(runner.direct, "Device"))
             stack.enter_context(patch.object(runner, "simulator_for", return_value=lambda *args: env))
             study = stack.enter_context(patch("miranda_motor.walk_supervision.collect_shared_gait",
@@ -62,6 +65,7 @@ class ResumeTests(unittest.TestCase):
             main(command + ["--blank"])
             self.assertEqual(set(reset.call_args.args[1]), set(range(8)))
             self.assertIs(study.call_args.args[0], update.call_args.args[0].actor)
+            self.assertIsNotNone(update.call_args.kwargs["trajectory"])
             self.assertEqual(len(update.call_args.kwargs["supervised_loss"].__self__), 8)
             # Upgrade a gait-only checkpoint from a fitted standing teacher.
             state = torch.load(run / "latest.pt", weights_only=True)
@@ -86,6 +90,7 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(study.call_args.kwargs["level"], 0.)
             main(command + ["--resume", "--gait-supervision-every", "0"])
             self.assertIsNone(update.call_args.kwargs["supervised_loss"])
+            self.assertIsNotNone(update.call_args.kwargs["trajectory"])
             self.assertFalse(any(run.glob("walking*.pt")))
 
     def test_ppo_warmup_stop_resume_and_continue_in_place(self):
@@ -103,7 +108,8 @@ class ResumeTests(unittest.TestCase):
         env = SimpleNamespace(inputs=N_OBS, actions=93, place=torch.device("cpu"), n=8,
                               shared=False, device=None, lengths=torch.ones(24), reset=lambda *a: None)
 
-        def check_ppo(model, optimizer, *args, supervised_loss=None):
+        def check_ppo(model, optimizer, *args, supervised_loss=None, trajectory=None):
+            self.assertIsNotNone(trajectory)
             self.assertFalse(any(p in optimizer.state for p in model.actor.parameters()))
             torch.testing.assert_close(optimizer.state[model.critic.weight]["exp_avg"], critic_moment)
             return {}

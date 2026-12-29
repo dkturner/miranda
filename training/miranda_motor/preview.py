@@ -288,11 +288,21 @@ def walking_hud(data, energy, controls):
                 controlsY=184+height, panelHeight=(260 if controls else 190)+height)
 
 
-def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="auto", myodyssey=False, terrain="flat"):
+def imitation_stage(data):
+    from .imitate import STAGES
+    # A completed latest.pt points one stage beyond the last training prefix.
+    phase, ticks, _ = STAGES[min(data.get("stage", 0), len(STAGES)-1)]
+    return phase.replace("_", " ").title(), ticks
+
+
+def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="auto", myodyssey=False,
+            terrain="flat", imitation=False):
     """Play the selected skill; a watched run publishes new actors every update."""
     from .course import course_for, NAMES
     from .dashboard import LossHistory, REFRESH_SECONDS, TrainingService
     from .marker_policy import MarkerAgent, SCHEMA as MARKER_SCHEMA
+    from .imitate import KIND
+    from .tasks import STAND, WALK
     from .runner import load, policy_step, controller_step, simulator_for, checkpoint_agent
     from .world import Simulator
 
@@ -316,6 +326,10 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     requested = skill, level
 
     def command(data):
+        if imitation:
+            return (WALK if requested[0] is None else requested[0], requested[1] or 0.)
+        if watch_run is None and requested[0] is None:
+            return STAND, requested[1] or 0.
         state = data.get("course", {})
         course = course_for(state.get("mode", "markers" if data.get("schema") == MARKER_SCHEMA else "base"))
         if state:
@@ -331,11 +345,13 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     if myodyssey:
         data = {}
     elif checkpoint is None:
-        torch.manual_seed(713)
+        torch.manual_seed(seed if imitation else 713)
         agent, data = MarkerAgent(), {"schema": MARKER_SCHEMA}
     else:
         agent, data = checkpoint_agent(checkpoint)
+    imitation = imitation or data.get("kind") == KIND
     skill, level = command(data)
+    replay = imitation and skill == WALK and level == 0.
     update = data.get("update", 0)
     label = f"Myodyssey on Miranda ({terrain})" if myodyssey else "Miranda"
     title = (f"{label}  |  {NAMES[skill] if watch_run is None else 'Live training'}  |  "
@@ -344,14 +360,19 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
     window = direct.Window(title=title, width=1024, height=768)
     try:
         world = Simulator if myodyssey else simulator_for(agent)
-        env = world(window, 1, seed=seed, terrain=terrain)
+        env = world(window, 1, seed=seed, terrain=terrain, backend=backend, noise=0. if replay else .005)
         if myodyssey:
             controller = Controller(env, checkpoint, skill, level)
             action = controller_step(env, controller.action)
         else:
             action = policy_step(env, agent.actor.to(env.place).eval())
+        def reset_trial():
+            if replay:
+                env.seed(data.get("seed", seed))
+            env.reset([0], [skill], [level])
+
         env.seed(seed)
-        env.reset([0], [skill], [level])
+        reset_trial()
         sites = getattr(env, "sites", None)
         view = View(window, asset, env.rig, skill, chart=track, sites=sites)
 
@@ -360,7 +381,9 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
 
         if skill == REACH:
             view.goal = reach_goal(env).copy()
-        service = TrainingService(run, backend, walking=specialist) if track and (watch_run or specialist or (run / "latest.pt").is_file()) else None
+        service = None
+        if track and (watch_run or specialist or (run / "latest.pt").is_file()):
+            service = TrainingService(run, backend, walking=specialist, imitation=imitation, seed=seed)
         energy = None
         if specialist:
             from .walk_settings import DEFAULT_WALK_ENERGY, adjust_energy, read_energy
@@ -383,14 +406,19 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
         # The canvas writes the checkbox directly. Keep its value across
         # journal refreshes, trial resets and checkpoint reloads.
         bindings = dict(showChart=track, controls=bool(service), hasTargets=sites is not None, targetY=16,
-                        showTargets=False, panelHeight=0)
+                        showTargets=False, panelHeight=0, showImitation=replay and track,
+                        fullWalk=watch_run is None)
         paused = False
         next_tick = time.monotonic()
         restart_at = None
         while not window.should_close():
             now = time.monotonic()
             window.poll_events()
-            if follow and now >= next_refresh:
+            # Keep one actor throughout each scored replay. Pick up the
+            # newest selected weights just before resetting the fixed start.
+            refresh = (restart_at is not None and now >= restart_at and not paused
+                       if imitation else now >= next_refresh)
+            if follow and refresh:
                 next_refresh = now + REFRESH_SECONDS
                 if latest.exists() and (published := stamp(latest)) != loaded:
                     data = load(latest, agent)
@@ -400,7 +428,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     if (new_skill, new_level) != (skill, level):
                         skill, level = new_skill, new_level
                         view.set_skill(skill)
-                        env.reset([0], [skill], [level])
+                        reset_trial()
                         if skill == REACH:
                             view.goal = reach_goal(env).copy()
                         restart_at = None
@@ -414,10 +442,17 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 progress = (f"Pretraining {data['pretrain_update']}/{data['settings']['pretrain_steps']}"
                             if data.get("phase") == "marker_pretrain" else f"Model {update}")
                 label = f"{NAMES[skill].title()}  ·  Level {level:g}  ·  {progress}"
+                if replay:
+                    phase, ticks = imitation_stage(data)
+                    model = "Best" if latest.name == "best.pt" else "Model"
+                    label = f"{phase}  ·  {ticks} ticks  ·  {model} {update}" if loaded else "Preparing walk imitation"
                 bindings.update(history.bindings(label, None if specialist else NAMES[skill], level))
                 if specialist:
                     energy = read_energy(run, data.get("walk_energy", DEFAULT_WALK_ENERGY))
                 bindings.update(walking_hud(data, energy, bool(service)))
+                if replay:
+                    bindings["controlsY"] += 78
+                    bindings["panelHeight"] += 78
                 if bindings["showValidation"]:
                     bindings["controlsY"] += 116
                     bindings["panelHeight"] += 116
@@ -443,7 +478,7 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                 if key.key == direct.Key.B:
                     view.boxes = not view.boxes
             if restart_at is not None and now >= restart_at and not paused:
-                env.reset([0], [skill], [level])
+                reset_trial()
                 if skill == REACH:
                     view.goal = reach_goal(env).copy()
                 restart_at = view.focus = None
@@ -453,10 +488,12 @@ def preview(checkpoint, asset, skill, level, seed, *, watch_run=None, backend="a
                     break
                 result = action()
                 next_tick += env.dt
-                if result["done"]:
+                prefix = replay and not bindings["fullWalk"] and result["tick"] >= imitation_stage(data)[1]
+                if result["done"] or prefix:
+                    verdict = f"success {bool(result['success'])}" if result["done"] else "prefix replay"
                     print(
                         f"{label}  {NAMES[skill]}  {result['tick'] * env.dt:.2f} s  "
-                        f"forward {env.state['forward'].item():+.2f} m  success {bool(result['success'])}"
+                        f"forward {env.state['forward'].item():+.2f} m  {verdict}"
                         f"{marker_summary(env)}",
                         flush=True,
                     )

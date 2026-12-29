@@ -88,7 +88,7 @@ class WalkingServiceTests(unittest.TestCase):
         self.assertIn("finger_tip.R 50.0 cm", marker_summary(env))
         self.assertEqual(marker_summary(SimpleNamespace()), "")
 
-    def test_default_dashboard_always_follows_shared_checkpoint(self):
+    def test_shared_dashboard_always_follows_shared_checkpoint(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from miranda_motor import dashboard
@@ -97,7 +97,7 @@ class WalkingServiceTests(unittest.TestCase):
               patch("miranda_motor.dashboard.find_trainer") as find,
               patch("miranda_motor.preview.preview") as preview):
             run = Path(directory)
-            args = SimpleNamespace(run=run, asset="mesh", skill=None, level=None, seed=10, backend="auto")
+            args = SimpleNamespace(run=run, asset="mesh", skill=None, level=None, seed=10, backend="auto", shared=True)
             for task, skill, file in (("walk", None, "latest.pt"), ("train", None, "latest.pt"),
                                       (None, None, "latest.pt")):
                 process = Mock()
@@ -137,6 +137,17 @@ class WalkingServiceTests(unittest.TestCase):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_fixed_trajectory_check_starts_a_separate_series(self):
+        with tempfile.TemporaryDirectory() as directory:
+            history = LossHistory(Path(directory))
+            history.path.write_text(
+                '{"update":1351,"loss":0.27,"supervised_loss":0.26}\n'
+                '{"update":1352,"loss":0.31,"trajectory_check_m":0.19,"trajectory_rmse_m":0.47}\n')
+            history.poll()
+            hud = history.bindings("Stand")
+            self.assertIn("Trajectory RMS (m)", hud["metric"])
+            self.assertEqual(hud["history"], [dict(step=1352, value=.19)])
+
     def test_hud_reports_all_eight_success_rates_at_displayed_level(self):
         import json
         from miranda_motor.course import NAMES
@@ -240,3 +251,65 @@ class ServiceTests(unittest.TestCase):
                 panel.start()
                 # The child is starting and doesn't yet hold the writer lock.
                 spawn.assert_called_once_with(run.resolve(), "base", "auto")
+
+
+class ImitationDashboardTests(unittest.TestCase):
+    def test_default_watch_and_explicit_shared(self):
+        from unittest.mock import patch
+        from miranda_motor.__main__ import main
+        from miranda_motor.dashboard import HERE
+        with patch("miranda_motor.preview.preview") as preview:
+            main(["watch"])
+            self.assertEqual(preview.call_args.args[0], HERE / "runs/imitate-walk/best.pt")
+            self.assertTrue(preview.call_args.kwargs["imitation"])
+            main(["watch", "--shared"])
+            self.assertEqual(preview.call_args.args[0], HERE / "runs/markers-energy/latest.pt")
+            self.assertFalse(preview.call_args.kwargs["imitation"])
+
+    def test_start_resume_and_complete_without_ppo_course(self):
+        import torch
+        from unittest.mock import patch
+        from miranda_motor.dashboard import TrainingService
+        from miranda_motor.imitate import KIND, STAGES
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("miranda_motor.dashboard.find_trainer", return_value=None),
+              patch("miranda_motor.dashboard.subprocess.Popen") as spawn):
+            run = Path(directory)
+            TrainingService(run, "cpu", imitation=True, seed=317).start()
+            self.assertEqual(spawn.call_args.args[0][1:], [
+                "-m", "training", "imitate", "--run", str(run.resolve()), "--backend", "cpu",
+                "--until-complete", "--seed", "317"])
+            torch.save(dict(kind=KIND, stage=1), run / "latest.pt")
+            TrainingService(run, imitation=True).start()
+            self.assertEqual(spawn.call_args.args[0][-2:], ["--until-complete", "--resume"])
+            torch.save(dict(kind=KIND, stage=len(STAGES)), run / "latest.pt")
+            service = TrainingService(run, imitation=True)
+            service.start()
+            self.assertEqual(service.status, "Walk complete")
+            self.assertEqual(spawn.call_count, 2)
+
+    def test_chart_separates_horizons_and_reports_actual_trial(self):
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            history = LossHistory(Path(directory))
+            rows = [dict(phase="transfer", update=i, horizon=h, predicted_after_m=.03,
+                         avbd_after=dict(rms_m=.05, left_share=.75, steps=1, fell=False))
+                    for i, h in enumerate([24, 24, 42], 1)]
+            history.path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            history.poll()
+            hud = history.bindings("Transfer")
+            self.assertEqual(hud["history"], [dict(step=3, value=.05)])
+            self.assertIn("AVBD", hud["metric"])
+            self.assertIn("75%", hud["imitationTrial"])
+            self.assertIn("3.00 cm", hud["imitationProgress"])
+            self.assertFalse(hud["showValidation"])
+            with history.path.open("a") as journal:
+                print(json.dumps(dict(rows[-1], update=4, rejected=True)), file=journal)
+            history.poll()
+            self.assertIn("Rejected trial", history.bindings("Transfer")["imitationProgress"])
+            with history.path.open("a") as journal:
+                print(json.dumps(dict(rows[-1], update=5, horizon=240, window_ticks=8,
+                                      avbd_after=dict(rms_m=.1, steps=3, ticks=105,
+                                                      left_share=1., fell=True))), file=journal)
+            history.poll()
+            self.assertEqual(history.bindings("Walk")["imitationTrial"], "Tick 105  ·  Landings 3  ·  Fell")
