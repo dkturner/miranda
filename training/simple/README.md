@@ -28,6 +28,34 @@ walker.step(policy(inputs).tolist())
 
 For differentiable training, pass the Hotfish input tensor and returned readings to `rollout_observations(command, activations, readings)`. The result has shape `(ticks, batch, 56)`. A row describes the state **after** its action was applied. Pair it with the next action for imitation. Keep the first observation of each episode separate so the previous action cannot leak across resets.
 
+## Recovery to standing
+
+`solve_rest()` places all four pads under a level torso at the gait's nominal height of 1.39 m. It centres the support rectangle under the whole-body centre of mass and solves for low-effort muscle pulls that sustain the load. Joint angles are relative to the hinge rest angles, so a balanced stance can have nonzero joint coordinates.
+
+```python
+from hotfish import direct
+from training.simple.ik import solve_rest
+from training.simple.recovery import RecoveryOptimizer
+
+device = direct.Device()
+try:
+    target = solve_rest()
+    solver = RecoveryOptimizer(device, target=target)
+    initial = target.initial_state(height=1.22, lifts=(0.15, 0., 0., 0.))
+    plan = solver.solve(initial)
+    print(plan.baseline_loss, plan.loss, plan.speed_rms, plan.pad_loads)
+finally:
+    device.wait_idle()
+```
+
+The solver accepts the four rigid state arrays in Hotfish rollout order, including the floor. For a moving start, use `solve_gait().initial_state(tick=52)` or the state from a previous physics rollout. Pass the last applied muscle pulls as `previous` with shape `(batch, 16)` to penalize a jump in the first command. For multiple starts, concatenate each state array along axis 1 and set `batch_size` when creating the solver.
+
+The default plan contains 72 recovery ticks followed by 36 ticks at fixed standing pulls. The optimizer differentiates through all four physics substeps per tick. It adjusts the recovery pulls to reduce posture error, motion, uneven loading, energy and abrupt changes in activation. Horizontal position and heading are free. Each batch member keeps the best plan seen, including the baseline of immediately applying the standing pulls.
+
+`plan.activations` has shape `(ticks, batch, 16)`. The RMS joint error (rad), torso speed (m/s), spin (rad/s), tilt and mean pad loads (N) cover the entire fixed hold. Energy (J) covers the whole plan. Inspect these diagnostics before using a recovery. A low loss alone cannot guarantee that an arbitrary initial state is recoverable.
+
+Run the five starting conditions with `MIRANDA_TEST_HOTFISH=1 python -m unittest -v tests.test_simple_recovery` from the `training` directory. This exercises the differentiable Hotfish solver. The live preview uses a different contact solver, so the same pulls can produce different settling times.
+
 ## Training data
 
 Use `from training.simple.ik import solve_gait` and call `gait = solve_gait()`. To export the default cycle to a new NumPy archive, run `python -m training.simple.ik trot.npz`.

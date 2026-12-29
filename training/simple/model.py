@@ -168,7 +168,8 @@ def build_model() -> physics.Model:
     return model
 
 
-def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: int = 1):
+def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: int = 1,
+                    *, include_motion: bool = False):
     """Compile differentiable physics with joint angles and spring forces.
 
     State fields are position, XYZW orientation, linear and angular velocity.
@@ -176,6 +177,8 @@ def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: i
     SUBSTEPS times to match SimpleWalker.step. Observations are joint angles,
     spring tensions, world pad forces (4, batch, 3), pad angles (4, batch),
     torso-frame apparent gravity (batch, 3) and its tilt (batch,).
+    With include_motion, append the joint speeds used for the pulls and
+    the torso's post-step position, orientation, velocity and spin.
     """
     bodies = (len(model.rigid_rest_poses), batch_size)
     state = (
@@ -196,7 +199,8 @@ def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: i
     after = model.rigid_step(*state, commands, dt=DT / SUBSTEPS, contact=contact)
     angles = model.joint_coordinates(after[0], after[1])
     sensors = rollout_sensors(state, after, DT / SUBSTEPS, _LOWER, _FLOOR, _FRICTION, contact)
-    return tensor.compile_rollout(d, state, activations, after, observations=(angles, forces, *sensors))
+    motion = (speed, *(field[0] for field in after)) if include_motion else ()
+    return tensor.compile_rollout(d, state, activations, after, observations=(angles, forces, *sensors, *motion))
 
 
 @dataclass

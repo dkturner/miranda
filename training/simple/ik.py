@@ -1,4 +1,4 @@
-"""Periodic diagonal trot, inverse dynamics and minimum-effort muscle recruitment."""
+"""Standing and trotting IK, inverse dynamics and minimum-effort muscle recruitment."""
 
 from dataclasses import dataclass
 from math import atan2, hypot
@@ -121,6 +121,81 @@ def _recruit(q, speed, torque, support, swing):
     return np.stack([a[rows], b[rows]], axis=-1), cost[rows]
 
 
+def _initial_state(angles, height, speed):
+    """Build the first rigid state from a periodic joint path in Hotfish order."""
+    z = _FLOOR_POSITION[2] + _FLOOR.size[2]/2 + height
+    bodies = 2 + 2*len(_HIPS)
+    position = np.zeros((bodies, 1, 3), dtype=np.float32)
+    orientation = np.zeros((bodies, 1, 4), dtype=np.float32)
+    orientation[:, :, 3] = 1.
+    velocity = np.zeros_like(position)
+    spin = np.zeros_like(position)
+    position[0, 0, 2] = z
+    velocity[0, 0, 1] = -speed
+    position[-1, 0] = _FLOOR_POSITION
+
+    def place(index, x, y, center, angle):
+        position[index, 0] = [x, y + center[0, 0], z + center[0, 1]]
+        orientation[index, 0] = [np.sin(angle[0]/2), 0, 0, np.cos(angle[0]/2)]
+        velocity[index, 0, 1:] = _derivative(center)[0] - [speed, 0.]
+        spin[index, 0, 0] = _derivative(angle)[0]
+
+    for i, (x, y) in enumerate(_HIPS):
+        hip = angles[:, 2*i] + _HIP_REST
+        shin = hip + angles[:, 2*i+1] + _KNEE_REST
+        upper = _down(hip, _UPPER_CENTER)
+        lower = _down(hip, _HIP_TO_KNEE) + _down(shin, _LOWER_CENTER)
+        place(2*i+1, x, y, upper, hip)
+        place(2*i+2, x, y, lower, shin)
+    return position, orientation, velocity, spin
+
+
+@dataclass
+class RestPose:
+    """Level four-pad equilibrium and the muscle pulls needed to hold it."""
+
+    height: float
+    offset: float
+    angles: np.ndarray
+    activations: np.ndarray
+
+    def initial_state(self, *, height=None, lifts=(0., 0., 0., 0.), speed=0.):
+        """Start level, optionally crouched, with specified pad lifts and forward speed."""
+        height = self.height if height is None else height
+        lifts = np.asarray(lifts)
+        if (lifts.shape != (len(_HIPS),) or not np.isfinite(lifts).all()
+                or not np.isfinite([height, speed]).all() or np.any((lifts < 0) | (lifts >= height))):
+            raise ValueError("Use finite speed and four nonnegative lifts below the torso height")
+        feet = np.column_stack((np.full(len(_HIPS), self.offset), lifts - height))
+        angles = inverse_kinematics(feet).reshape(1, -1)
+        return _initial_state(angles, height, speed)
+
+
+def solve_rest(height=1.39) -> RestPose:
+    """Centre the four-pad support rectangle under the whole-body centre of mass."""
+    from scipy.optimize import fixed_point
+
+    if not np.isfinite(height) or height <= 0:
+        raise ValueError("Standing height must be finite and positive")
+
+    def centre(y):
+        hip, knee = inverse_kinematics([float(y), -height]) + [_HIP_REST, _KNEE_REST]
+        upper = _down(hip, _UPPER_CENTER)
+        lower = _down(hip, _HIP_TO_KNEE) + _down(hip + knee, _LOWER_CENTER)
+        mass = _TORSO_MASS + 2 * len(_HIPS) * _SEGMENT_MASS
+        return len(_HIPS) * _SEGMENT_MASS * (upper[0] + lower[0]) / mass
+
+    offset = float(fixed_point(centre, 0.))
+    feet = np.array([[offset, -height]])
+    q = inverse_kinematics(feet)
+    # A constant one-sample path has zero velocity and acceleration.
+    support = np.array([.5])
+    torque = _torques(q, feet, support)
+    pulls, _ = _recruit(q, np.zeros_like(q), torque, support, np.array([False]))
+    return RestPose(height, offset, np.tile(q.ravel(), len(_HIPS)),
+                    np.tile(pulls.ravel(), len(_HIPS)))
+
+
 @dataclass
 class Gait:
     """One cycle at DT, with leg order FL, FR, BL, BR and interleaved +/- pulls."""
@@ -167,33 +242,9 @@ class Gait:
         correction = bias[:, None] * np.array([1., -1., .25, -.25])
         return np.clip(self.activations[i] + correction.ravel(), 0., 1.)
 
-    def initial_state(self):
-        """Rigid state in Hotfish rollout order, including the static floor."""
-        z = _FLOOR_POSITION[2] + _FLOOR.size[2]/2 + self.height
-        bodies = 2 + 2*len(_HIPS)
-        position = np.zeros((bodies, 1, 3), dtype=np.float32)
-        orientation = np.zeros((bodies, 1, 4), dtype=np.float32)
-        orientation[:, :, 3] = 1.
-        velocity = np.zeros_like(position)
-        spin = np.zeros_like(position)
-        position[0, 0, 2] = z
-        velocity[0, 0, 1] = -self.speed
-        position[-1, 0] = _FLOOR_POSITION
-
-        def place(index, x, y, center, angle):
-            position[index, 0] = [x, y + center[0, 0], z + center[0, 1]]
-            orientation[index, 0] = [np.sin(angle[0]/2), 0, 0, np.cos(angle[0]/2)]
-            velocity[index, 0, 1:] = _derivative(center)[0] - [self.speed, 0.]
-            spin[index, 0, 0] = _derivative(angle)[0]
-
-        for i, (x, y) in enumerate(_HIPS):
-            hip = self.angles[:, 2*i] + _HIP_REST
-            shin = hip + self.angles[:, 2*i+1] + _KNEE_REST
-            upper = _down(hip, _UPPER_CENTER)
-            lower = _down(hip, _HIP_TO_KNEE) + _down(shin, _LOWER_CENTER)
-            place(2*i+1, x, y, upper, hip)
-            place(2*i+2, x, y, lower, shin)
-        return position, orientation, velocity, spin
+    def initial_state(self, tick: int = 0):
+        """Rigid state at a cycle phase, including motion and the static floor."""
+        return _initial_state(np.roll(self.angles, -tick, axis=0), self.height, self.speed)
 
     def start(self, world: physics.World):
         """Set up the first frame. All subsequent motion is muscle driven."""
