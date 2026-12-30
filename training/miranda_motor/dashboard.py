@@ -59,7 +59,8 @@ def find_trainer(run):
 
 def start_worker(run, mode, backend, *, seed=713):
     task = {"walking": "walk", "imitate": "imitate", "base": "train", "markers": "train"}.get(mode, "tune")
-    command = [sys.executable, "-m", "training", task, "--run", str(run), "--backend", backend]
+    module = "training.miranda_motor" if task == "imitate" else "training"
+    command = [sys.executable, "-m", module, task, "--run", str(run), "--backend", backend]
     if task != "walk":
         command.append("--until-complete")
         if mode == "full":

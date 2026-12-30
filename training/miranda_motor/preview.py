@@ -155,7 +155,8 @@ class TrackingCamera:
 
 
 class View:
-    def __init__(self, device, asset, rig, skill, target=None, *, chart=False, sites=None):
+    def __init__(self, device, asset, rig, skill, target=None, *, chart=False, sites=None,
+                 chart_file="loss.xml"):
         self.device = device
         self.scene = scene = pyscene.Scene()
         self.pass_ = device.add_render_pass() if target is None else device.add_render_pass(target)
@@ -203,7 +204,7 @@ class View:
         self.overlay = None
         if chart or sites is not None:
             from hotfish import canvas
-            document = canvas.Canvas.load(Path(__file__).with_name("loss.xml"))
+            document = canvas.Canvas.load(Path(__file__).with_name(chart_file))
             scene_end = self.pass_.get_subpass(self.pass_.subpass_count() - 1)
             if sites is not None:
                 from .target_overlay import TargetOverlay

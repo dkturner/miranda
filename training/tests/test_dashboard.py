@@ -277,7 +277,7 @@ class ImitationDashboardTests(unittest.TestCase):
             run = Path(directory)
             TrainingService(run, "cpu", imitation=True, seed=317).start()
             self.assertEqual(spawn.call_args.args[0][1:], [
-                "-m", "training", "imitate", "--run", str(run.resolve()), "--backend", "cpu",
+                "-m", "training.miranda_motor", "imitate", "--run", str(run.resolve()), "--backend", "cpu",
                 "--until-complete", "--seed", "317"])
             torch.save(dict(kind=KIND, stage=1), run / "latest.pt")
             TrainingService(run, imitation=True).start()

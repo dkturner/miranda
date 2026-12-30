@@ -1,12 +1,37 @@
 # Miranda training
 
-Run `python -m training` from the repository root to train the [simple walker](simple/README.md) with live replay. The policy fits one recorded IK stride, learns to walk in closed loop from varied starts, then mixes randomized recovery with walking. The trainer saves and resumes `training/runs/simple/phases.pt`. Use `python -m training --help` for the schedule and worker options.
+## Recurrent walk imitation
+
+From the repository root, run `python -m training` to train Miranda and watch the latest policy in a separate Hotfish simulation. Training starts by solving a four-second, 60 Hz walk. This takes a few seconds on the CPU. Use `python -m training --simple` for the [simple walker](simple/README.md), which keeps its own checkpoints.
+
+| Command | Purpose |
+| --- | --- |
+| `python -m training --ik` | Run the balancing IK teacher in Hotfish without training. Add `--headless` for a single trial in the terminal. |
+| `python -m training --headless --updates 100` | Train for 100 additional optimizer steps without the preview. Omit `--updates` for continuous training. |
+| `python -m training --evaluate` | Replay a saved policy once and report the tick reached, distance travelled and command MSE. |
+| `python -m training --run training/runs/experiment` | Start or resume a separate experiment. The replay and evaluation commands also accept `--run`. |
+
+The trainer saves `training/runs/miranda/latest.pt` on stage changes, about once a minute and on exit. It restores the policy, optimizer, sampling state, chart history and stage schedule when you reopen the run. Choose an empty run directory to change the stage budgets, initial learning rate or seed. `watch` and `imitate` are aliases for the interactive and headless trainers respectively.
+
+**Teacher.** The four-second walk has six alternating steps, beginning with the right leg. The soles start 18 cm apart at the ankles. Each step takes 36 ticks, including 13 ticks of double support. The pelvis shifts to place the centre of pressure inside the supporting sole or between the planted feet. A least-squares solve adjusts opposite arm swings to reduce whole-body yaw momentum and torque. The teacher solves leg IK again after moving the arms.
+
+**Targets.** Inverse dynamics supplies a minimum-excitation baseline with ground reactions, muscle delays and torque limits. The teacher adds co-contraction, anticipates knee flexion, steers the swing foot and brakes joints approaching their stops. It uses the planned pose in the initial fitting stages. In the physical stages it computes the target for the policy’s actual state before each tick. Only the policy commands drive the body during training. Each tick has 31 equilibrium angle commands normalized to their joint ranges and 62 opposing muscle excitations in [0, 1]. Training minimizes one unweighted MSE over all 93 commands, ticks and batch entries.
+
+**Policy.** Each tick uses 322 sensor values covering pelvis gravity and motion, joint angles and speeds, equilibrium angles, muscle activations and pulls, and contact vectors on 32 links. The network also receives its previous 93 commands, 32 recurrent memory values and 30 sine and cosine inputs encoding stride phase and clip progress. The 477 inputs feed two Swish layers of width 1024 and 1536, a 1536-wide SwiGLU, a residual Swish layer and a 512-wide Swish layer. The outputs set bounded muscle commands and update gated memory. Each window starts with the previous solved command (zeros at launch) and empty memory. The policy feeds back its own predictions from then on.
+
+| Segment length in ticks | Updates per length | Sensor source |
+| --- | ---: | --- |
+| 4, 12, 25 | 250 (`--fit-steps`) | Solved pre-command readings from sampled windows |
+| 48, 96 | 32 (`--physical-steps`) | Hotfish driven by the policy after resetting to the segment’s pose, velocity and muscle history |
+| 240 | Until stopped | Full Hotfish walk from launch, with small horizontal velocity variations outside the first lane |
+
+The batch defaults to 16 segments. Adam starts at `--lr 0.0005` and restarts at one tenth that rate when physical feedback begins. Gradients flow through the whole sequence of predictions and memory updates, and through the live muscle filters. Hotfish supplies new rigid-body and contact measurements at each tick. Those measurements are detached from autograd.
+
+**Reading the preview.** The chart tracks the current stage’s training MSE over entire segments, including ticks after a fall. Each replay takes a fresh copy of the policy and runs until a fall or the end of the clip. Live MSE covers the commands issued during that replay. Check the tick count and forward distance as well. Use `--ik` to see the teacher balance in the same free simulation. The teacher reports alternating landings, the smallest limb margin and the closest hinge limit across the whole body at the 60 Hz control ticks. A negative margin indicates that a joint moved past its nominal limit in the compliant solver.
+
+Toggle **IK target skeleton** to compare poses. **Space** pauses the preview while training continues. **R** restarts the trial, **V** switches views, **B** toggles collision boxes and **Esc** closes the preview and stops training.
 
 ## Whole-body marker tracking
-
-Run `python -m training watch` from the repository root to train and replay **walk imitation**. The dashboard starts or resumes `training/runs/imitate-walk/latest.pt` and attaches if its worker is already running. The worker continues after the window closes. **Stop training** lets the current update finish and save. **Start training** resumes the same run. The worker exits when the full walk passes.
-
-The replay loops the current training stage from its saved seed with motor noise off. It picks up a new `best.pt` between trials. **Replay full walk** continues beyond the training stage until a fall or the end of the four-second clip. **Target skeleton** overlays the requested markers. The plot tracks the retained learner’s AVBD error and starts a new series when the horizon changes. **Rejected trial** means the trainer rolled back the proposed change. **Swing improved** means AVBD accepted a change to the leg motion. The replay label identifies the selected model, which can be older than the latest plotted update.
 
 Use `python -m training --shared` for the eight-skill PPO dashboard. Use `--run PATH` to choose another directory. Existing checkpoints identify their training mode.
 
@@ -19,46 +44,6 @@ The trainer generates rig-limited reference clips for standing, crouching and re
 In the preview, check **Target skeleton** to see the current frame's targets over the character. Gold dots show the 20 scored markers and cyan lines connect them. The overlay starts off and stays in sync when you pause, reset, change the camera or switch to collision boxes.
 
 Drag with the middle mouse button to orbit, hold **Shift** while middle-dragging to pan, and scroll to zoom. The camera follows Miranda and keeps your adjustments across trial resets. **Home** restores the current view, **V** switches between front and side views, and **G** toggles a close-up for grasp or reach. Camera controls also work while paused.
-
-## Imitating one walk through Hotfish
-
-Use `imitate` for headless training on the same level-zero walk from one repeatable reset. If the dashboard has already created the run, stop its worker and use `--resume`. Run these commands from the repository root. The first command starts a fresh marker network in `training/runs/imitate-walk`. The second continues from its last update.
-
-```sh
-python -m training imitate --backend cuda --updates 100
-python -m training imitate --backend cuda --resume --updates 100
-python -m training evaluate training/runs/imitate-walk/best.pt --skill walk --level 0 --noise 0 --lanes 1 --seed 713
-python -m training preview training/runs/imitate-walk/best.pt --skill walk
-```
-
-The default backend is `auto`. CPU execution requires Vulkan and can take tens of seconds per update even at the shortest horizon. Use `--run PATH` for another experiment and `--from FILE` to initialize a fresh run from a shared marker checkpoint. The imitation trainer removes the optional balance layer, including its leg excitation floor. Hotfish's functional step does not expose AVBD contact impulses, so the actor ignores the contact input columns in both simulation and deployment. The actor retains marker errors, target lookahead, body motion and muscle feedback. The rollout has no PPO sampling, motor noise, energy cost or mixing of skills.
-
-Each update starts at the same seeded pose. PyTorch backpropagates through the policy, the opposing muscles and Hotfish's `rigid_step` using `tensor.compile_rollout`. The actor runs at 60 Hz with three muscle updates and 24 rigid substeps per tick. The loss averages whole-body and feet-plus-pelvis squared distances. This pose term, the lateral pelvis error squared and the error squared in right-versus-left foot height each carry one third of the weight. The last two terms measure the first mid-swing at tick 24. During weight transfer, Adam trains the feedback network through the whole prefix with a default learning rate of 0.001.
-
-For the first two landings, the trainer freezes the feedback network and learns bounded corrections to its outputs. The actor identifies the requested motion from foot and pelvis lookahead, so the same checkpoint works in training and replay. The corrections are specific to this clip. The trainer tries hip and knee flexion from the reference pose and seeded variations in leg support. If none improves the AVBD trial, Adam updates the corrections through Hotfish with a default learning rate of 0.01. Rejected Adam steps clear momentum and halve the learning rate down to one sixteenth of the starting rate.
-
-During the full walk, the trainer updates both the neural output layer and the corrections. It records the states from the retained AVBD replay up to the first fall or the end of the clip. Eight parallel eight-tick Hotfish simulations begin at those recorded poses, velocities and muscle states. Each gradient step minimizes mean squared marker distance across these short windows. The trainer normalizes each phase gradient separately and limits the neural output change across the recorded observations. The default step size is 0.03. Rejected steps vary the window starts and step size.
-
-Short windows can miss the transition to the next contact. At full-walk entry and periodically thereafter the trainer also tests leg and trunk reference changes in two batches of 256 AVBD lanes. The second batch refines the strongest proposal from the first. The lanes start with identical lean and include an unchanged control. The trainer fits each of the four strongest examples to the bounded phase corrections and tests them separately from the neural gradient update. It keeps the strongest candidate only if it improves an independent, single-lane replay from the original reset.
-
-Selection favors passing, survival, weight transfer and alternating landings starting with the right foot. For the full walk, ties are broken by total tracking error with a 60 cm penalty for each missing tick. This lets the actor improve posture even if the exact fall time changes slightly. The chart shows weighted AVBD RMS over the observed ticks. The HUD shows the reached tick and landing count.
-
-A pass requires surviving the prefix with weighted RMS error below 8 cm. At tick 24 the pelvis must be within 2 cm of the requested lateral displacement and the left foot must bear at least 65% of the measured foot load, with both feet together supporting at least a quarter of body weight. Later stages retain this check.
-
-| Prefix | Ticks | Additional AVBD requirement |
-| --- | ---: | --- |
-| Weight transfer | 24 | Initial load and displacement checks |
-| First landing | 42 | Right foot lands after an advancing swing |
-| Second landing | 78 | At least two alternating landings, right first |
-| Whole clip | 240 | At least six alternating landings, right first, and the ordinary walk pass |
-
-`latest.pt` resumes the learner, seed, stage and Adam moments. `best.pt` is the actor selected by AVBD at the current horizon. On resume the trainer rechecks an older best from the same seed and stage. If it performs better, training restores its weights, resets Adam and keeps the update number. A zero or non-finite gradient stops the worker without saving a bad update. Older full-walk checkpoints switch from Adam to normalized gradient steps automatically. A best prefix may still fail the full walk.
-
-In `train.jsonl`, `avbd_after` records the retained replay. Check `ticks`, `steps`, `mean_marker_m`, `rms_m` and `success` together. A rolled-back proposal has a separate `avbd_rejected` result. The journal distinguishes early `swing` and `gradient` updates from full-walk `window` and `example` trials. At the full horizon `predicted_before_m` and `predicted_after_m` refer only to the sampled windows. The functional solver uses smooth penalty contacts and can disagree with AVBD.
-
-For an optional finite-difference test on the physical rig, run `MIRANDA_TEST_HOTFISH=1 python -m unittest tests.test_imitate` from the training directory.
-
-The shared `train` command, dashboard and PPO walking specialist retain their existing workflows.
 
 ## Supervised marker pretraining
 
@@ -163,7 +148,7 @@ Run `python -m training --shared` from the repository root. The dashboard resume
 
 The preview shows the current curriculum skill and level and checks for a newer actor every 30 seconds, including while paused. The chart tracks up to 120 updates and refreshes about once a second. **Trajectory RMS (m)** shows the fixed reference check after each shared update. Earlier journals display their available loss metric until the new series begins. The chart skips updates with no actor steps.
 
-The loss covers a mixed training batch across skills. Below the chart, the HUD shows the validation update, pass rate and mean marker error for the displayed skill and a table of all eight success rates for that level. It refreshes after each validation sweep. A dash means a result is unavailable. At the end of each marker trial the terminal reports the mean tracking error over the clip and the worst final marker. Standing requires finishing without a fall, mean error below 8 cm and every final marker within 12 cm. Use `python -m training --shared --run PATH` for another shared run, or `python -m training watch --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
+The loss covers a mixed training batch across skills. Below the chart, the HUD shows the validation update, pass rate and mean marker error for the displayed skill and a table of all eight success rates for that level. It refreshes after each validation sweep. A dash means a result is unavailable. At the end of each marker trial the terminal reports the mean tracking error over the clip and the worst final marker. Standing requires finishing without a fall, mean error below 8 cm and every final marker within 12 cm. Use `python -m training --shared --run PATH` for another shared run, or `python -m training --shared --help` for skill and asset overrides. The explicit train, tune, evaluate, preview and export subcommands also work from the repository root.
 
 ## First run on the RTX 4090
 

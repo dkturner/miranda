@@ -5,11 +5,17 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "Training: Miranda recurrent gait",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "training"
+        },
+        {
             "name": "Training: staged walker",
             "type": "debugpy",
             "request": "launch",
             "module": "training",
-            "args": ["--workers", "12"]
+            "args": [] //["--simple", "--workers", "12"]
         }
     ]
 }

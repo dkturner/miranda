@@ -1,0 +1,15 @@
+<canvas vsize="1024,768" scale="bestfit" stylesheet="loss.css">
+  <rectangle class="panel" position="16,16" size="324,318">
+    <text class="snapshot" position="14,10" size="296,24">${stage}</text>
+    <text class="metric" position="14,36" size="296,24">${loss}</text>
+    <plot position="10,65" size="302,118" data="${history}">
+      <axis name="X" source="${step}" label="Update"/>
+      <axis name="Y" source="${value}"/>
+      <line class="loss" points="${step},${value}"/>
+    </plot>
+    <text class="effort" position="14,185" size="296,22">${progress}</text>
+    <text class="snapshot" position="14,216" size="296,22">${replay}</text>
+    <text class="effort" position="14,241" size="296,22">${travel}</text>
+    <checkbox position="14,273" size="280,32" checked="${showTargets}">IK target skeleton</checkbox>
+  </rectangle>
+</canvas>

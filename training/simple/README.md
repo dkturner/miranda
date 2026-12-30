@@ -1,6 +1,6 @@
 # Simple walker
 
-Run `python -m training` from the repository root to generate examples and train while watching the latest policy. Middle-drag to orbit and scroll to zoom. Use `python -m training --ik` to watch the original IK teacher without training.
+Run `python -m training --simple` from the repository root to generate examples and train while watching the latest policy. Middle-drag to orbit and scroll to zoom. Use `python -m training --simple --ik` to watch the original IK teacher without training.
 
 ## Online training
 
@@ -25,7 +25,7 @@ For both closed-loop phases the workers pair observations and rigid states **bef
 For a short run through all transitions using a separate checkpoint, run
 
 ```sh
-python -m training --workers 4 --overfit-steps 100 --walk-steps 10 --checkpoint training/runs/simple/short.pt
+python -m training --simple --workers 4 --overfit-steps 100 --walk-steps 10 --checkpoint training/runs/simple/short.pt
 ```
 
 | Option | Default | Meaning |

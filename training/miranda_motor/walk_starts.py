@@ -9,8 +9,8 @@ from .walking_support import link_frames
 
 
 class StrideStarts:
-    def __init__(self, rig):
-        self.angles, root = animation_pose(rig, WALK, 0.)
+    def __init__(self, rig, *, pose=None):
+        self.angles, root = animation_pose(rig, WALK, 0.) if pose is None else pose
         self.rates = np.gradient(self.angles, DT, axis=0)
         self.positions, rotations = link_frames(rig, self.angles, root)
         n, bodies = rotations.shape[:2]

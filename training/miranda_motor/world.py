@@ -324,6 +324,12 @@ class Simulator:
             .clamp(-6, 6)
         )
 
+    def _update_motion(self, before):
+        self.vel = (self.poses[:, :, :3] - before[:, :, :3]) / DT
+        a, b = before[:, 0, 3:], self.poses[:, 0, 3:]
+        v = b[:, :3] * a[:, 3:] - a[:, :3] * b[:, 3:] + torch.linalg.cross(a[:, :3], b[:, :3])
+        self.ang = v * (2.0 / DT) * torch.sign((a * b).sum(1, keepdim=True))
+
     @torch.no_grad()
     def advance_physics(self, raw):
         """Apply muscle commands for one control interval and refresh physical sensors."""
@@ -347,10 +353,7 @@ class Simulator:
             work = work + p.active_work(p.pull, self.joint[:, :, 0] - old)
         self.force = loads / INNER
         self.bad = bad
-        self.vel = (self.poses[:, :, :3] - before[:, :, :3]) / DT
-        a, b = before[:, 0, 3:], self.poses[:, 0, 3:]
-        v = b[:, :3] * a[:, 3:] - a[:, :3] * b[:, 3:] + torch.linalg.cross(a[:, :3], b[:, :3])
-        self.ang = v * (2.0 / DT) * torch.sign((a * b).sum(1, keepdim=True))
+        self._update_motion(before)
         self._sensors(before[:, self.feet])
         self.last_torque = torque
         self.last_holding_energy = cost.sum(1).nan_to_num()

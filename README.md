@@ -19,7 +19,7 @@ For the viewer, CMake reuses a local `llama-server` from the build directory or 
 
 ## Skeletal controller training
 
-Run `python -m training` in the 3.14 environment to train the [simple walker](training/simple/README.md) and watch the live policy. Training progresses from a fixed IK gait to closed-loop walking and then randomized recovery. Use `python -m training watch` for whole-body imitation or `python -m training --shared` for the eight-skill PPO dashboard. [Training and checkpoint options](training/README.md)
+Run `python -m training` in the 3.14 environment to train Miranda’s recurrent walking policy with live Hotfish replay. Use `python -m training --ik` to replay the solved muscle commands, `python -m training --simple` for the [simple walker](training/simple/README.md) or `python -m training --shared` for the eight-skill PPO dashboard. See [training and checkpoint options](training/README.md).
 
 ## Shared files
 
