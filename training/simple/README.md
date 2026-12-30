@@ -10,7 +10,7 @@ For example, to use four simulation threads, 128 windows per SGD update and a se
 python -m training --simple --workers 4 --batch-size 128 --checkpoint training/runs/simple/four.pt
 ```
 
-The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. Under heavy GPU load, the preview runs up to three control ticks per redraw, so simulated time can advance more slowly than wall time. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The gold chart shows mean squared error across all 16 muscle targets, 25 ticks and every window in the batch, with one point per SGD update. It measures imitation error. Watch the simulation to assess balance and forward travel.
+The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. Under heavy GPU load, the preview runs up to three control ticks per redraw, so simulated time can advance more slowly than wall time. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The loss chart shows one point per SGD update. The gold curve is the total, and the three other curves are its weighted contributions. Watch the simulation to assess balance and forward travel.
 
 With one worker, walking and recovery alternate. With two or more, one worker generates walks continuously in its own process. The remaining workers share a second process and one compiled Hotfish recovery optimizer. For example, `--workers 12` runs one continuous walker and solves 11 recoveries together. This lets the first walk reach SGD while the optimizer compiles. Recovery frames arrive in groups. Increasing the worker count increases the batch size for recovery and the number of live worlds, so throughput depends on the device.
 
@@ -26,13 +26,27 @@ Each incoming frame adds a budget of 64 training ticks drawn from the pool. The 
 | `--batch-size` | 64 | Windows per SGD update |
 | `--pool-size` | 16384 | Maximum retained frames |
 | `--recovery-iterations` | 6 | Gradient steps per recovery |
-| `--learning-rate` | 0.002 | SGD learning rate with 0.9 momentum |
+| `--learning-rate` | 0.02 | SGD learning rate with 0.9 momentum |
 | `--seed` | 1 | Initialization, start sampling and shuffling seed. Worker arrival order can vary. |
-| `--checkpoint` | `training/runs/simple/physics.pt` | Policy, SGD state and the last 256 loss values |
+| `--checkpoint` | `training/runs/simple/impulse.pt` | Policy, SGD state and the last 256 loss values |
 
-The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. On the first default launch, if `physics.pt` is absent and `recurrent.pt` exists alongside it, training starts with the earlier policy weights and fresh SGD momentum and loss history. The earlier file stays untouched. Choose a new custom checkpoint path for a fresh run.
+The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. If the checkpoint is absent, training starts with fresh weights, optimizer and history. Use a new path to start another run.
 
 The eight activation plots show the inputs actually applied over the last stride. The energy plot shows estimated joules per control tick and the total over the displayed window. It uses simulated joint speeds and muscle tensions at each physics substep. The estimate combines gross muscle work and a squared activation cost for maintaining tension.
+
+## Training objective
+
+The loss in `training/simple/loss.py` adds three terms for both walking and recovery. The weights are initial choices and can be tuned there.
+
+| Chart | Weight | Error before weighting |
+| --- | ---: | --- |
+| Activation | 1 | Mean squared error of 16 muscle pulls over 25 ticks |
+| Change | 2 | Mean squared error of signed activation changes over the 24 adjacent tick pairs |
+| Impulse | 0.05 | Mean squared error of normalized forward impulse in 21 overlapping five-tick intervals |
+
+Change measures the activation derivative in units per control tick. It penalizes missing a rapid change in the teacher and adding one where the teacher holds steady. Differences stay within each individual window.
+
+For impulse, the trainer replays each teacher sequence without gradients from the same initial rigid state using the same differentiable solver as the policy. It sums the four foot-pad forces along forward (negative world Y) and integrates them over all 20 physics substeps of each five-tick interval (about 42 ms). Braking has negative sign. Each impulse is divided by the impulse of one body weight over the interval. Overlapping intervals penalize pushing too early or too late, even if the total impulse over 25 ticks is correct.
 
 ## Neural policy
 
@@ -50,7 +64,7 @@ The eight activation plots show the inputs actually applied over the last stride
 
 Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded observation, rigid state and zero learned memory. Every window has one command. The remaining 24 observations come from the policy’s own actions. Only the activation targets come from the rest of the recording.
 
-Each predicted action drives four differentiable Hotfish substeps. The next tick gets the last joint angles and spring tensions, mean pad forces and apparent gravity, the predicted action and the updated memory. The final rigid state carries into the following interval. Gradients propagate through physics, actions and memory. The loss compares all 25 predictions with the teacher. The last action requires no further simulation.
+Each predicted action drives four differentiable Hotfish substeps. The next tick gets the last joint angles and spring tensions, mean pad forces and apparent gravity, the predicted action and the updated memory. The final rigid state carries into the following interval. Gradients propagate through physics, actions and memory. The last action is simulated too, so its ground reaction contributes to the last impulse interval.
 
 The differentiable solver uses smooth penalty contacts. The live preview and recorded examples use Hotfish’s AVBD solver. Their contact forces can differ, especially on landing. The loss measures imitation over the simulated window. Check the live preview for sustained walking.
 

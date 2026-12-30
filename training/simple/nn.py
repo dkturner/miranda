@@ -114,18 +114,19 @@ class WalkerPolicy(nn.Module):
         next_memory = torch.lerp(memory, feedback.tanh(), self.update_logits.sigmoid())
         return muscles.sigmoid(), next_memory
 
-    def unroll(self, obs: Tensor, state: tuple[Tensor, ...], rollout, ticks: int = UNROLL) -> Tensor:
-        """Predict (ticks, batch, 16) from one initial observation and rigid state."""
+    def unroll(self, obs: Tensor, state: tuple[Tensor, ...], rollout,
+               ticks: int = UNROLL) -> tuple[Tensor, Tensor]:
+        """Return tick activations and (substep, pad, batch, XYZ) ground reactions."""
         command = obs[:, 0]  # Each window lies inside a single walk or recovery.
         memory = None
-        predictions = []
+        predictions, contacts = [], []
         for tick in range(ticks):
             pulls, memory = self(obs, memory)
             predictions.append(pulls)
+            # The last action also contributes to the ground impulse.
+            actions = pulls.T.unsqueeze(0).expand(SUBSTEPS, -1, -1).contiguous()
+            state, readings = rollout(state, actions)
+            contacts.append(readings[2])
             if tick + 1 < ticks:
-                # Hold the pulls for a control interval. Hotfish recomputes
-                # tensions and torques at each substep, just like the preview.
-                actions = pulls.T.unsqueeze(0).expand(SUBSTEPS, -1, -1).contiguous()
-                state, readings = rollout(state, actions)
                 obs = rollout_observations(command, actions, readings)[0]
-        return torch.stack(predictions)
+        return torch.stack(predictions), torch.cat(contacts)

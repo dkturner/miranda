@@ -12,15 +12,16 @@ from traceback import format_exc
 import numpy as np
 import torch
 from hotfish import direct
-from torch.nn import functional as F
 
 from .frames import FramePool, run_workers
 from .ik import Gait, RestPose
+from .loss import imitation_loss, teacher_impulse
 from .model import build_model, compile_rollout
 from .nn import UNROLL, WalkerPolicy
 
 
-DEFAULT_CHECKPOINT = Path(__file__).resolve().parents[1] / "runs/simple/physics.pt"
+DEFAULT_CHECKPOINT = Path(__file__).resolve().parents[1] / "runs/simple/impulse.pt"
+LossSample = tuple[int, float, float, float, float]  # step, total, pulls, change, impulse
 
 
 @dataclass(frozen=True)
@@ -29,7 +30,7 @@ class TrainingConfig:
     batch_size: int = 64
     pool_size: int = 16384
     recovery_iterations: int = 6
-    learning_rate: float = .002
+    learning_rate: float = .02
     seed: int = 1
     checkpoint: Path | None = None
 
@@ -43,7 +44,7 @@ class TrainingConfig:
 @dataclass(frozen=True)
 class Snapshot:
     weights: dict[str, torch.Tensor]
-    losses: tuple[tuple[int, float], ...]
+    losses: tuple[LossSample, ...]
 
 
 class Trainer:
@@ -74,20 +75,13 @@ class Trainer:
             torch.manual_seed(config.seed)
             self.policy = WalkerPolicy().to(self.device)
         self.optimizer = torch.optim.SGD(self.policy.parameters(), lr=config.learning_rate, momentum=.9)
-        self.history: deque[tuple[int, float]] = deque(maxlen=256)
+        self.history: deque[LossSample] = deque(maxlen=256)
         if config.checkpoint is not None and config.checkpoint.exists():
             state = torch.load(config.checkpoint, map_location="cpu", weights_only=True)
             self.policy.load_state_dict(state["policy"])
             self.optimizer.load_state_dict(state["optimizer"])
             self.optimizer.param_groups[0]["lr"] = config.learning_rate
             self.history.extend(state["losses"])
-        elif config.checkpoint == DEFAULT_CHECKPOINT:
-            # The previous training objective used recorded sensors. Keep its
-            # weights, but start new momentum and a separate loss history.
-            previous = DEFAULT_CHECKPOINT.with_name("recurrent.pt")
-            if previous.exists():
-                state = torch.load(previous, map_location="cpu", weights_only=True)
-                self.policy.load_state_dict(state["policy"])
         self.latest = self._snapshot()
         self.threads = [
             Thread(name="shuffle", target=self._run, args=(self.pool.shuffle,)),
@@ -170,14 +164,18 @@ class Trainer:
         while (batch := self.pool.next_batch()) is not None:
             obs, state, target = batch
             state = tuple(field.contiguous().to(self.device) for field in state)
+            target = target.to(self.device)
             self.optimizer.zero_grad(set_to_none=True)
-            predictions = self.policy.unroll(obs.to(self.device), state, rollout)
-            loss = F.mse_loss(predictions, target.to(self.device))
+            reference = teacher_impulse(rollout, state, target)
+            predictions, pads = self.policy.unroll(obs.to(self.device), state, rollout)
+            terms = imitation_loss(predictions, target, pads, reference)
+            loss = terms.total
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1., error_if_nonfinite=True)
             self.optimizer.step()
             step += 1
-            self.history.append((step, loss.item()))
+            total, pulls, change, impulse = torch.stack((loss, *terms)).detach().tolist()
+            self.history.append((step, total, pulls, change, impulse))
             now = monotonic()
             if step == initial+1 or now - published >= .25 or self.pool.ready.empty():
                 self.latest = self._snapshot()

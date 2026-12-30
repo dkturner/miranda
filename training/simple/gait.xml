@@ -23,16 +23,22 @@
     </plot>
   </rectangle>
   <rectangle position="486,16" size="778,204" class="panel" visibility="${training}">
-    <text class="title" position="18,12" size="280,30">Policy training</text>
+    <text class="title" position="18,12" size="280,30">${loss_title}</text>
     <text class="metric" position="18,49" size="290,26">${progress}</text>
     <text class="meta" position="18,87" size="290,24">${sources}</text>
     <text class="meta" position="18,114" size="290,24">${pool}</text>
     <text class="positive" position="18,158" size="290,26">${start}</text>
     <rectangle position="313,10" size="455,184" class="chart">
-      <text class="label" position="13,6" size="410,24">${loss_title}</text>
+      <text class="metric" position="15,5" size="82,24">Total</text>
+      <text class="positive" position="100,6" size="108,24">Activation</text>
+      <text class="negative" position="224,6" size="95,24">Change</text>
+      <text class="energy" position="335,6" size="110,24">Impulse</text>
       <plot position="8,31" size="435,146" data="${loss}">
         <axis name="X" source="${step}" label="SGD update"/>
         <axis name="Y" source="${value}" label=""/>
+        <line class="positive" points="${step},${pulls}"/>
+        <line class="negative" points="${step},${change}"/>
+        <line class="energy" points="${step},${impulse}"/>
         <line class="metric" points="${step},${value}"/>
       </plot>
     </rectangle>

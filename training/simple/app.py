@@ -46,11 +46,12 @@ def training_bindings(trainer, snapshot, kind):
         return dict(training=False, progress="", loss=[], sources="", start="", pool="", loss_title="")
     losses = snapshot.losses
     walk, rest = trainer.pool.counts
-    progress = "Generating frames..." if not losses else f"Step {losses[-1][0]:,}   ·   MSE {losses[-1][1]:.6f}"
+    progress = "Generating frames..." if not losses else f"Step {losses[-1][0]:,}   ·   Loss {losses[-1][1]:.6f}"
     workers = trainer.config.workers
     return dict(training=True, progress=progress,
-                loss_title=f"Closed-loop activation MSE · {UNROLL} ticks",
-                loss=[dict(step=i, value=value) for i, value in losses],
+                loss_title=f"Policy training · {UNROLL} ticks",
+                loss=[dict(step=i, value=total, pulls=pulls, change=change, impulse=impulse)
+                      for i, total, pulls, change, impulse in losses],
                 sources=f"Walk {walk:,}   ·   Recovery {rest:,}",
                 pool=f"{workers} worker{'s' if workers != 1 else ''}   ·   Pool {trainer.pool.size:,}",
                 start=f"Start   ·   {kind.replace('_', ' ')}")
