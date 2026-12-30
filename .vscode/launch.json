@@ -9,7 +9,7 @@
             "type": "debugpy",
             "request": "launch",
             "module": "training",
-            "args": ["--simple"]
+            "args": ["--simple", "--workers", "12"]
         }
     ]
 }

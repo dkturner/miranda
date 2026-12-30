@@ -22,4 +22,19 @@
       <line class="energy" points="${time},${cost}"/>
     </plot>
   </rectangle>
+  <rectangle position="486,16" size="778,204" class="panel" visibility="${training}">
+    <text class="title" position="18,12" size="280,30">Policy training</text>
+    <text class="metric" position="18,49" size="290,26">${progress}</text>
+    <text class="meta" position="18,87" size="290,24">${sources}</text>
+    <text class="meta" position="18,114" size="290,24">${pool}</text>
+    <text class="positive" position="18,158" size="290,26">${start}</text>
+    <rectangle position="313,10" size="455,184" class="chart">
+      <text class="label" position="13,6" size="410,24">${loss_title}</text>
+      <plot position="8,31" size="435,146" data="${loss}">
+        <axis name="X" source="${step}" label="SGD update"/>
+        <axis name="Y" source="${value}" label=""/>
+        <line class="metric" points="${step},${value}"/>
+      </plot>
+    </rectangle>
+  </rectangle>
 </canvas>

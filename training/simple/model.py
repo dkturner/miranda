@@ -286,7 +286,7 @@ def _build_scene(scene: pyscene.Scene) -> tuple[pyscene.Container, BodyTransform
     return root, BodyTransforms(torso, *limbs)
 
 
-class SimpleWalker:
+class WalkerSimulation:
     """Control each leg with hip +/- and knee +/- activations in [0, 1].
 
     Leg order is front left, front right, back left, back right.
@@ -299,7 +299,7 @@ class SimpleWalker:
 
     action_count = MUSCLE_COUNT
 
-    def __init__(self, d: direct.Device, subpass: direct.Subpass | None = None) -> None:
+    def __init__(self, d: direct.Device) -> None:
         self.model = build_model()
         self.world = self.model.compile(d, contact_report=True)
         self.previous_activations = (0.0,) * MUSCLE_COUNT
@@ -308,21 +308,33 @@ class SimpleWalker:
         self.sensor_samples: list[Sensors] = []
         self.energy_j = 0.0
 
-        scene = pyscene.Scene()
-        root, self._transforms = _build_scene(scene)
-        lights = scene.add_parallel()
-        lights.add(scene.add_light("Key", direction=[-0.8, 1, -1.1], intensity=2.8))
-        lights.add(scene.add_light("Fill", direction=[0.7, -1, -0.5], intensity=1.6))
-        self.renderer, self._lights, self._body = scene.create_drawables(d, [lights, root], subpass)
-
-    def reset(self) -> None:
+    def reset(self, state=None) -> None:
         self.world.reset()
         self.previous_activations = (0.0,) * MUSCLE_COUNT
         self.spring_forces = (0.0,) * MUSCLE_COUNT
         self.sensors = Sensors.empty()
         self.sensor_samples = []
         self.energy_j = 0.0
-        self._sync_transforms()
+        if state is not None:
+            pos, quat, vel, spin = state
+            for i in range(len(pos) - 1):
+                pose = physics.Pose(pos[i, 0].tolist(), quat[i, 0].tolist())
+                self.world.set_rigid_state(physics.RigidBody(i), pose, vel[i, 0].tolist(), spin[i, 0].tolist())
+            # Refresh joint readings after installing independent body poses.
+            self.world.set_motor_commands([0.] * len(_MAX_FORCE))
+            self.world.step(DT / SUBSTEPS)
+
+    def rigid_state(self):
+        """Snapshot a live single-lane world for the recovery optimizer."""
+        view = self.world.pose_tensor.view
+        poses = np.frombuffer(view.buffer.get_data(view.offset, view.byte_size), np.float32).reshape(-1, 1, 7)
+        velocity = np.zeros_like(poses[..., :3])
+        spin = np.zeros_like(velocity)
+        for i in range(len(poses) - 1):
+            v = self.world.rigid_velocity(physics.RigidBody(i))
+            data = np.frombuffer(v.buffer.get_data(v.offset, v.byte_size), np.float32)
+            velocity[i, 0], spin[i, 0] = data[:3], data[-3:]
+        return poses[..., :3].copy(), poses[..., 3:].copy(), velocity, spin
 
     def joint_state(self) -> list[tuple[float, float]]:
         """Return (angle from rest, angular velocity) in motor order."""
@@ -331,7 +343,8 @@ class SimpleWalker:
 
     @property
     def torso_position(self) -> list[float]:
-        return self._transforms.torso.matrix[3][:3]
+        view = self.world.pose(physics.RigidBody(0))
+        return np.frombuffer(view.buffer.get_data(view.offset, 12), np.float32).tolist()
 
     def step(self, activations: Sequence[float]) -> list[tuple[float, ...]]:
         """Advance one DT and return the applied forces for every substep."""
@@ -360,6 +373,31 @@ class SimpleWalker:
         power = pair_power(np.asarray(inputs[::2]), np.asarray(inputs[1::2]),
                            pulls[:, ::2], pulls[:, 1::2], np.asarray(speeds), np.asarray(_MAX_FORCE))
         self.energy_j = float(power.sum() * (DT / SUBSTEPS))
+        return samples
+
+
+class SimpleWalker(WalkerSimulation):
+    """A simulation with a live scene for the preview window."""
+
+    def __init__(self, d: direct.Device, subpass: direct.Subpass | None = None) -> None:
+        super().__init__(d)
+        scene = pyscene.Scene()
+        root, self._transforms = _build_scene(scene)
+        lights = scene.add_parallel()
+        lights.add(scene.add_light("Key", direction=[-0.8, 1, -1.1], intensity=2.8))
+        lights.add(scene.add_light("Fill", direction=[0.7, -1, -0.5], intensity=1.6))
+        self.renderer, self._lights, self._body = scene.create_drawables(d, [lights, root], subpass)
+
+    @property
+    def torso_position(self) -> list[float]:
+        return self._transforms.torso.matrix[3][:3]
+
+    def reset(self, state=None) -> None:
+        super().reset(state)
+        self._sync_transforms()
+
+    def step(self, activations: Sequence[float]) -> list[tuple[float, ...]]:
+        samples = super().step(activations)
         self._sync_transforms()
         return samples
 

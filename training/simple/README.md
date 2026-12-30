@@ -1,12 +1,40 @@
 # Simple walker
 
-Run `python -m training --simple` from the repository root. The walker starts at the first gait sample. At each tick, `gait.controlled_activations(tick, walker.world)` adjusts the reference pulls using torso speed, lateral position, heading and roll rate. The speed correction goes to the supporting legs. The steering correction fades as the pads lift. Hotfish advances the bodies under gravity and contact. The camera follows the torso. Middle-drag to orbit and scroll to zoom.
+Run `python -m training --simple` from the repository root to generate examples and train while watching the latest policy. Middle-drag to orbit and scroll to zoom. Use `python -m training --simple --ik` to watch the original IK teacher without training.
+
+## Online training
+
+For example, to use four simulation threads, 128 windows per SGD update and a separate checkpoint, run
+
+```sh
+python -m training --simple --workers 4 --batch-size 128 --checkpoint training/runs/simple/four.pt
+```
+
+The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The gold chart shows mean squared error across all 16 muscle targets, 25 ticks and every window in the batch, with one point per SGD update. It measures imitation error. Watch the simulation to assess balance and forward travel.
+
+Each simulation thread owns its Hotfish device and world. They run in a separate process so native physics calls can hold Python's interpreter lock without freezing the window. A single worker alternates between the feedback-controlled IK trot and optimized stops. With multiple workers, one generates walks continuously while the others alternate. Some stops continue from a walk with its measured momentum and previous activations. Other episodes start from randomized poses with cleared sensor history.
+
+Each row pairs the observation **before** a control tick with the teacher pulls applied on that tick. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread maintains a rolling pool with half the space reserved for each command. It shuffles the starting points of overlapping 25-tick windows, drawing equal numbers of walk and rest windows when available. Each window stays within one episode and preserves tick order.
+
+Each incoming frame adds a budget of 64 training ticks drawn from the pool. The default batch uses 64 × 25 = 1,600 ticks. Once the budget is spent, SGD waits for more frames. The walk and recovery counters show frames generated this session. The pool is in memory and starts empty on each launch.
+
+| Option | Default | Meaning |
+| --- | ---: | --- |
+| `--workers` | 2 | Simulation threads |
+| `--batch-size` | 64 | Windows per SGD update |
+| `--pool-size` | 16384 | Maximum retained frames |
+| `--recovery-iterations` | 6 | Gradient steps per recovery |
+| `--learning-rate` | 0.2 | SGD learning rate with 0.9 momentum |
+| `--seed` | 1 | Initialization, start sampling and shuffling seed. Worker arrival order can vary. |
+| `--checkpoint` | `training/runs/simple/recurrent.pt` | Policy, SGD state and the last 256 loss values |
+
+The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. Choose a new checkpoint path for a fresh run.
 
 The eight activation plots show the inputs actually applied over the last stride. The energy plot shows estimated joules per control tick and the total over the displayed window. It uses simulated joint speeds and muscle tensions at each physics substep. The estimate combines gross muscle work and a squared activation cost for maintaining tension.
 
 ## Neural policy
 
-`training.simple.nn.WalkerPolicy` is a feed-forward PyTorch policy. Its hidden layers are 1024 Swish, 1024 Swish, 1024 SwiGLU and 256 Swish. A sigmoid produces 16 muscle activations in the order accepted by `SimpleWalker.step`. The policy starts untrained. The preview still runs the IK controller.
+`training.simple.nn.WalkerPolicy` is a recurrent PyTorch policy with shared weights across ticks. Its hidden layers are 1024 Swish, 1024 Swish, 1024 SwiGLU and 256 Swish. A sigmoid produces 16 muscle activations in the order accepted by `SimpleWalker.step`. Twelve more outputs update a bounded memory. Each neuron learns how much of its previous value to retain and how much of its new tanh output to use. Online training currently supplies walk and rest examples only.
 
 | Input slice | Signal | Units |
 | --- | --- | --- |
@@ -16,14 +44,21 @@ The eight activation plots show the inputs actually applied over the last stride
 | `25:41` | Activations applied on the preceding tick | 0 to 1 |
 | `41:53` | Four world-space pad force vectors, XYZ per pad | N |
 | `53:56` | Apparent gravity in the torso frame | m/s² |
+| `56:68` | Learned memory passed separately to the policy | −1 to 1 |
 
-The network scales tensions by muscle capacity, pad forces by body weight and apparent gravity by standard gravity. The walker clears previous activations on reset. For a live control tick with a loaded CPU policy, use
+Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded previous muscle pulls and zero memory. Each subsequent tick receives the policy’s own previous pulls and memory. Gradients propagate through both connections. Only the muscle pulls have targets. The command and physical sensor readings at every tick come from the recorded Hotfish simulation. The preview runs the policy in live physics, so each prediction also changes future sensor readings.
+
+The network scales tensions by muscle capacity, pad forces by body weight and apparent gravity by standard gravity. On reset, the walker clears previous activations and the preview clears memory. Between resets, carry memory forward for the whole simulation, including across 25-tick boundaries. With a loaded CPU policy, use
 
 ```python
+import torch
 from training.simple.nn import WALK, live_observation
 
-inputs = live_observation(walker, WALK)
-walker.step(policy(inputs).tolist())
+memory = None
+with torch.inference_mode():
+    for _ in range(168):
+        pulls, memory = policy(live_observation(walker, WALK), memory)
+        walker.step(pulls.tolist())
 ```
 
 For differentiable training, pass the Hotfish input tensor and returned readings to `rollout_observations(command, activations, readings)`. The result has shape `(ticks, batch, 56)`. A row describes the state **after** its action was applied. Pair it with the next action for imitation. Keep the first observation of each episode separate so the previous action cannot leak across resets.

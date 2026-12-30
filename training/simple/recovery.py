@@ -1,6 +1,7 @@
 """Optimize a finite sequence of muscle pulls to recover a standing pose."""
 
 from dataclasses import dataclass
+from threading import Event
 
 import torch
 from torch import Tensor
@@ -106,7 +107,8 @@ class RecoveryOptimizer:
         return loss, energy, *rms, load
 
     @torch.enable_grad()
-    def solve(self, initial, *, previous=None, iterations: int = 10) -> Recovery:
+    def solve(self, initial, *, previous=None, iterations: int = 10,
+              stop: Event | None = None) -> Recovery:
         """Optimize from a Hotfish state without mutating it or resetting any bodies.
 
         Supply (position, orientation, velocity, spin) in rollout order and
@@ -137,6 +139,8 @@ class RecoveryOptimizer:
         knots = standing.new_zeros(n, MUSCLE_COUNT, self.ticks//6, requires_grad=True)
         optimizer = torch.optim.Adam([knots], lr=.004)
         for step in range(iterations+1):
+            if stop is not None and stop.is_set():
+                break
             correction = F.interpolate(F.pad(knots, (0, 1)), self.ticks+1,
                                        mode="linear", align_corners=True)
             active = (seed + correction[..., :-1].permute(2, 0, 1)).clamp(0., 1.)

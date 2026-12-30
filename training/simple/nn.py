@@ -1,10 +1,10 @@
-"""Feed-forward muscle policy for the simple walker."""
+"""Recurrent muscle policy for the simple walker."""
 
 import torch
 from torch import Tensor, nn
 
 from .model import (
-    MUSCLE_COUNT, SUBSTEPS, SimpleWalker, _MAX_FORCE, _SEGMENT_MASS, _TORSO_MASS,
+    MUSCLE_COUNT, SUBSTEPS, WalkerSimulation, _MAX_FORCE, _SEGMENT_MASS, _TORSO_MASS,
 )
 from .sensors import GRAVITY, PADS
 
@@ -13,6 +13,9 @@ REST, WALK, RUN = 0., .5, 1.
 _JOINTS = len(_MAX_FORCE)
 _WEIGHT = -GRAVITY[2] * (_TORSO_MASS + _JOINTS * _SEGMENT_MASS)
 N_OBS = 1 + MUSCLE_COUNT + _JOINTS + MUSCLE_COUNT + 3*len(PADS) + 3
+MEMORY = 12
+UNROLL = 25
+_PREVIOUS = slice(1 + MUSCLE_COUNT + _JOINTS, 1 + 2*MUSCLE_COUNT + _JOINTS)
 
 
 def observation(
@@ -31,7 +34,7 @@ def observation(
     return torch.cat((drive, tensions, angles, previous, pad_forces.flatten(-2), gravity), dim=-1)
 
 
-def live_observation(walker: SimpleWalker, command: float) -> Tensor:
+def live_observation(walker: WalkerSimulation, command: float) -> Tensor:
     """Read the last completed control interval as a single CPU observation."""
     return observation(
         command,
@@ -75,7 +78,7 @@ class SwiGLU(nn.Module):
 
 
 class WalkerPolicy(nn.Module):
-    """Map (..., 56) raw observations to (..., 16) opposing pulls in [0, 1]."""
+    """One shared control tick with explicit, per-walker memory."""
 
     scale: Tensor
 
@@ -89,12 +92,38 @@ class WalkerPolicy(nn.Module):
             *([_WEIGHT] * (3*len(PADS))), *([-GRAVITY[2]] * 3),
         ]))
         self.network = nn.Sequential(
-            nn.Linear(N_OBS, 1024), nn.SiLU(),
+            nn.Linear(N_OBS + MEMORY, 1024), nn.SiLU(),
             nn.Linear(1024, 1024), nn.SiLU(),
             SwiGLU(1024),
             nn.Linear(1024, 256), nn.SiLU(),
-            nn.Linear(256, MUSCLE_COUNT), nn.Sigmoid(),
+            nn.Linear(256, MUSCLE_COUNT + MEMORY),
         )
+        # Give the feedback a direct path through time. Start with a range
+        # of retention times and let each neuron learn its own update rate.
+        self.update_logits = nn.Parameter(torch.linspace(-3., -1., MEMORY))
+        # Keep the two branches of the multiplicative gate active at startup.
+        for layer in self.network[:-1].modules():
+            if isinstance(layer, nn.Linear):
+                nn.init.kaiming_normal_(layer.weight)
 
-    def forward(self, obs: Tensor) -> Tensor:
-        return self.network(obs / self.scale)
+    def forward(self, obs: Tensor, memory: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        """Return the 16 muscle pulls and the 12 values to carry into the next tick."""
+        if memory is None:
+            memory = obs.new_zeros((*obs.shape[:-1], MEMORY))
+        outputs = self.network(torch.cat((obs / self.scale, memory), dim=-1))
+        muscles, feedback = outputs.split((MUSCLE_COUNT, MEMORY), dim=-1)
+        next_memory = torch.lerp(memory, feedback.tanh(), self.update_logits.sigmoid())
+        return muscles.sigmoid(), next_memory
+
+    def unroll(self, observations: Tensor) -> Tensor:
+        """Predict (ticks, batch, 16) with both feedback paths in the autograd graph."""
+        # Only the first previous action is known at the start of a window.
+        # The other physical readings come from the recorded simulation.
+        previous = observations[0, ..., _PREVIOUS]
+        memory = None
+        predictions = []
+        for obs in observations.unbind(0):
+            inputs = torch.cat((obs[..., :_PREVIOUS.start], previous, obs[..., _PREVIOUS.stop:]), dim=-1)
+            previous, memory = self(inputs, memory)
+            predictions.append(previous)
+        return torch.stack(predictions)
