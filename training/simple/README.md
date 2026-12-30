@@ -1,56 +1,60 @@
 # Simple walker
 
-Run `python -m training --simple` from the repository root to generate examples and train while watching the latest policy. Middle-drag to orbit and scroll to zoom. Use `python -m training --simple --ik` to watch the original IK teacher without training.
+Run `python -m training` from the repository root to generate examples and train while watching the latest policy. Middle-drag to orbit and scroll to zoom. Use `python -m training --ik` to watch the original IK teacher without training.
 
 ## Online training
 
-For example, to use four simulation threads, 128 windows per SGD update and a separate checkpoint, run
+A new run trains a single policy in three phases. All phases minimize unweighted mean squared error (MSE) over all 16 muscle targets, 25 ticks and every window in the batch. The transition times count optimizer updates.
+
+| Phase | Default updates | Training data and feedback |
+| --- | --- | --- |
+| 1. Overfit | 1–1,500 | Record one deterministic IK walk and repeatedly fit its sensor sequences. The policy supplies its own previous pulls and memory after the first tick. |
+| 2. Closed-loop walk | 1,501–1,750 | Walk from randomized starting poses. The policy drives differentiable Hotfish physics to produce all subsequent observations. |
+| 3. Recovery + walk | 1,751 onward | Continue closed-loop training on a mix of walks and recoveries. Half of a typical batch is reserved for each command. |
+
+The first phase starts at gait tick zero. It records a full stride followed by 24 more ticks without a reset. This gives one complete 25-tick window for each of the 168 gait phases, including those that cross the stride boundary. The trainer samples these windows with replacement. Adam uses the configured rate for the first 80% of updates and a tenth of that rate for the remainder. At the transition, the trainer evaluates all 168 windows, keeps the fitted weights and starts SGD with fresh momentum. SGD continues across the last two phases.
+
+The gold chart shows the current phase’s MSE. The step counter restarts at each transition and the chart’s horizontal axis counts updates since the beginning of training. **Fit MSE** is the final error on the fixed recording. A low value demonstrates that the policy can imitate the recorded gait with those sensors. Use the live preview to judge whether the walker can sustain the gait with its own sensor feedback.
+
+The preview always runs the latest policy in a separate Hotfish world. It uses the fixed start during overfitting, then random starts during closed-loop walking. In phase three it alternates recovery and walking commands. Each preview resets after six simulated seconds, a fall, a track exit or a phase change. Under heavy GPU load, it runs up to three control ticks per redraw, so simulated time can advance more slowly than wall time.
+
+One simulation worker generates walks during phase two. With one worker in phase three, walking and recovery alternate. With multiple workers, one continues walking and the rest share a second process and one batched Hotfish recovery optimizer. For example, `--workers 12` solves 11 recoveries together. Some stops continue from a walk with its measured momentum and previous activations. The others start from randomized poses with cleared sensor history.
+
+For both closed-loop phases the workers pair observations and rigid states **before** each control tick with the teacher pulls applied on that tick. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread shuffles the starting points of overlapping windows in a bounded pool with half its space reserved for each command. Windows preserve tick order within one episode. The last phase waits for both sources before training. Each incoming frame adds a budget of 64 training ticks. A default batch uses 1,600 ticks. The pool and frame counters start empty on each launch.
+
+For a short run through all transitions using a separate checkpoint, run
 
 ```sh
-python -m training --simple --workers 4 --batch-size 128 --checkpoint training/runs/simple/four.pt
+python -m training --workers 4 --overfit-steps 100 --walk-steps 10 --checkpoint training/runs/simple/short.pt
 ```
-
-The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. Under heavy GPU load, the preview runs up to three control ticks per redraw, so simulated time can advance more slowly than wall time. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The loss chart shows one point per SGD update. The gold curve is the total, and the three other curves are its weighted contributions. Watch the simulation to assess balance and forward travel.
-
-With one worker, walking and recovery alternate. With two or more, one worker generates walks continuously in its own process. The remaining workers share a second process and one compiled Hotfish recovery optimizer. For example, `--workers 12` runs one continuous walker and solves 11 recoveries together. This lets the first walk reach SGD while the optimizer compiles. Recovery frames arrive in groups. Increasing the worker count increases the batch size for recovery and the number of live worlds, so throughput depends on the device.
-
-Each worker records its episodes in its own Hotfish world. The recovery group starts with randomized poses, then alternates walks and stops. Some stops continue from a walk with its measured momentum and previous activations. Other episodes start from randomized poses with cleared sensor history.
-
-Each row pairs the observation and rigid state **before** a control tick with the teacher pulls applied on that tick. Every tick can start a training window. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread maintains a rolling pool with half the space reserved for each command. It shuffles the starting points of overlapping 25-tick windows, drawing equal numbers of walk and rest windows when available. Each window stays within one episode and preserves tick order.
-
-Each incoming frame adds a budget of 64 training ticks drawn from the pool. The default batch uses 64 × 25 = 1,600 ticks. Once the budget is spent, SGD waits for more frames. The walk and recovery counters show frames generated this session. The pool is in memory and starts empty on each launch.
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
-| `--workers` | 2 | Concurrent simulation workers |
-| `--batch-size` | 64 | Windows per SGD update |
-| `--pool-size` | 16384 | Maximum retained frames |
+| `--overfit-steps` | 1500 | Fixed recording updates for a new run |
+| `--walk-steps` | 250 | Closed-loop walk-only updates for a new run |
+| `--physics-grad-ticks` | 2 | Ticks per physics gradient block, from 1 to 25 |
+| `--overfit-learning-rate` | 0.001 | Initial Adam step size |
+| `--learning-rate` | 0.002 | Closed-loop SGD step size with 0.9 momentum |
+| `--workers` | 2 | Maximum concurrent simulation workers |
+| `--batch-size` | 64 | Windows per update |
+| `--pool-size` | 16384 | Maximum retained frames in the online pool |
 | `--recovery-iterations` | 6 | Gradient steps per recovery |
-| `--learning-rate` | 0.02 | SGD learning rate with 0.9 momentum |
 | `--seed` | 1 | Initialization, start sampling and shuffling seed. Worker arrival order can vary. |
-| `--checkpoint` | `training/runs/simple/impulse.pt` | Policy, SGD state and the last 256 loss values |
+| `--checkpoint` | `training/runs/simple/phases.pt` | Policy, optimizer, phase lengths, update count, fixed-gait sampling state, fit score and last 256 loss values |
 
-The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. If the checkpoint is absent, training starts with fresh weights, optimizer and history. Use a new path to start another run.
+The trainer uses CUDA when available and otherwise runs on CPU. It saves at phase changes, about once a minute and on normal exit. Relaunch to resume with the saved phase lengths. Use a new checkpoint path to change the schedule or start from scratch. Setting either update count to zero skips that phase. Only checkpoints saved by the staged trainer can be resumed.
 
 The eight activation plots show the inputs actually applied over the last stride. The energy plot shows estimated joules per control tick and the total over the displayed window. It uses simulated joint speeds and muscle tensions at each physics substep. The estimate combines gross muscle work and a squared activation cost for maintaining tension.
 
-## Training objective
-
-The loss in `training/simple/loss.py` adds three terms for both walking and recovery. The weights are initial choices and can be tuned there.
-
-| Chart | Weight | Error before weighting |
-| --- | ---: | --- |
-| Activation | 1 | Mean squared error of 16 muscle pulls over 25 ticks |
-| Change | 2 | Mean squared error of signed activation changes over the 24 adjacent tick pairs |
-| Impulse | 0.05 | Mean squared error of normalized forward impulse in 21 overlapping five-tick intervals |
-
-Change measures the activation derivative in units per control tick. It penalizes missing a rapid change in the teacher and adding one where the teacher holds steady. Differences stay within each individual window.
-
-For impulse, the trainer replays each teacher sequence without gradients from the same initial rigid state using the same differentiable solver as the policy. It sums the four foot-pad forces along forward (negative world Y) and integrates them over all 20 physics substeps of each five-tick interval (about 42 ms). Braking has negative sign. Each impulse is divided by the impulse of one body weight over the interval. Overlapping intervals penalize pushing too early or too late, even if the total impulse over 25 ticks is correct.
-
 ## Neural policy
 
-`training.simple.nn.WalkerPolicy` is a recurrent PyTorch policy with shared weights across ticks. Its hidden layers are 1024 Swish, 1024 Swish, 1024 SwiGLU and 256 Swish. A sigmoid produces 16 muscle activations in the order accepted by `SimpleWalker.step`. Twelve more outputs update a bounded memory. Each neuron learns how much of its previous value to retain and how much of its new tanh output to use. Online training currently supplies walk and rest examples only.
+`training.simple.nn.WalkerPolicy` is a recurrent PyTorch policy with shared weights across ticks. Its hidden layers are 1024 Swish, 1024 Swish, 1024 SwiGLU, 1024 residual Swish and 256 Swish. A sigmoid produces 16 muscle activations in the order accepted by `SimpleWalker.step`. Twelve more outputs update a bounded memory. Each neuron learns how much of its previous value to retain and how much of its new tanh output to use. Online training currently supplies walk and rest examples only.
+
+The layer after SwiGLU computes `x + W · Swish(x) + b`. The identity path carries the original features. The correction starts with zero bias and Gaussian weights of standard deviation `0.001 / √1024`. All layers remain trainable.
+
+**Layer 4 activation change** shows how much the residual layer changes the 16 muscle commands in the live preview. Each tick, the preview evaluates the output head with and without this layer on the same features. The display gives the RMS difference over the last stride. This measures immediate influence. A larger value alone does not establish better imitation.
+
+When resuming a four-layer gait-clock checkpoint, the trainer keeps the learned weights, optimizer history, sampling state and training progress. Only the residual layer starts with fresh parameters and optimizer state. The next save writes the five-layer model to the selected checkpoint path.
 
 | Input slice | Signal | Units |
 | --- | --- | --- |
@@ -60,11 +64,17 @@ For impulse, the trainer replays each teacher sequence without gradients from th
 | `25:41` | Activations applied on the preceding tick | 0 to 1 |
 | `41:53` | Four world-space pad force vectors, XYZ per pad | N |
 | `53:56` | Apparent gravity in the torso frame | m/s² |
-| `56:68` | Learned memory passed separately to the policy | −1 to 1 |
+| `56` | Gait tick for the current command | Control ticks |
 
-Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded observation, rigid state and zero learned memory. Every window has one command. The remaining 24 observations come from the policy’s own actions. Only the activation targets come from the rest of the recording.
+The gait clock keeps walking synchronized across windows. At reset the teacher and preview use the sampled gait tick, or choose the nearest gait pose by joint angle for synthetic starts. The clock advances once per control tick, including across stride boundaries. The policy encodes it as sine and cosine pairs at 1, 2, 4, 8, 16 and 32 cycles per stride, plus 3, 5, 7 and 9 cycles per stride. The extra odd harmonics reverse sign when the diagonal pairs exchange roles. These inputs provide timing only. The network learns all 16 activation values. For a rest command all clock inputs are zero.
 
-Each predicted action drives four differentiable Hotfish substeps. The next tick gets the last joint angles and spring tensions, mean pad forces and apparent gravity, the predicted action and the updated memory. The final rigid state carries into the following interval. Gradients propagate through physics, actions and memory. The last action is simulated too, so its ground reaction contributes to the last impulse interval.
+The first layer receives the 56 original readings, 20 timing values and 12 learned memory values passed separately. When the trainer loads a six-frequency checkpoint, it inserts eight zero columns before the memory weights and does the same for the optimizer buffers. The new connections then learn during training. The trainer requires a checkpoint with a gait clock.
+
+Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded observation, rigid state and zero learned memory. Every window has one command. During overfitting the remaining physical readings come from the same recording. During closed-loop training the remaining 24 observations come from the policy’s own actions. Only the activation targets come from the rest of the recording.
+
+In closed loop, each predicted action used to produce another observation drives four differentiable Hotfish substeps. The next tick gets the last joint angles and spring tensions, mean pad forces and apparent gravity, the predicted action and the updated memory. The physical state advances continuously, and the loss compares all 25 predictions with the teacher.
+
+Repeated foot contacts can amplify gradients. By default, the trainer groups predictions into two-tick blocks. At each boundary it carries the physical state, sensor values and previous action forward but stops their gradients. The 12 learned memory outputs remain connected across all 25 ticks. Use `--physics-grad-ticks 25` to backpropagate through the whole simulation, or 1 to stop gradients through every physical transition.
 
 The differentiable solver uses smooth penalty contacts. The live preview and recorded examples use Hotfish’s AVBD solver. Their contact forces can differ, especially on landing. The loss measures imitation over the simulated window. Check the live preview for sustained walking.
 
@@ -76,12 +86,12 @@ from training.simple.nn import WALK, live_observation
 
 memory = None
 with torch.inference_mode():
-    for _ in range(168):
-        pulls, memory = policy(live_observation(walker, WALK), memory)
+    for tick in range(168):
+        pulls, memory = policy(live_observation(walker, WALK, tick), memory)
         walker.step(pulls.tolist())
 ```
 
-For differentiable training, pass the Hotfish input tensor and returned readings to `rollout_observations(command, activations, readings)`. The result has shape `(ticks, batch, 56)`. A row describes the state **after** its action was applied. Pair it with the next action for imitation. Keep the first observation of each episode separate so the previous action cannot leak across resets.
+For differentiable training, pass the Hotfish input tensor and returned readings to `rollout_observations(command, activations, readings, start_tick=phase)`. Supply the first action’s tick for each lane. The result has shape `(ticks, batch, 57)`. A row describes the state **after** its action was applied and includes the next gait tick. Pair it with the next action for imitation. Keep the first observation of each episode separate so the previous action cannot leak across resets.
 
 ## Recovery to standing
 

@@ -1,1 +1,1 @@
-"""Miranda's whole-body motor training and preview."""
+"""Miranda's staged walker training and whole-body motor experiments."""

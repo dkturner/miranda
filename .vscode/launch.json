@@ -5,11 +5,11 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Training: simple model",
+            "name": "Training: staged walker",
             "type": "debugpy",
             "request": "launch",
             "module": "training",
-            "args": ["--simple", "--workers", "12"]
+            "args": ["--workers", "12"]
         }
     ]
 }

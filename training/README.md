@@ -1,6 +1,10 @@
-# Miranda marker-tracking motor policy
+# Miranda training
 
-Run `python -m training` from the repository root to train and replay **walk imitation**. The dashboard starts or resumes `training/runs/imitate-walk/latest.pt` and attaches if its worker is already running. The worker continues after the window closes. **Stop training** lets the current update finish and save. **Start training** resumes the same run. The worker exits when the full walk passes.
+Run `python -m training` from the repository root to train the [simple walker](simple/README.md) with live replay. The policy fits one recorded IK stride, learns to walk in closed loop from varied starts, then mixes randomized recovery with walking. The trainer saves and resumes `training/runs/simple/phases.pt`. Use `python -m training --help` for the schedule and worker options.
+
+## Whole-body marker tracking
+
+Run `python -m training watch` from the repository root to train and replay **walk imitation**. The dashboard starts or resumes `training/runs/imitate-walk/latest.pt` and attaches if its worker is already running. The worker continues after the window closes. **Stop training** lets the current update finish and save. **Start training** resumes the same run. The worker exits when the full walk passes.
 
 The replay loops the current training stage from its saved seed with motor noise off. It picks up a new `best.pt` between trials. **Replay full walk** continues beyond the training stage until a fall or the end of the four-second clip. **Target skeleton** overlays the requested markers. The plot tracks the retained learner’s AVBD error and starts a new series when the horizon changes. **Rejected trial** means the trainer rolled back the proposed change. **Swing improved** means AVBD accepted a change to the leg motion. The replay label identifies the selected model, which can be older than the latest plotted update.
 

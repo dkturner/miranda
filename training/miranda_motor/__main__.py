@@ -13,7 +13,7 @@ def main(argv=None):
     root = argparse.ArgumentParser(description="Miranda whole-body motor learning. Use python -m training --myodyssey for the comparison preview.")
     sub = root.add_subparsers(dest="cmd", required=True)
     here = Path(__file__).resolve().parents[1]
-    watch = sub.add_parser("watch", help="train and replay walk imitation (default via python -m training)")
+    watch = sub.add_parser("watch", help="train and replay whole-body walk imitation")
     default_run = str(here / "runs/markers-energy")
     imitation_run = str(here / "runs/imitate-walk")
     imitate = sub.add_parser("imitate", help="fit one deterministic walk through Hotfish and check it in AVBD")

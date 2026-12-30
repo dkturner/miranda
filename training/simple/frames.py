@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.synchronize import Event as ProcessEvent
 from queue import Empty, Full, Queue
 from threading import Event
 from traceback import format_exc
@@ -31,13 +32,13 @@ def out_of_bounds(position) -> bool:
 
 
 def record(walker: WalkerSimulation, command: float, actions: Iterable,
-           stop: Event) -> Tensor | None:
+           stop: Event | ProcessEvent, *, start_tick: int = 0) -> Tensor | None:
     """Any tick may start a window. Capture its state before applying the label."""
     rows = []
     for action in actions:
         if stop.is_set():
             return None
-        obs = live_observation(walker, command)
+        obs = live_observation(walker, command, start_tick + len(rows))
         state = torch.from_numpy(np.concatenate(walker.rigid_state(), axis=-1)).flatten()
         walker.step(action.tolist())
         if out_of_bounds(walker.torso_position):
@@ -45,6 +46,21 @@ def record(walker: WalkerSimulation, command: float, actions: Iterable,
         rows.append(torch.cat((obs, state, obs.new_tensor(walker.previous_activations))))
     frames = torch.stack(rows)
     return frames if frames.isfinite().all() else None
+
+
+def fixed_gait_windows(device: direct.Device, gait: Gait, stop: Event | ProcessEvent):
+    """Record once, continuing past the stride boundary so every phase can start a window."""
+    walker = WalkerSimulation(device)
+    walker.reset(gait.initial_state())
+    ticks = len(gait.angles) + UNROLL - 1
+    actions = (gait.controlled_activations(t, walker.world) for t in range(ticks))
+    rows = record(walker, WALK, actions, stop)
+    if rows is None:
+        if stop.is_set():
+            return None
+        raise RuntimeError("Could not record a complete, finite IK gait for overfitting")
+    windows = rows.unfold(0, UNROLL, 1).movedim(-1, 0)
+    return windows[..., :N_OBS], windows[..., -MUSCLE_COUNT:]
 
 
 class Simulation:
@@ -78,15 +94,13 @@ class Simulation:
     def walk(self):
         if self.stop.is_set():
             return False
-        phase = self.reset()
         gait = self.gait
-        if phase < 0:
-            angles = np.asarray(self.walker.joint_state())[:, 0]
-            phase = int(np.argmin(np.square(gait.angles - angles).sum(1)))
+        sampled_tick = self.reset()
+        phase = gait.start_tick(self.walker, sampled_tick)
         ticks = len(gait.angles)
         length = int(self.rng.integers(ticks//2, ticks + 1))
         actions = (gait.controlled_activations(phase + t, self.walker.world) for t in range(length))
-        return self.publish(record(self.walker, WALK, actions, self.stop))
+        return self.publish(record(self.walker, WALK, actions, self.stop, start_tick=phase))
 
     def prepare_stop(self, walk):
         # Either stop the live walk with all its history or start a fresh pose.
@@ -121,7 +135,7 @@ def _recover_group(worlds, iterations, stop, *, walk_first):
             walk_first = True
 
 
-def run_workers(streams, gait, rest, iterations, stop, incoming, errors, *, walk_only, walk_first):
+def run_workers(streams, gait, rest, iterations, stop, incoming, errors, *, walk_first, recovery=None):
     """Keep the continuous walker independent of recovery compilation and backprop."""
     torch.set_num_threads(1)
     worlds = []
@@ -130,10 +144,12 @@ def run_workers(streams, gait, rest, iterations, stop, incoming, errors, *, walk
             if stop.is_set():
                 return
             worlds.append(Simulation(stream, gait, rest, stop, incoming))
-        if walk_only:
-            while not stop.is_set():
+        if walk_first:
+            # A dedicated walker runs continuously. A single shared worker
+            # switches to alternating walks and stops in the final phase.
+            while not stop.is_set() and (recovery is None or not recovery.is_set()):
                 worlds[0].walk()
-        else:
+        if not stop.is_set():
             _recover_group(worlds, iterations, stop, walk_first=walk_first)
     except Exception:
         errors.put(format_exc())
@@ -154,8 +170,9 @@ class FramePool:
         self.capacity = capacity
         self.rng = torch.Generator().manual_seed(seed)
         self.incoming = incoming
-        self.ready: Queue[tuple[Tensor, Tensor]] = Queue(maxsize=2)
+        self.ready: Queue[tuple[bool, Tensor, Tensor]] = Queue(maxsize=2)
         self.counts: tuple[int, int] = (0, 0)  # total walk and rest frames received
+        self.mixed = False
         self.frames = [torch.empty(0, FRAME_SIZE) for _ in range(2)]
         self.starts = [torch.empty(0, dtype=torch.long) for _ in range(2)]
         self.orders = [torch.empty(0, dtype=torch.long) for _ in range(2)]
@@ -186,7 +203,7 @@ class FramePool:
         half = self.batch_size//2
         if self.batch_size % 2:
             half += int(torch.randint(2, (), generator=self.rng))
-        n = half if walk+rest < self.batch_size else max(self.batch_size-rest, min(half, walk))
+        n = half if walk and rest else (self.batch_size if walk else 0)
         initial, targets = [], []
         for i, take in enumerate((n, self.batch_size-n)):
             if not take:
@@ -211,8 +228,12 @@ class FramePool:
         cost = self.batch_size * UNROLL
 
         def can_draw():
-            return budget >= cost and (
-                sum(map(len, self.starts)) >= self.batch_size or self.size == self.capacity
+            walk, rest = map(len, self.starts)
+            if self.mixed:
+                return budget >= cost and walk > 0 and rest > 0
+            # Only the walking half of the pool fills in phase two.
+            return budget >= cost and walk > 0 and (
+                walk + rest >= self.batch_size or len(self.frames[0]) == (self.capacity + 1)//2
             )
 
         while not self.stop.is_set():
@@ -225,13 +246,16 @@ class FramePool:
             except Empty:
                 pass
             if can_draw() and not self.ready.full():
-                self.ready.put_nowait(self._draw())
+                self.ready.put_nowait((all(map(len, self.starts)), *self._draw()))
                 budget -= cost
 
-    def next_batch(self) -> tuple[Tensor, tuple[Tensor, ...], Tensor] | None:
+    def next_batch(self, *, mixed: bool = False) -> tuple[Tensor, tuple[Tensor, ...], Tensor] | None:
+        self.mixed = mixed
         while not self.stop.is_set():
             try:
-                initial, targets = self.ready.get(timeout=.1)
+                has_both, initial, targets = self.ready.get(timeout=.1)
+                if mixed and not has_both:
+                    continue  # Discard walk-only batches prefetched before recovery.
                 obs, bodies = initial.split((N_OBS, _STATE_SIZE), dim=1)
                 # Hotfish uses (body, batch, components) for every field.
                 state = bodies.view(self.batch_size, -1, sum(_STATE_FIELDS)).transpose(0, 1)

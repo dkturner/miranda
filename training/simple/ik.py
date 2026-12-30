@@ -7,12 +7,14 @@ import numpy as np
 from hotfish import physics
 
 from .model import (
-    DT, SUBSTEPS, _FLOOR, _FLOOR_POSITION, _FRICTION, _HIPS, _HIP_LIMITS, _HIP_REST,
+    DT, SUBSTEPS, WalkerSimulation, _FLOOR, _FLOOR_POSITION, _FRICTION, _HIPS, _HIP_LIMITS, _HIP_REST,
     _HIP_TO_KNEE, _KNEE_LIMITS, _KNEE_REST, _LOWER_CENTER, _MAX_FORCE,
     _LOWER, _MOMENT_ARM, _SEGMENT_MASS, _TORSO_MASS, _UPPER, _UPPER_CENTER,
     _muscle_pair, _muscle_step, pair_power,
 )
 from .sensors import GRAVITY
+
+GAIT_TICKS = 168
 
 # On a flexed leg the forward edge of the pad touches the floor first.
 _EDGE = _LOWER.size[1] / 2
@@ -246,6 +248,13 @@ class Gait:
         """Rigid state at a cycle phase, including motion and the static floor."""
         return _initial_state(np.roll(self.angles, -tick, axis=0), self.height, self.speed)
 
+    def start_tick(self, walker: WalkerSimulation, sampled_tick: int) -> int:
+        """Use the sampled gait phase, or match a synthetic pose once at reset."""
+        if sampled_tick >= 0:
+            return int(sampled_tick)
+        angles = np.asarray(walker.joint_state())[:, 0]
+        return int(np.argmin(np.square(self.angles - angles).sum(1)))
+
     def start(self, world: physics.World):
         """Set up the first frame. All subsequent motion is muscle driven."""
         world.reset()
@@ -259,7 +268,7 @@ class Gait:
         world.step(DT/SUBSTEPS)
 
 
-def solve_gait(*, ticks=168, speed=.50, height=1.39, lift=.65, stance=.625, offset=-.14):
+def solve_gait(*, ticks=GAIT_TICKS, speed=.50, height=1.39, lift=.65, stance=.625, offset=-.14):
     """Plan a cycle moving along -Y with a level torso and no stance slip.
 
     Speed is the reference speed in m/s. Height, nominal lift and stance-centre

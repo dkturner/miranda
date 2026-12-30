@@ -13,15 +13,28 @@ from hotfish.pyscene import OrbitControl
 
 from .frames import out_of_bounds
 from .ik import solve_gait, solve_rest
-from .model import DT, SimpleWalker
-from .nn import UNROLL, WALK, WalkerPolicy, live_observation
+from .model import DT, MUSCLE_COUNT, SimpleWalker
+from .nn import REST, UNROLL, WALK, WalkerPolicy, live_observation
 from .starts import sample_starts
-from .trainer import DEFAULT_CHECKPOINT, Trainer, TrainingConfig
+from .trainer import DEFAULT_CHECKPOINT, Phase, Trainer, TrainingConfig
 
 
 class History:
     def __init__(self, ticks):
         self.samples = deque(maxlen=ticks)
+        self.layer_errors = deque(maxlen=ticks)
+
+    def monitor_layer(self, policy: WalkerPolicy):
+        # Replay only the output head with and without the correction. The
+        # preview uses the original action and memory on every tick.
+        head = policy.network[6:]
+
+        def measure(_, inputs, output):
+            logits = head(torch.stack((inputs[0], output)))
+            bypass, actual = logits[:, :MUSCLE_COUNT].sigmoid()
+            self.layer_errors.append((actual - bypass).square().mean().item())
+
+        policy.network[5].register_forward_hook(measure)
 
     def bindings(self):
         ticks = len(self.samples)
@@ -37,35 +50,57 @@ class History:
                 charts.append(dict(x=12+220*j, y=73+130*i, label=f"{leg}  ·  {joint}", points=points))
         costs = [dict(time=n*DT, cost=cost, zero=0.) for n, (_, cost) in enumerate(self.samples)]
         energy = sum(cost for _, cost in self.samples)
+        rms = np.sqrt(np.mean(self.layer_errors)) if self.layer_errors else 0.
         return dict(charts=charts, costs=costs, duration=f"Last {ticks*DT:.2f} s",
+                    layer_effect=f"Layer 4 activation change   {rms:.6f} RMS",
                     energy=f"{energy:.1f} J  ·  {ticks*DT:.2f} s")
 
 
 def training_bindings(trainer, snapshot, kind):
     if trainer is None:
-        return dict(training=False, progress="", loss=[], sources="", start="", pool="", loss_title="")
-    losses = snapshot.losses
-    walk, rest = trainer.pool.counts
-    progress = "Generating frames..." if not losses else f"Step {losses[-1][0]:,}   ·   Loss {losses[-1][1]:.6f}"
-    workers = trainer.config.workers
-    return dict(training=True, progress=progress,
-                loss_title=f"Policy training · {UNROLL} ticks",
-                loss=[dict(step=i, value=total, pulls=pulls, change=change, impulse=impulse)
-                      for i, total, pulls, change, impulse in losses],
-                sources=f"Walk {walk:,}   ·   Recovery {rest:,}",
-                pool=f"{workers} worker{'s' if workers != 1 else ''}   ·   Pool {trainer.pool.size:,}",
-                start=f"Start   ·   {kind.replace('_', ' ')}")
+        return dict(training=False, phase="", progress="", loss=[], sources="", start="", pool="", loss_title="")
+    phase = snapshot.phase
+    count = snapshot.phase_step
+    losses = snapshot.losses[-count:] if count else ()
+    progress = f"Step {count:,}"
+    if snapshot.phase_length is not None:
+        progress += f" / {snapshot.phase_length:,}"
+    if losses:
+        progress += f"   ·   MSE {losses[-1][1]:.6f}"
+    if phase == Phase.OVERFIT:
+        sources = f"Fixed IK gait   ·   {len(trainer.gait.angles)} starts"
+        pool = "Recording gait..." if not count else "Adam   ·   Recorded sensors"
+    else:
+        walk, rest = trainer.pool.counts
+        sources = f"Walk {walk:,}   ·   Recovery {rest:,}"
+        pool = f"Pool {trainer.pool.size:,}"
+        if snapshot.overfit_mse is not None:
+            pool += f"   ·   Fit MSE {snapshot.overfit_mse:.6f}"
+    mode = "Recorded" if phase == Phase.OVERFIT else "Closed-loop"
+    return dict(training=True, phase=phase.value, progress=progress,
+                loss_title=f"{mode} activation MSE · {UNROLL} ticks",
+                loss=[dict(step=i, value=value) for i, value in losses],
+                sources=sources, pool=pool, start=kind.replace('_', ' '))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--ik", action="store_true", help="Replay the IK teacher without training")
     parser.add_argument("--workers", type=int, default=TrainingConfig.workers, help="Simulation threads")
-    parser.add_argument("--batch-size", type=int, default=TrainingConfig.batch_size, help=f"{UNROLL}-tick windows per SGD step")
+    parser.add_argument("--batch-size", type=int, default=TrainingConfig.batch_size, help=f"{UNROLL}-tick windows per update")
     parser.add_argument("--pool-size", type=int, default=TrainingConfig.pool_size, help="Frames kept in memory")
     parser.add_argument("--recovery-iterations", type=int, default=TrainingConfig.recovery_iterations,
                         help="Hotfish optimization steps per recovery")
-    parser.add_argument("--learning-rate", type=float, default=TrainingConfig.learning_rate, help="SGD step size")
+    parser.add_argument("--overfit-steps", type=int, default=TrainingConfig.overfit_steps,
+                        help="Updates on the fixed recorded gait for a new run")
+    parser.add_argument("--walk-steps", type=int, default=TrainingConfig.walk_steps,
+                        help="Closed-loop walking updates before mixing in recoveries for a new run")
+    parser.add_argument("--physics-grad-ticks", type=int, default=TrainingConfig.physics_grad_ticks,
+                        help=f"Ticks per physics gradient block. Use {UNROLL} for full backpropagation")
+    parser.add_argument("--overfit-learning-rate", type=float, default=TrainingConfig.overfit_learning_rate,
+                        help="Adam learning rate on the fixed gait")
+    parser.add_argument("--learning-rate", type=float, default=TrainingConfig.learning_rate,
+                        help="SGD learning rate for both closed-loop phases")
     parser.add_argument("--seed", type=int, default=TrainingConfig.seed, help="Start and shuffle seed")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
                         help="Save and resume the policy and optimizer here")
@@ -81,10 +116,12 @@ def main(argv=None):
     rest = solve_rest()
     rng = np.random.default_rng(config.seed)
     trainer = None if replay else Trainer(config, gait, rest)
-    policy = None if replay else WalkerPolicy().eval()
+    policy = None if replay else WalkerPolicy(len(gait.angles)).eval()
     snapshot = None
     ticks = len(gait.activations)
     history = History(ticks)
+    if policy is not None:
+        history.monitor_layer(policy)
     w = Window(title="miranda | " + ("diagonal trot" if replay else "walker training"),
                width=1280, height=800)
     render_pass = w.add_render_pass()
@@ -102,17 +139,28 @@ def main(argv=None):
     local_view = graph.view()
 
     memory = None
+    phase = trainer.latest.phase if trainer is not None else None
+    command = WALK
+    start_tick = 0
 
     def restart():
-        nonlocal memory
+        nonlocal memory, command, start_tick
         memory = None
+        start_tick = 0
         history.samples.clear()
+        history.layer_errors.clear()
         if replay:
             gait.start(walker.world)
             return "gait"
+        if phase == Phase.OVERFIT:
+            walker.reset(gait.initial_state())
+            return "Walk   ·   Fixed IK start"
+        command = REST if phase == Phase.RECOVERY and command == WALK else WALK
         start = sample_starts(1, seed=rng, gait=gait, target=rest)
         walker.reset(start.state)
-        return str(start.kind[0])
+        if command == WALK:
+            start_tick = gait.start_tick(walker, start.gait_tick[0])
+        return ("Recover" if command == REST else "Walk") + "   ·   " + str(start.kind[0])
 
     kind = restart()
     tick = 0
@@ -132,6 +180,10 @@ def main(argv=None):
                 if latest is not snapshot:
                     policy.load_state_dict(latest.weights)
                     snapshot = latest
+                    if snapshot.phase != phase:
+                        phase = snapshot.phase
+                        kind = restart()
+                        tick = 0
             now = perf_counter()
             remaining += min(now - previous, max_catchup)
             previous = now
@@ -143,7 +195,7 @@ def main(argv=None):
                     inputs = gait.controlled_activations(tick, walker.world)
                 else:
                     with torch.inference_mode():
-                        pulls, memory = policy(live_observation(walker, WALK), memory)
+                        pulls, memory = policy(live_observation(walker, command, start_tick + tick), memory)
                         inputs = pulls.numpy()
                 walker.step(inputs.tolist())
                 history.samples.append((inputs, walker.energy_j))
