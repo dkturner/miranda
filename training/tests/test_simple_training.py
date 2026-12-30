@@ -111,7 +111,7 @@ class TestFrames(unittest.TestCase):
     def test_simulate_train_and_resume(self):
         torch.set_num_threads(1)
         with TemporaryDirectory() as directory:
-            config = TrainingConfig(workers=2, recovery_iterations=1, batch_size=64,
+            config = TrainingConfig(workers=3, recovery_iterations=1, batch_size=64,
                                     checkpoint=Path(directory) / "policy.pt")
             gait, rest = solve_gait(), solve_rest()
             trainer = Trainer(config, gait, rest)
@@ -119,7 +119,9 @@ class TestFrames(unittest.TestCase):
             deadline = monotonic() + 180
             try:
                 trainer.start()
-                while min(trainer.pool.counts) == 0 or not trainer.latest.losses:
+                # One dedicated walk and both lanes of the recovery batch.
+                while (not trainer.pool.counts[0] or trainer.pool.counts[1] < 2*108
+                       or not trainer.latest.losses):
                     trainer.check()
                     self.assertLess(monotonic(), deadline)
                     sleep(.1)
@@ -131,7 +133,8 @@ class TestFrames(unittest.TestCase):
                     sleep(.1)
             finally:
                 trainer.close()
-            self.assertFalse(trainer.simulations.is_alive())
+            self.assertEqual(len(trainer.simulations), 2)
+            self.assertFalse(any(p.is_alive() for p in trainer.simulations))
             self.assertFalse(any(t.is_alive() for t in trainer.threads))
             self.assertTrue(any(not torch.equal(v, initial.weights[k]) for k, v in trainer.latest.weights.items()))
             self.assertTrue(np.isfinite(trainer.latest.losses).all())

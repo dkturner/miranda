@@ -51,11 +51,19 @@ class Trainer:
         self.errors = ctx.SimpleQueue()
         incoming = ctx.Queue(maxsize=8)
         self.pool = FramePool(config.pool_size, config.batch_size, config.seed, self.stop, incoming)
-        self.simulations = ctx.Process(
-            name="walker-physics", target=run_workers,
-            args=(config.workers, config.seed, gait, rest, config.recovery_iterations,
-                  self.stop, incoming, self.errors),
-        )
+        streams = np.random.SeedSequence(config.seed).spawn(config.workers)
+        # Never make the first walk or the next SGD batch wait for an IK
+        # optimizer holding the interpreter lock in the recovery process.
+        def producer(name, seeds, *, walk_only=False):
+            return ctx.Process(
+                name=name, target=run_workers,
+                args=(seeds, gait, rest, config.recovery_iterations, self.stop, incoming, self.errors),
+                kwargs=dict(walk_only=walk_only, walk_first=config.workers == 1),
+            )
+
+        self.simulations = [producer("walker-physics", streams[:1], walk_only=config.workers > 1)]
+        if config.workers > 1:
+            self.simulations.append(producer("walker-recovery", streams[1:]))
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(config.seed)
@@ -84,11 +92,13 @@ class Trainer:
     def check(self):
         if not self.errors.empty():
             raise RuntimeError(self.errors.get())
-        if not self.stop.is_set() and self.simulations.exitcode is not None:
-            raise RuntimeError(f"Simulation process exited with code {self.simulations.exitcode}")
+        for process in self.simulations:
+            if not self.stop.is_set() and process.exitcode is not None:
+                raise RuntimeError(f"{process.name} exited with code {process.exitcode}")
 
     def start(self):
-        self.simulations.start()
+        for process in self.simulations:
+            process.start()
         for thread in self.threads:
             thread.start()
 
@@ -97,18 +107,20 @@ class Trainer:
         for thread in self.threads:
             if thread.ident is not None:
                 thread.join()
-        if self.simulations.pid is not None:
+        active = [p for p in self.simulations if p.pid is not None]
+        if active:
             # Let the worker process finish writing any in-flight episodes
             # even after the shuffle thread has stopped consuming them.
             deadline = monotonic() + 10
-            while self.simulations.is_alive() and monotonic() < deadline:
+            while any(p.is_alive() for p in active) and monotonic() < deadline:
                 try:
                     self.pool.incoming.get(timeout=.1)
                 except Empty:
                     pass
-            if self.simulations.is_alive():
-                self.simulations.terminate()
-            self.simulations.join()
+            for process in active:
+                if process.is_alive():
+                    process.terminate()
+                process.join()
         self.pool.incoming.close()
         self.check()
 

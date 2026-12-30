@@ -74,7 +74,8 @@ class RecoveryOptimizer:
         return (standing + (1-u.square()*(3-2*u))[:, None, None]
                 * crouch[:, None] * bias).clamp(0., 1.)
 
-    def _evaluate(self, state, actions: Tensor, goal: Tensor, previous: Tensor | None):
+    def _evaluate(self, state, actions: Tensor, goal: Tensor, previous: Tensor | None,
+                  has_previous: Tensor | None):
         inputs = actions.transpose(1, 2).repeat_interleave(SUBSTEPS, dim=0).contiguous()
         _, readings = self.rollout(state, inputs)
         q, tensions, pads, _, _, _, dq, pos, rot, vel, spin = readings
@@ -96,8 +97,10 @@ class RecoveryOptimizer:
         power = pair_power(inputs[:, ::2], inputs[:, 1::2], tensions[:, ::2],
                            tensions[:, 1::2], dq, capacity)
         energy = power.sum((0, 1)) * (DT/SUBSTEPS)
-        path = actions if previous is None else torch.cat((previous[None], actions))
-        slew = path.diff(dim=0).square().sum(0).mean(-1)
+        slew = actions.diff(dim=0).square().sum(0).mean(-1)
+        if previous is not None:
+            initial_change = (actions[0] - previous).square().mean(-1)
+            slew = slew + (initial_change if has_previous is None else initial_change * has_previous)
         loss = ((posture + .1*motion).mean(0) + (3*posture + motion)[tail].mean(0)
                 + .1*balance + .1*slew + .0001*energy)
         # Report the actual inclination in radians. Use the smooth chord
@@ -107,12 +110,13 @@ class RecoveryOptimizer:
         return loss, energy, *rms, load
 
     @torch.enable_grad()
-    def solve(self, initial, *, previous=None, iterations: int = 10,
+    def solve(self, initial, *, previous=None, has_previous=None, iterations: int = 10,
               stop: Event | None = None) -> Recovery:
         """Optimize from a Hotfish state without mutating it or resetting any bodies.
 
         Supply (position, orientation, velocity, spin) in rollout order and
-        optionally the preceding pulls (batch, 16). Each lane keeps its best
+        optionally the preceding pulls (batch, 16). For mixed batches,
+        has_previous marks lanes continuing a walk. Each lane keeps its best
         trajectory, including the immediate standing command as a fallback.
         """
         state = tuple(torch.as_tensor(x, dtype=torch.float32).detach().contiguous() for x in initial)
@@ -130,8 +134,12 @@ class RecoveryOptimizer:
                 previous = previous[None]
             if previous.shape != (n, MUSCLE_COUNT) or not ((previous >= 0) & (previous <= 1)).all():
                 raise ValueError("Expected previous activations in [0, 1] with shape (batch, 16)")
+        if has_previous is not None:
+            has_previous = torch.as_tensor(has_previous, device=goal.device, dtype=torch.bool)
+            if previous is None or has_previous.shape != (n,):
+                raise ValueError("Expected previous pulls and a history mask of shape (batch,)")
         best = standing.expand(self.ticks+self.hold, n, -1).clone()
-        metrics = self._evaluate(state, best, goal, previous)
+        metrics = self._evaluate(state, best, goal, previous, has_previous)
         baseline = metrics[0]
         seed = self._seed(state, standing, goal)
         # Optimize one knot per 50 ms, interpolating to control rate with
@@ -145,7 +153,7 @@ class RecoveryOptimizer:
                                        mode="linear", align_corners=True)
             active = (seed + correction[..., :-1].permute(2, 0, 1)).clamp(0., 1.)
             actions = torch.cat((active, standing.expand(self.hold, n, -1)))
-            candidate = self._evaluate(state, actions, goal, previous)
+            candidate = self._evaluate(state, actions, goal, previous, has_previous)
             loss = candidate[0]
             with torch.no_grad():
                 better = loss.isfinite() & ((loss < metrics[0]) | ~metrics[0].isfinite())

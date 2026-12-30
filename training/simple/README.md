@@ -12,7 +12,9 @@ python -m training --simple --workers 4 --batch-size 128 --checkpoint training/r
 
 The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The gold chart shows mean squared error across all 16 muscle targets, 25 ticks and every window in the batch, with one point per SGD update. It measures imitation error. Watch the simulation to assess balance and forward travel.
 
-Each simulation thread owns its Hotfish device and world. They run in a separate process so native physics calls can hold Python's interpreter lock without freezing the window. A single worker alternates between the feedback-controlled IK trot and optimized stops. With multiple workers, one generates walks continuously while the others alternate. Some stops continue from a walk with its measured momentum and previous activations. Other episodes start from randomized poses with cleared sensor history.
+With one worker, walking and recovery alternate. With two or more, one worker generates walks continuously in its own process. The remaining workers share a second process and one compiled Hotfish recovery optimizer. For example, `--workers 12` runs one continuous walker and solves 11 recoveries together. This lets the first walk reach SGD while the optimizer compiles. Recovery frames arrive in groups. Increasing the worker count increases the batch size for recovery and the number of live worlds, so throughput depends on the device.
+
+Each worker records its episodes in its own Hotfish world. The recovery group starts with randomized poses, then alternates walks and stops. Some stops continue from a walk with its measured momentum and previous activations. Other episodes start from randomized poses with cleared sensor history.
 
 Each row pairs the observation **before** a control tick with the teacher pulls applied on that tick. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread maintains a rolling pool with half the space reserved for each command. It shuffles the starting points of overlapping 25-tick windows, drawing equal numbers of walk and rest windows when available. Each window stays within one episode and preserves tick order.
 
@@ -20,7 +22,7 @@ Each incoming frame adds a budget of 64 training ticks drawn from the pool. The 
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
-| `--workers` | 2 | Simulation threads |
+| `--workers` | 2 | Concurrent simulation workers |
 | `--batch-size` | 64 | Windows per SGD update |
 | `--pool-size` | 16384 | Maximum retained frames |
 | `--recovery-iterations` | 6 | Gradient steps per recovery |

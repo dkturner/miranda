@@ -1,8 +1,9 @@
 """Online teacher simulations and a bounded, shuffled pool of imitation frames."""
 
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event
 from traceback import format_exc
 
 import numpy as np
@@ -39,72 +40,100 @@ def record(walker: WalkerSimulation, command: float, actions: Iterable,
     return frames if frames.isfinite().all() else None
 
 
-def simulate(index: int, rng: np.random.Generator, gait: Gait, rest: RestPose,
-             iterations: int, stop: Event, incoming, *, walk_only: bool) -> None:
-    """Each worker owns its device, physics state and recovery optimizer."""
-    device = direct.Device()
-    try:
-        walker = WalkerSimulation(device)
-        solver = None
-        walking = index % 2 == 0
-        continuing = False
+class Simulation:
+    """One independent live world. Only the recovery planning runs in a batch."""
+
+    def __init__(self, stream, gait: Gait, rest: RestPose, stop, incoming):
+        self.rng = np.random.default_rng(stream)
+        self.gait = gait
+        self.rest = rest
+        self.stop = stop
+        self.incoming = incoming
+        self.device = direct.Device()
+        self.walker = WalkerSimulation(self.device)
+
+    def reset(self):
+        start = sample_starts(1, seed=self.rng, target=self.rest, gait=self.gait)
+        self.walker.reset(start.state)
+        return int(start.gait_tick[0])
+
+    def publish(self, frames):
+        if frames is None:
+            return False
+        while not self.stop.is_set():
+            try:
+                self.incoming.put(frames.numpy(), timeout=.1)
+                return True
+            except Full:
+                continue
+        return False
+
+    def walk(self):
+        if self.stop.is_set():
+            return False
+        phase = self.reset()
+        gait = self.gait
+        if phase < 0:
+            angles = np.asarray(self.walker.joint_state())[:, 0]
+            phase = int(np.argmin(np.square(gait.angles - angles).sum(1)))
+        ticks = len(gait.angles)
+        length = int(self.rng.integers(ticks//2, ticks + 1))
+        actions = (gait.controlled_activations(phase + t, self.walker.world) for t in range(length))
+        return self.publish(record(self.walker, WALK, actions, self.stop))
+
+    def prepare_stop(self, walk):
+        # Either stop the live walk with all its history or start a fresh pose.
+        continuing = walk and self.walk() and self.rng.random() < .5
+        if not continuing and not self.stop.is_set():
+            self.reset()
+        return continuing
+
+    def recover(self, actions):
+        self.publish(record(self.walker, REST, actions, self.stop))
+
+
+def _recover_group(worlds, iterations, stop, *, walk_first):
+    # The devices are independent while recording. Once all lanes are ready,
+    # reuse the first idle device for a single batched optimization.
+    n = len(worlds)
+    solver = None
+    with ThreadPoolExecutor(max_workers=n, thread_name_prefix="simulation") as pool:
         while not stop.is_set():
-            if walking:
-                start = sample_starts(1, seed=rng, target=rest, gait=gait)
-                walker.reset(start.state)
-                # Match synthetic poses to a gait phase without giving the
-                # network a phase input. A sampled trot already has a phase.
-                phase = int(start.gait_tick[0])
-                if phase < 0:
-                    angles = np.asarray(walker.joint_state())[:, 0]
-                    phase = int(np.argmin(np.square(gait.angles - angles).sum(1)))
-                ticks = len(gait.angles)
-                length = int(rng.integers(ticks//2, ticks + 1))
-                actions = (gait.controlled_activations(phase + t, walker.world) for t in range(length))
-                frames = record(walker, WALK, actions, stop)
-                # Some stops keep the real walking velocities, contacts and
-                # previous pulls. Other stops start at a fresh sampled pose.
-                continuing = frames is not None and rng.random() < .5
-            else:
-                if not continuing:
-                    walker.reset(sample_starts(1, seed=rng, target=rest, gait=gait).state)
-                if solver is None:
-                    solver = RecoveryOptimizer(device, target=rest)
-                plan = solver.solve(walker.rigid_state(), iterations=iterations, stop=stop,
-                                    previous=walker.previous_activations if continuing else None)
-                frames = record(walker, REST, plan.activations[:, 0], stop)
-                continuing = False
-            if frames is not None:
-                while not stop.is_set():
-                    try:
-                        incoming.put(frames.numpy(), timeout=.1)
-                        break
-                    except Full:
-                        continue
-            walking = walk_only or not walking
-    finally:
-        device.wait_idle()
+            continuing = list(pool.map(Simulation.prepare_stop, worlds, [walk_first]*n))
+            if stop.is_set():
+                return
+            if solver is None:
+                solver = RecoveryOptimizer(worlds[0].device, n, target=worlds[0].rest)
+            walkers = [world.walker for world in worlds]
+            states = [w.rigid_state() for w in walkers]
+            initial = tuple(np.concatenate(field, axis=1) for field in zip(*states, strict=True))
+            previous = [w.previous_activations for w in walkers]
+            plan = solver.solve(initial, previous=previous, has_previous=continuing,
+                                iterations=iterations, stop=stop)
+            list(pool.map(Simulation.recover, worlds, plan.activations.unbind(1)))
+            walk_first = True
 
 
-def run_workers(workers, seed, gait, rest, iterations, stop, incoming, errors):
-    """Isolate native Hotfish calls that hold the GIL from SGD and the UI."""
+def run_workers(streams, gait, rest, iterations, stop, incoming, errors, *, walk_only, walk_first):
+    """Keep the continuous walker independent of recovery compilation and backprop."""
     torch.set_num_threads(1)
-
-    def worker(i, stream):
-        try:
-            # Keep new walks coming while the other threads optimize stops.
-            simulate(i, np.random.default_rng(stream), gait, rest, iterations, stop, incoming,
-                     walk_only=workers > 1 and i == 0)
-        except Exception:
-            errors.put(format_exc())
-            stop.set()
-
-    seeds = np.random.SeedSequence(seed).spawn(workers)
-    threads = [Thread(name=f"simulation-{i}", target=worker, args=(i, s)) for i, s in enumerate(seeds)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    worlds = []
+    try:
+        for stream in streams:
+            if stop.is_set():
+                return
+            worlds.append(Simulation(stream, gait, rest, stop, incoming))
+        if walk_only:
+            while not stop.is_set():
+                worlds[0].walk()
+        else:
+            _recover_group(worlds, iterations, stop, walk_first=walk_first)
+    except Exception:
+        errors.put(format_exc())
+        stop.set()
+    finally:
+        for world in worlds:
+            world.device.wait_idle()
 
 
 class FramePool:
