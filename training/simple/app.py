@@ -16,7 +16,7 @@ from .ik import solve_gait, solve_rest
 from .model import DT, SimpleWalker
 from .nn import UNROLL, WALK, WalkerPolicy, live_observation
 from .starts import sample_starts
-from .trainer import Trainer, TrainingConfig
+from .trainer import DEFAULT_CHECKPOINT, Trainer, TrainingConfig
 
 
 class History:
@@ -49,7 +49,7 @@ def training_bindings(trainer, snapshot, kind):
     progress = "Generating frames..." if not losses else f"Step {losses[-1][0]:,}   ·   MSE {losses[-1][1]:.6f}"
     workers = trainer.config.workers
     return dict(training=True, progress=progress,
-                loss_title=f"Muscle activation MSE · {UNROLL} ticks",
+                loss_title=f"Closed-loop activation MSE · {UNROLL} ticks",
                 loss=[dict(step=i, value=value) for i, value in losses],
                 sources=f"Walk {walk:,}   ·   Recovery {rest:,}",
                 pool=f"{workers} worker{'s' if workers != 1 else ''}   ·   Pool {trainer.pool.size:,}",
@@ -66,8 +66,7 @@ def main(argv=None):
                         help="Hotfish optimization steps per recovery")
     parser.add_argument("--learning-rate", type=float, default=TrainingConfig.learning_rate, help="SGD step size")
     parser.add_argument("--seed", type=int, default=TrainingConfig.seed, help="Start and shuffle seed")
-    parser.add_argument("--checkpoint", type=Path,
-                        default=Path(__file__).resolve().parents[1] / "runs/simple/recurrent.pt",
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT,
                         help="Save and resume the policy and optimizer here")
     args = vars(parser.parse_args(argv))
     replay = args.pop("ik")
@@ -118,6 +117,9 @@ def main(argv=None):
     tick = 0
     previous = perf_counter()
     remaining = DT
+    # When training saturates the device, slow the preview clock instead
+    # of chasing a backlog of physics steps between successive redraws.
+    max_catchup = .1 if replay else 3*DT
     try:
         if trainer is not None:
             trainer.start()
@@ -130,7 +132,7 @@ def main(argv=None):
                     policy.load_state_dict(latest.weights)
                     snapshot = latest
             now = perf_counter()
-            remaining += min(now - previous, 0.1)
+            remaining += min(now - previous, max_catchup)
             previous = now
             while remaining >= DT:
                 if tick and (out_of_bounds(walker.torso_position) or (not replay and tick*DT >= 6.)):

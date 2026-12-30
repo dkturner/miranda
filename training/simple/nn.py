@@ -15,7 +15,6 @@ _WEIGHT = -GRAVITY[2] * (_TORSO_MASS + _JOINTS * _SEGMENT_MASS)
 N_OBS = 1 + MUSCLE_COUNT + _JOINTS + MUSCLE_COUNT + 3*len(PADS) + 3
 MEMORY = 12
 UNROLL = 25
-_PREVIOUS = slice(1 + MUSCLE_COUNT + _JOINTS, 1 + 2*MUSCLE_COUNT + _JOINTS)
 
 
 def observation(
@@ -115,15 +114,18 @@ class WalkerPolicy(nn.Module):
         next_memory = torch.lerp(memory, feedback.tanh(), self.update_logits.sigmoid())
         return muscles.sigmoid(), next_memory
 
-    def unroll(self, observations: Tensor) -> Tensor:
-        """Predict (ticks, batch, 16) with both feedback paths in the autograd graph."""
-        # Only the first previous action is known at the start of a window.
-        # The other physical readings come from the recorded simulation.
-        previous = observations[0, ..., _PREVIOUS]
+    def unroll(self, obs: Tensor, state: tuple[Tensor, ...], rollout, ticks: int = UNROLL) -> Tensor:
+        """Predict (ticks, batch, 16) from one initial observation and rigid state."""
+        command = obs[:, 0]  # Each window lies inside a single walk or recovery.
         memory = None
         predictions = []
-        for obs in observations.unbind(0):
-            inputs = torch.cat((obs[..., :_PREVIOUS.start], previous, obs[..., _PREVIOUS.stop:]), dim=-1)
-            previous, memory = self(inputs, memory)
-            predictions.append(previous)
+        for tick in range(ticks):
+            pulls, memory = self(obs, memory)
+            predictions.append(pulls)
+            if tick + 1 < ticks:
+                # Hold the pulls for a control interval. Hotfish recomputes
+                # tensions and torques at each substep, just like the preview.
+                actions = pulls.T.unsqueeze(0).expand(SUBSTEPS, -1, -1).contiguous()
+                state, readings = rollout(state, actions)
+                obs = rollout_observations(command, actions, readings)[0]
         return torch.stack(predictions)

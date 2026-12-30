@@ -15,7 +15,13 @@ from .ik import Gait, RestPose
 from .model import MUSCLE_COUNT, WalkerSimulation, _FLOOR
 from .nn import N_OBS, REST, UNROLL, WALK, live_observation
 from .recovery import RecoveryOptimizer
+from .sensors import FLOOR
 from .starts import sample_starts
+
+
+_STATE_FIELDS = (3, 4, 3, 3)  # position, XYZW orientation, velocity, spin
+_STATE_SIZE = (FLOOR + 1) * sum(_STATE_FIELDS)
+FRAME_SIZE = N_OBS + _STATE_SIZE + MUSCLE_COUNT
 
 
 def out_of_bounds(position) -> bool:
@@ -26,16 +32,17 @@ def out_of_bounds(position) -> bool:
 
 def record(walker: WalkerSimulation, command: float, actions: Iterable,
            stop: Event) -> Tensor | None:
-    """Keep observations and their next applied pulls in the same row."""
+    """Any tick may start a window. Capture its state before applying the label."""
     rows = []
     for action in actions:
         if stop.is_set():
             return None
         obs = live_observation(walker, command)
+        state = torch.from_numpy(np.concatenate(walker.rigid_state(), axis=-1)).flatten()
         walker.step(action.tolist())
         if out_of_bounds(walker.torso_position):
             return None
-        rows.append(torch.cat((obs, obs.new_tensor(walker.previous_activations))))
+        rows.append(torch.cat((obs, state, obs.new_tensor(walker.previous_activations))))
     frames = torch.stack(rows)
     return frames if frames.isfinite().all() else None
 
@@ -147,9 +154,9 @@ class FramePool:
         self.capacity = capacity
         self.rng = torch.Generator().manual_seed(seed)
         self.incoming = incoming
-        self.ready: Queue[Tensor] = Queue(maxsize=2)
+        self.ready: Queue[tuple[Tensor, Tensor]] = Queue(maxsize=2)
         self.counts: tuple[int, int] = (0, 0)  # total walk and rest frames received
-        self.frames = [torch.empty(0, N_OBS + MUSCLE_COUNT) for _ in range(2)]
+        self.frames = [torch.empty(0, FRAME_SIZE) for _ in range(2)]
         self.starts = [torch.empty(0, dtype=torch.long) for _ in range(2)]
         self.orders = [torch.empty(0, dtype=torch.long) for _ in range(2)]
 
@@ -180,7 +187,7 @@ class FramePool:
         if self.batch_size % 2:
             half += int(torch.randint(2, (), generator=self.rng))
         n = half if walk+rest < self.batch_size else max(self.batch_size-rest, min(half, walk))
-        parts = []
+        initial, targets = [], []
         for i, take in enumerate((n, self.batch_size-n)):
             if not take:
                 continue
@@ -192,9 +199,12 @@ class FramePool:
                 self.orders[i] = torch.randperm(len(self.starts[i]), generator=self.rng)
             starts = self.starts[i][self.orders[i][:take]]
             self.orders[i] = self.orders[i][take:]
-            parts.append(self.frames[i][starts[:, None] + torch.arange(UNROLL)])
-        windows = torch.cat(parts)[torch.randperm(self.batch_size, generator=self.rng)]
-        return windows.transpose(0, 1)
+            # Later teacher states must never become policy inputs.
+            initial.append(self.frames[i][starts, :-MUSCLE_COUNT])
+            indices = starts[:, None] + torch.arange(UNROLL)
+            targets.append(self.frames[i][indices, -MUSCLE_COUNT:])
+        order = torch.randperm(self.batch_size, generator=self.rng)
+        return torch.cat(initial)[order], torch.cat(targets)[order].transpose(0, 1)
 
     def shuffle(self):
         budget = 0
@@ -218,11 +228,14 @@ class FramePool:
                 self.ready.put_nowait(self._draw())
                 budget -= cost
 
-    def next_batch(self) -> tuple[Tensor, Tensor] | None:
+    def next_batch(self) -> tuple[Tensor, tuple[Tensor, ...], Tensor] | None:
         while not self.stop.is_set():
             try:
-                rows = self.ready.get(timeout=.1)
-                return rows[..., :N_OBS], rows[..., N_OBS:]
+                initial, targets = self.ready.get(timeout=.1)
+                obs, bodies = initial.split((N_OBS, _STATE_SIZE), dim=1)
+                # Hotfish uses (body, batch, components) for every field.
+                state = bodies.view(self.batch_size, -1, sum(_STATE_FIELDS)).transpose(0, 1)
+                return obs, state.split(_STATE_FIELDS, dim=-1), targets
             except Empty:
                 continue
         return None

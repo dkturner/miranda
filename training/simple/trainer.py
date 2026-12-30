@@ -11,11 +11,16 @@ from traceback import format_exc
 
 import numpy as np
 import torch
+from hotfish import direct
 from torch.nn import functional as F
 
 from .frames import FramePool, run_workers
 from .ik import Gait, RestPose
+from .model import build_model, compile_rollout
 from .nn import UNROLL, WalkerPolicy
+
+
+DEFAULT_CHECKPOINT = Path(__file__).resolve().parents[1] / "runs/simple/physics.pt"
 
 
 @dataclass(frozen=True)
@@ -24,7 +29,7 @@ class TrainingConfig:
     batch_size: int = 64
     pool_size: int = 16384
     recovery_iterations: int = 6
-    learning_rate: float = .2
+    learning_rate: float = .002
     seed: int = 1
     checkpoint: Path | None = None
 
@@ -76,6 +81,13 @@ class Trainer:
             self.optimizer.load_state_dict(state["optimizer"])
             self.optimizer.param_groups[0]["lr"] = config.learning_rate
             self.history.extend(state["losses"])
+        elif config.checkpoint == DEFAULT_CHECKPOINT:
+            # The previous training objective used recorded sensors. Keep its
+            # weights, but start new momentum and a separate loss history.
+            previous = DEFAULT_CHECKPOINT.with_name("recurrent.pt")
+            if previous.exists():
+                state = torch.load(previous, map_location="cpu", weights_only=True)
+                self.policy.load_state_dict(state["policy"])
         self.latest = self._snapshot()
         self.threads = [
             Thread(name="shuffle", target=self._run, args=(self.pool.shuffle,)),
@@ -141,12 +153,26 @@ class Trainer:
         temp.replace(path)
 
     def _train(self):
+        # One private, reusable Hotfish program for the entire SGD batch.
+        device = direct.Device()
+        try:
+            # Each call spans just four substeps. Saving each state avoids
+            # rerunning physics to reconstruct them during backward.
+            rollout = compile_rollout(device, build_model(), self.config.batch_size,
+                                      checkpoint_interval=1).as_torch()
+            self._optimize(rollout)
+        finally:
+            device.wait_idle()
+
+    def _optimize(self, rollout):
         step = initial = self.history[-1][0] if self.history else 0
         published = saved = monotonic()
         while (batch := self.pool.next_batch()) is not None:
-            obs, target = (x.to(self.device) for x in batch)
+            obs, state, target = batch
+            state = tuple(field.contiguous().to(self.device) for field in state)
             self.optimizer.zero_grad(set_to_none=True)
-            loss = F.mse_loss(self.policy.unroll(obs), target)
+            predictions = self.policy.unroll(obs.to(self.device), state, rollout)
+            loss = F.mse_loss(predictions, target.to(self.device))
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.policy.parameters(), 1., error_if_nonfinite=True)
             self.optimizer.step()

@@ -169,7 +169,7 @@ def build_model() -> physics.Model:
 
 
 def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: int = 1,
-                    *, include_motion: bool = False):
+                    *, include_motion: bool = False, checkpoint_interval: int | None = None):
     """Compile differentiable physics with joint angles and spring forces.
 
     State fields are position, XYZW orientation, linear and angular velocity.
@@ -200,7 +200,8 @@ def compile_rollout(d: direct.ResourceGroup, model: physics.Model, batch_size: i
     angles = model.joint_coordinates(after[0], after[1])
     sensors = rollout_sensors(state, after, DT / SUBSTEPS, _LOWER, _FLOOR, _FRICTION, contact)
     motion = (speed, *(field[0] for field in after)) if include_motion else ()
-    return tensor.compile_rollout(d, state, activations, after, observations=(angles, forces, *sensors, *motion))
+    return tensor.compile_rollout(d, state, activations, after, observations=(angles, forces, *sensors, *motion),
+                                  checkpoint_interval=checkpoint_interval)
 
 
 @dataclass
@@ -325,7 +326,7 @@ class WalkerSimulation:
             self.world.step(DT / SUBSTEPS)
 
     def rigid_state(self):
-        """Snapshot a live single-lane world for the recovery optimizer."""
+        """Snapshot a live single-lane world in differentiable rollout order."""
         view = self.world.pose_tensor.view
         poses = np.frombuffer(view.buffer.get_data(view.offset, view.byte_size), np.float32).reshape(-1, 1, 7)
         velocity = np.zeros_like(poses[..., :3])

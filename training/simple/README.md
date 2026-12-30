@@ -10,13 +10,13 @@ For example, to use four simulation threads, 128 windows per SGD update and a se
 python -m training --simple --workers 4 --batch-size 128 --checkpoint training/runs/simple/four.pt
 ```
 
-The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The gold chart shows mean squared error across all 16 muscle targets, 25 ticks and every window in the batch, with one point per SGD update. It measures imitation error. Watch the simulation to assess balance and forward travel.
+The preview gives the policy a walk command and runs its predicted muscle pulls in a separate Hotfish world. Under heavy GPU load, the preview runs up to three control ticks per redraw, so simulated time can advance more slowly than wall time. A new random start is sampled every six simulated seconds and after a fall or track exit. The first preview uses the initial network until the workers finish their first examples. The gold chart shows mean squared error across all 16 muscle targets, 25 ticks and every window in the batch, with one point per SGD update. It measures imitation error. Watch the simulation to assess balance and forward travel.
 
 With one worker, walking and recovery alternate. With two or more, one worker generates walks continuously in its own process. The remaining workers share a second process and one compiled Hotfish recovery optimizer. For example, `--workers 12` runs one continuous walker and solves 11 recoveries together. This lets the first walk reach SGD while the optimizer compiles. Recovery frames arrive in groups. Increasing the worker count increases the batch size for recovery and the number of live worlds, so throughput depends on the device.
 
 Each worker records its episodes in its own Hotfish world. The recovery group starts with randomized poses, then alternates walks and stops. Some stops continue from a walk with its measured momentum and previous activations. Other episodes start from randomized poses with cleared sensor history.
 
-Each row pairs the observation **before** a control tick with the teacher pulls applied on that tick. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread maintains a rolling pool with half the space reserved for each command. It shuffles the starting points of overlapping 25-tick windows, drawing equal numbers of walk and rest windows when available. Each window stays within one episode and preserves tick order.
+Each row pairs the observation and rigid state **before** a control tick with the teacher pulls applied on that tick. Every tick can start a training window. Episodes that leave the track, fall or yield nonfinite examples are discarded. A separate thread maintains a rolling pool with half the space reserved for each command. It shuffles the starting points of overlapping 25-tick windows, drawing equal numbers of walk and rest windows when available. Each window stays within one episode and preserves tick order.
 
 Each incoming frame adds a budget of 64 training ticks drawn from the pool. The default batch uses 64 × 25 = 1,600 ticks. Once the budget is spent, SGD waits for more frames. The walk and recovery counters show frames generated this session. The pool is in memory and starts empty on each launch.
 
@@ -26,11 +26,11 @@ Each incoming frame adds a budget of 64 training ticks drawn from the pool. The 
 | `--batch-size` | 64 | Windows per SGD update |
 | `--pool-size` | 16384 | Maximum retained frames |
 | `--recovery-iterations` | 6 | Gradient steps per recovery |
-| `--learning-rate` | 0.2 | SGD learning rate with 0.9 momentum |
+| `--learning-rate` | 0.002 | SGD learning rate with 0.9 momentum |
 | `--seed` | 1 | Initialization, start sampling and shuffling seed. Worker arrival order can vary. |
-| `--checkpoint` | `training/runs/simple/recurrent.pt` | Policy, SGD state and the last 256 loss values |
+| `--checkpoint` | `training/runs/simple/physics.pt` | Policy, SGD state and the last 256 loss values |
 
-The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. Choose a new checkpoint path for a fresh run.
+The trainer uses CUDA when available and otherwise runs on CPU. It saves during training about once a minute and on normal exit, then resumes from that file on launch. On the first default launch, if `physics.pt` is absent and `recurrent.pt` exists alongside it, training starts with the earlier policy weights and fresh SGD momentum and loss history. The earlier file stays untouched. Choose a new custom checkpoint path for a fresh run.
 
 The eight activation plots show the inputs actually applied over the last stride. The energy plot shows estimated joules per control tick and the total over the displayed window. It uses simulated joint speeds and muscle tensions at each physics substep. The estimate combines gross muscle work and a squared activation cost for maintaining tension.
 
@@ -48,7 +48,11 @@ The eight activation plots show the inputs actually applied over the last stride
 | `53:56` | Apparent gravity in the torso frame | m/s² |
 | `56:68` | Learned memory passed separately to the policy | −1 to 1 |
 
-Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded previous muscle pulls and zero memory. Each subsequent tick receives the policy’s own previous pulls and memory. Gradients propagate through both connections. Only the muscle pulls have targets. The command and physical sensor readings at every tick come from the recorded Hotfish simulation. The preview runs the policy in live physics, so each prediction also changes future sensor readings.
+Training unrolls the same policy over 25 consecutive ticks (about 208 ms). The first tick gets the recorded observation, rigid state and zero learned memory. Every window has one command. The remaining 24 observations come from the policy’s own actions. Only the activation targets come from the rest of the recording.
+
+Each predicted action drives four differentiable Hotfish substeps. The next tick gets the last joint angles and spring tensions, mean pad forces and apparent gravity, the predicted action and the updated memory. The final rigid state carries into the following interval. Gradients propagate through physics, actions and memory. The loss compares all 25 predictions with the teacher. The last action requires no further simulation.
+
+The differentiable solver uses smooth penalty contacts. The live preview and recorded examples use Hotfish’s AVBD solver. Their contact forces can differ, especially on landing. The loss measures imitation over the simulated window. Check the live preview for sustained walking.
 
 The network scales tensions by muscle capacity, pad forces by body weight and apparent gravity by standard gravity. On reset, the walker clears previous activations and the preview clears memory. Between resets, carry memory forward for the whole simulation, including across 25-tick boundaries. With a loaded CPU policy, use
 
